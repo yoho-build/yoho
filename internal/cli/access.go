@@ -856,11 +856,16 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	}
 	step.Done()
 	if network == gate.NetworkTailscale {
-		if err := a.installTailnetSSHD(ctx, h, user); err != nil {
+		if err := a.installTailnetSSHD(ctx, h, user, ts); err != nil {
 			return err
 		}
-	} else if err := a.allowGateSSHD(ctx, h); err != nil {
-		return err
+	} else {
+		if err := a.allowGateSSHD(ctx, h, choice.Switch); err != nil {
+			return err
+		}
+		if ts.LoggedIn() && !ts.sshOff() {
+			u.Warn("%s", publicTailscaleSSHWarning)
+		}
 	}
 	step = u.Step(h.Name(), "Gate config %s", GateConfigPath)
 	conf, err := json.Marshal(GateConfig{Root: a.root(), Network: network})

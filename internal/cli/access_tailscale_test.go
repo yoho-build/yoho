@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,8 +94,8 @@ func TestSSHDTailnetConfigRendering(t *testing.T) {
 		}
 	}
 	for name, script := range map[string]string{
-		"install": sshdInstallScript("yoho-gate"), "restore": sshdRestoreScript(), "reload": sshdReloadScript(),
-		"allow": sshdAllowScript(), "keys": gateKeysScript("yoho-gate", gateTailnetCommand()), "file": rootFileInstallScript(gateKeysPath, "0755"),
+		"install": sshdInstallScript("yoho-gate", "100.64.0.7"), "restore": sshdRestoreScript(), "reload": sshdReloadScript(),
+		"allow": sshdAllowScript(true), "keys": gateKeysScript("yoho-gate", gateTailnetCommand()), "file": rootFileInstallScript(gateKeysPath, "0755"),
 		"doctor": gateDoctorScript("yoho-gate"), "members": allMembersScript("/srv/yoho"), "probe": tailscaleProbeScript,
 		"ancestors": ancestorsScript(gateKeysPath), "config": gateConfigScript("yoho-gate"),
 	} {
@@ -102,11 +103,11 @@ func TestSSHDTailnetConfigRendering(t *testing.T) {
 			t.Errorf("%s: sh -n: %v %s", name, err, out)
 		}
 	}
-	if s := sshdEffectiveScript("yoho-gate"); !strings.Contains(s, "user='yoho-gate',host=yoho-check,addr=100.101.102.103,laddr=100.64.0.1,lport=22") ||
-		!strings.Contains(s, "addr=192.0.2.1,laddr=100.64.0.1") || !strings.Contains(s, "addr=100.101.102.103,laddr=198.51.100.1") || !strings.Contains(s, "user=root,") {
+	if s := sshdEffectiveScript("yoho-gate", doctorLaddr); !strings.Contains(s, "user='yoho-gate',host=yoho-check,addr=100.101.102.103,laddr=$laddr,lport=22") ||
+		!strings.Contains(s, "addr=192.0.2.1,laddr=$laddr") || !strings.Contains(s, "id -Gn 'yoho-gate'") || !strings.Contains(s, "addr=100.101.102.103,laddr=198.51.100.1") || !strings.Contains(s, "user=root,") {
 		t.Fatalf("effective script:\n%s", s)
 	}
-	if s := sshdInstallScript("yoho-gate"); strings.Index(s, "@@baseline") > strings.Index(s, "mv -f \"$t\" \"$f\"") {
+	if s := sshdInstallScript("yoho-gate", "100.64.0.7"); strings.Index(s, "@@baseline") > strings.Index(s, "mv -f \"$t\" \"$f\"") {
 		t.Fatal("baseline must be taken before the new drop-in is in place")
 	}
 }
@@ -157,7 +158,7 @@ func TestSSHDTailnetConfigEffective(t *testing.T) {
 		}
 	}
 	good := secs(main(""))
-	if bad := judgeSSHD("yoho-gate", good); len(bad) != 0 {
+	if bad := judgeSSHD("yoho-gate", nil, good); len(bad) != 0 {
 		t.Fatalf("judge: %v\n%s", bad, good["tailnet"])
 	}
 	v6 := sshdSettings(sshdT(t, main(""), "user=yoho-gate,host=x,addr=fd7a:115c:a1e0::5,laddr=fd7a:115c:a1e0::7,lport=22"))
@@ -169,9 +170,9 @@ func TestSSHDTailnetConfigEffective(t *testing.T) {
 	}
 	// A global DenyUsers beats the tailnet Match; AcceptEnv * lets clients
 	// set SSH_CONNECTION; a tailnet-less ListenAddress never sees Members.
-	bad := judgeSSHD("yoho-gate", secs(main("DenyUsers yoho-gate\nAcceptEnv *\nListenAddress 127.0.0.1:22\n")))
+	bad := judgeSSHD("yoho-gate", nil, secs(main("DenyUsers yoho-gate\nAcceptEnv *\nListenAddress 127.0.0.1:22\n")))
 	j := strings.Join(bad, "\n")
-	for _, want := range []string{"sshd denies yoho-gate", "AcceptEnv * lets a client set SSH_CONNECTION", "does not listen on port 22 on a tailnet"} {
+	for _, want := range []string{"DenyUsers yoho-gate denies yoho-gate", "AcceptEnv * lets a client set SSH_CONNECTION", "does not listen on port 22 on a tailnet address"} {
 		if !strings.Contains(j, want) {
 			t.Errorf("judge missed %q: %v", want, bad)
 		}
@@ -188,7 +189,7 @@ func TestJudgeSSHD(t *testing.T) {
 	tailnet := okTailnetDump()
 	ok := map[string]string{"version": "OpenSSH_8.9p1 Ubuntu", "tailnet": tailnet, "public": "denyusers yoho-gate", "publiclocal": "DenyUsers yoho-gate",
 		"other": "forcecommand none\npasswordauthentication no\nx11forwarding yes", "baseline": "ForceCommand none\nPasswordAuthentication no\nX11Forwarding yes"}
-	if bad := judgeSSHD("yoho-gate", ok); len(bad) != 0 {
+	if bad := judgeSSHD("yoho-gate", nil, ok); len(bad) != 0 {
 		t.Fatalf("ok: %v", bad)
 	}
 	cp := func(k, v string) map[string]string {
@@ -215,14 +216,14 @@ func TestJudgeSSHD(t *testing.T) {
 		"listen":    {cp("tailnet", noListen), "does not listen on port 22"},
 		"empty":     {cp("tailnet", ""), "printed nothing"},
 	} {
-		if j := strings.Join(judgeSSHD("yoho-gate", c.secs), "\n"); !strings.Contains(j, c.want) {
+		if j := strings.Join(judgeSSHD("yoho-gate", nil, c.secs), "\n"); !strings.Contains(j, c.want) {
 			t.Errorf("%s: want %q in %q", name, c.want, j)
 		}
 	}
 	// Doctor has no baseline: no leak comparison then.
 	nb := cp("other", "forcecommand none\npasswordauthentication yes")
 	delete(nb, "baseline")
-	if bad := judgeSSHD("yoho-gate", nb); len(bad) != 0 {
+	if bad := judgeSSHD("yoho-gate", nil, nb); len(bad) != 0 {
 		t.Fatalf("no baseline: %v", bad)
 	}
 	for in, want := range map[string][2]int{"OpenSSH_10.5p1, LibreSSL": {10, 5}, "OpenSSH_7.4p1 Debian": {7, 4}} {
@@ -234,9 +235,73 @@ func TestJudgeSSHD(t *testing.T) {
 		"0.0.0.0:22": true, "[::]:22": true, "100.64.0.7:22": true, "[fd7a:115c:a1e0::7]:22": true, "[::]:22 rdomain x": true,
 		"0.0.0.0:2222": false, "127.0.0.1:22": false, "203.0.113.1:22": false, "[2001:db8::1]:22": false,
 	} {
-		if got := listensOnTailnet(map[string][]string{"listenaddress": {la}}); got != want {
+		if got := listensOnTailnet(map[string][]string{"listenaddress": {la}}, nil); got != want {
 			t.Errorf("listen %s: %v", la, got)
 		}
+	}
+}
+
+func TestListenAndAdmit(t *testing.T) {
+	v4, v6 := netip.MustParseAddr("100.64.0.7"), netip.MustParseAddr("fd7a:115c:a1e0::7")
+	listen := func(ips []netip.Addr, las ...string) bool {
+		return listensOnTailnet(map[string][]string{"listenaddress": las}, ips)
+	}
+	for name, c := range map[string]struct {
+		ips  []netip.Addr
+		las  []string
+		want bool
+	}{
+		"own v4":                 {[]netip.Addr{v4, v6}, []string{"100.64.0.7:22"}, true},
+		"own v6":                 {[]netip.Addr{v4, v6}, []string{"[fd7a:115c:a1e0::7]:22"}, true},
+		"other tailnet address":  {[]netip.Addr{v4, v6}, []string{"100.64.0.99:22", "[fd7a:115c:a1e0::99]:22"}, false},
+		"v4 wildcard":            {[]netip.Addr{v4, v6}, []string{"0.0.0.0:22"}, true},
+		"v6 wildcard, v4 only":   {[]netip.Addr{v4}, []string{"[::]:22"}, false},
+		"v6 wildcard, v6 node":   {[]netip.Addr{v4, v6}, []string{"[::]:22"}, true},
+		"AddressFamily inet":     {[]netip.Addr{v6}, []string{"0.0.0.0:22"}, false},
+		"wrong port":             {[]netip.Addr{v4}, []string{"0.0.0.0:2222", "100.64.0.7:2222"}, false},
+		"loopback":               {[]netip.Addr{v4}, []string{"127.0.0.1:22"}, false},
+		"no ips, tailnet range":  {nil, []string{"100.64.0.99:22"}, true},
+		"no ips, public address": {nil, []string{"203.0.113.1:22"}, false},
+	} {
+		if got := listen(c.ips, c.las...); got != c.want {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+
+	set := func(kv ...string) map[string][]string {
+		m := map[string][]string{}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = append(m[kv[i]], kv[i+1])
+		}
+		return m
+	}
+	groups := []string{"yoho-gate", "users"}
+	for name, c := range map[string]struct {
+		s    map[string][]string
+		want string
+	}{
+		"nothing set":            {set(), ""},
+		"AllowUsers admits":      {set("allowusers", "deploy yoho-gate"), ""},
+		"AllowUsers pattern":     {set("allowusers", "deploy"), "AllowUsers (deploy) does not admit yoho-gate"},
+		"AllowUsers wildcard":    {set("allowusers", "yoho-*"), ""},
+		"AllowUsers CIDR":        {set("allowusers", "yoho-gate@100.64.0.0/10"), ""},
+		"AllowUsers wrong host":  {set("allowusers", "yoho-gate@10.0.0.0/8"), "AllowUsers"},
+		"AllowUsers lines":       {set("allowusers", "deploy", "allowusers", "yoho-gate"), ""},
+		"AllowGroups admits":     {set("allowgroups", "users"), ""},
+		"AllowGroups keeps out":  {set("allowgroups", "sshusers"), "AllowGroups (sshusers) admits none of yoho-gate's groups (yoho-gate users)"},
+		"DenyGroups":             {set("denygroups", "users"), "DenyGroups users denies yoho-gate"},
+		"DenyUsers pattern":      {set("denyusers", "yoho-*"), "DenyUsers yoho-* denies yoho-gate"},
+		"DenyUsers someone else": {set("denyusers", "root"), ""},
+	} {
+		got := sshdAdmits(c.s, "yoho-gate", groups, checkTailnetPeer)
+		if c.want == "" && got != "" || c.want != "" && !strings.Contains(got, c.want) {
+			t.Errorf("%s: got %q", name, got)
+		}
+	}
+	// judgeSSHD fails install on it, with the Gate user's groups.
+	secs := map[string]string{"tailnet": okTailnetDump() + "allowusers deploy\n", "groups": "yoho-gate", "public": "denyusers yoho-gate", "publiclocal": "denyusers yoho-gate"}
+	if j := strings.Join(judgeSSHD("yoho-gate", []netip.Addr{netip.MustParseAddr("100.64.0.7")}, secs), "\n"); !strings.Contains(j, "AllowUsers (deploy) does not admit yoho-gate") {
+		t.Fatalf("judge: %s", j)
 	}
 }
 
@@ -317,7 +382,7 @@ func TestSSHDReloadAndRestore(t *testing.T) {
 
 	// Back to public: removed only when sshd -t and the reload succeed.
 	pre := "echo new > " + remote.Quote(gateSSHDConfig) + "\n"
-	dir, out, err = sshdScriptEnv(t, pre+sshdAllowScript(), 0, 0)
+	dir, out, err = sshdScriptEnv(t, pre+sshdAllowScript(false), 0, 0)
 	if err != nil || strings.TrimSpace(out) != "removed" {
 		t.Fatalf("allow: %v %q", err, out)
 	}
@@ -328,13 +393,36 @@ func TestSSHDReloadAndRestore(t *testing.T) {
 		t.Fatal("no reload")
 	}
 	for name, codes := range map[string][2]int{"sshd -t fails": {1, 0}, "reload fails": {0, 1}} {
-		dir, out, err := sshdScriptEnv(t, pre+sshdAllowScript(), codes[0], codes[1])
+		dir, out, err := sshdScriptEnv(t, pre+sshdAllowScript(false), codes[0], codes[1])
 		if err == nil || read(filepath.Join(dir, "yoho-gate.conf")) != "new\n" {
 			t.Errorf("%s: err %v out %q: the drop-in must stay", name, err, out)
 		}
 	}
-	if _, out, err := sshdScriptEnv(t, sshdAllowScript(), 0, 0); err != nil || strings.TrimSpace(out) != "none" {
+	if _, out, err := sshdScriptEnv(t, sshdAllowScript(false), 0, 0); err != nil || strings.TrimSpace(out) != "none" {
 		t.Fatalf("allow without drop-in: %v %q", err, out)
+	}
+	// A network switch reloads even with nothing to remove.
+	dir, out, err = sshdScriptEnv(t, sshdAllowScript(true), 0, 0)
+	if err != nil || strings.TrimSpace(out) != "reloaded" || !strings.Contains(read(filepath.Join(dir, "reloads")), "reload ssh") {
+		t.Fatalf("forced reload: %v %q", err, out)
+	}
+	if _, _, err := sshdScriptEnv(t, sshdAllowScript(true), 0, 1); err == nil {
+		t.Fatal("forced reload failure must fail the switch")
+	}
+	// An earlier attempt renamed the drop-in but did not reload: the retry
+	// finishes it (reload) instead of reporting nothing to do...
+	pending := "echo new > " + remote.Quote(gateSSHDConfig+".yoho-old") + "\n"
+	dir, out, err = sshdScriptEnv(t, pending+sshdAllowScript(false), 0, 0)
+	if err != nil || strings.TrimSpace(out) != "removed" || !strings.Contains(read(filepath.Join(dir, "reloads")), "reload ssh") {
+		t.Fatalf("pending: %v %q", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "yoho-gate.conf.yoho-old")); err == nil {
+		t.Fatal("pending backup kept after the reload")
+	}
+	// ...or rolls back when the reload fails again.
+	dir, _, err = sshdScriptEnv(t, pending+sshdAllowScript(false), 0, 1)
+	if err == nil || read(filepath.Join(dir, "yoho-gate.conf")) != "new\n" {
+		t.Fatalf("pending, reload fails: %v %q", err, read(filepath.Join(dir, "yoho-gate.conf")))
 	}
 }
 
@@ -481,16 +569,12 @@ func TestTailnetIdentity(t *testing.T) {
 	cfg := t.TempDir()
 	made := 0
 	keygen := func(p string) error { made++; return os.WriteFile(p, []byte("key"), 0o600) }
-	if p, err := tailnetIdentity(cfg, nil, true, keygen); err != nil || p != "" || made != 0 {
-		t.Fatalf("agent with keys: %q %v", p, err)
-	}
-	// No agent key: Yoho's own key, even when a default key exists (it
-	// may have a passphrase BatchMode cannot ask for).
-	p, err := tailnetIdentity(cfg, nil, false, keygen)
+	// Always Yoho's own key, made once.
+	p, err := tailnetIdentity(cfg, nil, keygen)
 	if err != nil || p != filepath.Join(cfg, "yoho", tailnetKeyName) || made != 1 {
-		t.Fatalf("no key: %q %v %d", p, err, made)
+		t.Fatalf("first: %q %v %d", p, err, made)
 	}
-	if p2, _ := tailnetIdentity(cfg, nil, false, keygen); p2 != p || made != 1 {
+	if p2, _ := tailnetIdentity(cfg, nil, keygen); p2 != p || made != 1 {
 		t.Fatalf("reuse: %q %d", p2, made)
 	}
 	// No config dir: never fall back to the working directory.
@@ -499,14 +583,14 @@ func TestTailnetIdentity(t *testing.T) {
 		err error
 	}{"error": {"", errors.New("$HOME is not defined")}, "empty": {"", nil}, "relative": {"cfg", nil}} {
 		wd, _ := os.Getwd()
-		if p, err := tailnetIdentity(c.dir, c.err, false, keygen); err == nil || p != "" {
+		if p, err := tailnetIdentity(c.dir, c.err, keygen); err == nil || p != "" {
 			t.Errorf("%s: %q %v", name, p, err)
 		}
 		if _, err := os.Stat(filepath.Join(wd, "yoho")); err == nil {
 			t.Fatalf("%s: wrote into the working directory", name)
 		}
 	}
-	if _, err := tailnetIdentity(t.TempDir(), nil, false, func(string) error { return errors.New("no ssh-keygen") }); err == nil {
+	if _, err := tailnetIdentity(t.TempDir(), nil, func(string) error { return errors.New("no ssh-keygen") }); err == nil {
 		t.Fatal("keygen failure: want error")
 	}
 }
@@ -533,6 +617,20 @@ func TestGateDoctorFindings(t *testing.T) {
 	if fs := gateDoctorFindings("primary", "yoho-gate", "@@gate.json\n{\"root\":\"/srv/yoho\"}\n"); len(fs) != 1 || fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "public") {
 		t.Fatalf("public: %+v", fs)
 	}
+	// A public Gate on a Server with Tailscale SSH on or unknown: warning.
+	for name, prefs := range map[string]string{"on": `{"RunSSH":true}`, "unknown": ""} {
+		out := "@@gate.json\n{\"root\":\"/srv/yoho\"}\n@@status\n{\"BackendState\":\"Running\",\"Self\":{}}\n@@prefs\n" + prefs + "\n"
+		m := sev(gateDoctorFindings("primary", "yoho-gate", out))
+		if m["Gate: "+publicTailscaleSSHWarning] != severityWarning {
+			t.Errorf("public, Tailscale SSH %s: %+v", name, m)
+		}
+	}
+	if fs := gateDoctorFindings("primary", "yoho-gate", "@@gate.json\n{}\n@@status\n{\"BackendState\":\"Running\",\"Self\":{}}\n@@prefs\n{\"RunSSH\":false}\n"); len(fs) != 1 {
+		t.Errorf("public, Tailscale SSH off: %+v", fs)
+	}
+	if !strings.Contains(publicTailscaleSSHWarning, "autogroup:nonroot") {
+		t.Fatal("the warning must name autogroup:nonroot")
+	}
 	fs := gateDoctorFindings("primary", "yoho-gate", healthy)
 	for msg, s := range sev(fs) {
 		if s != severityInfo {
@@ -557,7 +655,7 @@ func TestGateDoctorFindings(t *testing.T) {
 		"tailnet Gate: /etc/yoho must be owned by root and not writable by group or others (uid 0, mode 2775); sshd ignores the AuthorizedKeysCommand",
 		"tailnet Gate: sshd does not deny yoho-gate to peers outside the tailnet",
 		`tailnet Gate: tailnet peers: x11forwarding is "yes", want "no"`,
-		"tailnet Gate: sshd does not listen on port 22 on a tailnet or wildcard address (ListenAddress: 127.0.0.1:22)",
+		"tailnet Gate: sshd does not listen on port 22 on a tailnet address or its family's wildcard (ListenAddress: 127.0.0.1:22)",
 	} {
 		if m[want] != severityError {
 			t.Errorf("broken: missing error %q in %+v", want, m)

@@ -27,7 +27,7 @@ func gateDoctorScript(user string) string {
 		"echo '@@sshd'\n" +
 		"if ! command -v sshd >/dev/null 2>&1; then echo absent\n" +
 		"elif [ \"$(id -u)\" != 0 ]; then echo noroot\n" +
-		"else echo ok\n" + sshdEffectiveScript(user) + "fi\n"
+		"else echo ok\n" + sshdEffectiveScript(user, doctorLaddr) + "fi\n"
 }
 
 // doctorSections splits output into sections that start with "@@name".
@@ -82,7 +82,11 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	}
 	switch conf.Network {
 	case "", gate.NetworkPublic:
-		return []doctorFinding{f(severityInfo, "Gate: public network (Members use restricted OpenSSH keys)", "")}
+		res := []doctorFinding{f(severityInfo, "Gate: public network (Members use restricted OpenSSH keys)", "")}
+		if ts, err := parseTailscaleStatus([]byte(secs["status"]), []byte(secs["prefs"])); err == nil && ts.LoggedIn() && !ts.sshOff() {
+			res = append(res, f(severityWarning, "Gate: "+publicTailscaleSSHWarning, "check the tailnet policy's \"ssh\" rules; run doctor with root if Tailscale SSH could not be confirmed off"))
+		}
+		return res
 	case gate.NetworkTailscale:
 	default:
 		return []doctorFinding{f(severityError, fmt.Sprintf("%s: unknown network %q", GateConfigPath, conf.Network), "run `yoho access install --network tailscale` or `--network public`")}
@@ -125,7 +129,7 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	case "noroot":
 		res = append(res, f(severityWarning, "tailnet Gate: cannot check sshd's effective configuration without root", "give the deploy user sudo (servers.<name>.sudo: true) or run doctor as root"))
 	default:
-		if bad := judgeSSHD(user, secs); len(bad) > 0 {
+		if bad := judgeSSHD(user, ts.addrs(), secs); len(bad) > 0 {
 			for _, b := range bad {
 				res = append(res, f(severityError, "tailnet Gate: "+b, reinstall+"; sshd must read "+gateSSHDConfig))
 			}

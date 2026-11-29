@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -350,4 +352,66 @@ func identifyTailscale(ctx context.Context, o Options, node *ServerNode, req *re
 	}
 	member, err := members.MatchTailscale(id)
 	return id, member, members, err
+}
+
+// AncestorsFunc lists the names of the Gate process's ancestors, nearest
+// first.
+type AncestorsFunc func() ([]string, error)
+
+// ProcAncestors walks /proc from the parent of this process up to pid 1,
+// naming each by its exe basename (comm when exe is unreadable). Without
+// /proc (not Linux) it returns nothing.
+func ProcAncestors() ([]string, error) {
+	if _, err := os.Stat("/proc/self/status"); err != nil {
+		return nil, nil
+	}
+	var names []string
+	pid := os.Getpid()
+	for range 64 {
+		ppid, err := procPPid(pid)
+		if err != nil || ppid <= 1 {
+			return names, err
+		}
+		name := ""
+		if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", ppid)); err == nil {
+			name = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
+		} else if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", ppid)); err == nil {
+			name = strings.TrimSpace(string(b))
+		}
+		names = append(names, name)
+		pid = ppid
+	}
+	return names, nil
+}
+
+func procPPid(pid int) (int, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "PPid:"); ok {
+			return strconv.Atoi(strings.TrimSpace(v))
+		}
+	}
+	return 0, fmt.Errorf("/proc/%d/status has no PPid", pid)
+}
+
+// checkNotTailscaleSSH refuses a request whose process ancestry includes
+// tailscaled: the session came through Tailscale SSH (which ran a shell
+// for the Gate user), not through OpenSSH's forced command or ForceCommand,
+// so its SSH_CONNECTION and arguments cannot be trusted. Ancestry that
+// cannot be read is not a refusal: this is a cheap extra check, and the
+// tailnet Gate's RunSSH guard and the docs' policy rules are the boundary.
+func checkNotTailscaleSSH(o Options) error {
+	anc := o.Ancestors
+	if anc == nil {
+		anc = ProcAncestors
+	}
+	names, _ := anc()
+	if slices.Contains(names, "tailscaled") {
+		return denied("this request came through Tailscale SSH, not OpenSSH, so the Gate refuses it",
+			"the operator removes the Gate user from the tailnet policy's ssh rules (autogroup:nonroot includes it) or runs `tailscale set --ssh=false`")
+	}
+	return nil
 }

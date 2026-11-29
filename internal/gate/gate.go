@@ -56,6 +56,9 @@ type Options struct {
 	// Self describes the Server's own tailnet node (default
 	// TailscaleSelf): its addresses, node ID and whether Tailscale SSH is on.
 	Self SelfFunc
+	// Ancestors names the Gate's ancestor processes (default
+	// ProcAncestors); a tailscaled ancestor means Tailscale SSH.
+	Ancestors AncestorsFunc
 	// Whois resolves a tailnet address (default TailscaleWhois), bounded
 	// by WhoisTimeout (default DefaultWhoisTimeout).
 	Whois        WhoisFunc
@@ -166,6 +169,9 @@ func Serve(ctx context.Context, o Options) int {
 		entry.Client = f[0]
 	}
 	result, err := any(nil), checkNetwork(o)
+	if err == nil {
+		err = checkNotTailscaleSSH(o)
+	}
 	var snapshot *Members
 	if err == nil && o.Network == NetworkTailscale {
 		var node *ServerNode

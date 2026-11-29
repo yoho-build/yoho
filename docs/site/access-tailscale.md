@@ -72,7 +72,7 @@ destinations:
     gate_address: web-1.tail1234.ts.net   # the Server's tailnet name (default: servers.main.ssh)
 ```
 
-Be on the tailnet (`tailscale status`) and use the usual commands. The CLI runs `ssh yoho-gate@web-1.tail1234.ts.net`. Any SSH key works, and no one has to add it. The CLI uses your ssh-agent when it holds a key (`ssh-add -L`). Otherwise it makes its own passphrase-less key, `~/.config/yoho/tailnet-gate_ed25519` (on macOS, `~/Library/Application Support/yoho/`), on first use and offers that, since a default key with a passphrase cannot be used without a prompt:
+Be on the tailnet (`tailscale status`) and use the usual commands. The CLI runs `ssh yoho-gate@web-1.tail1234.ts.net`. Any SSH key works, and no one has to add it. The CLI always offers its own passphrase-less key, `~/.config/yoho/tailnet-gate_ed25519` (on macOS, `~/Library/Application Support/yoho/`), made on first use and passed with `-i`, so a default key with a passphrase or an agent with many keys never gets in the way:
 
 ```sh
 yoho deploy -d production
@@ -129,5 +129,8 @@ The runner's node is ephemeral and disappears when the job ends. The audit log s
 
 - **tailscaled down.** The Gate refuses everyone while it cannot ask tailscaled. Operator SSH is unaffected. `yoho doctor` reports it.
 - **Tailscale SSH.** Keep it off (`tailscale set --ssh=false`). While it is on, or its state cannot be read, the Gate refuses every Member and `yoho doctor` reports an error.
+- **sshd settings.** Install fails, with a hint, unless sshd listens on port 22 on one of the Server's own tailnet addresses (from `tailscale status`) or the wildcard of that address's family (`0.0.0.0` covers IPv4 only, `::` IPv6 only), and unless `AllowUsers`/`AllowGroups` admit `yoho-gate` (by name or one of its groups) and `DenyUsers`/`DenyGroups` do not deny it, as `sshd -T` evaluates them for a tailnet peer. `yoho doctor` reports the same.
+- **Interrupted switch.** If `yoho access install --network public` stops after removing the drop-in but before sshd reloaded, the next run finishes the reload (or puts the drop-in back if the reload fails again). A network switch always reloads sshd, and `gate.json` is written only after the reload succeeded.
+- **A public Gate on a Server with Tailscale SSH.** You may keep Tailscale SSH on a Server whose Gate is `public`, but then your Tailscale SSH policy must not allow the user `yoho-gate`: `autogroup:nonroot` includes it, and a Tailscale SSH session as `yoho-gate` is a shell, not the Gate. `yoho access install` and `yoho doctor` warn while Tailscale SSH is on or unknown. As an extra check, the Gate (on Linux) refuses a request whose process ancestry includes `tailscaled`; it allows the request when it cannot read `/proc`, so the policy is the real fix.
 - **headscale.** Works the same way: it uses the same `tailscale` CLI and LocalAPI on the Server.
 - **WireGuard mesh.** The [mesh](mesh.md) connects Servers for Roles. It carries no Member traffic and is unrelated to a tailnet Gate.

@@ -482,3 +482,31 @@ func TestServeTailscaleTraversal(t *testing.T) {
 		t.Fatalf("server audit: %v", err)
 	}
 }
+
+// TestServeRefusesTailscaleSSHSessions: a request whose process ancestry
+// includes tailscaled came through Tailscale SSH (a shell), not OpenSSH,
+// and is refused on public and tailnet Gates alike.
+func TestServeRefusesTailscaleSSHSessions(t *testing.T) {
+	setup(t, "")
+	os.MkdirAll(release.AppDir("shop", "production"), 0o700)
+	viaTS := func() ([]string, error) { return []string{"sudo", "sh", "tailscaled", "tailscaled", "systemd"}, nil }
+	viaSSHD := func() ([]string, error) { return []string{"sudo", "sh", "sshd-session", "sshd", "systemd"}, nil }
+	public := Options{Member: "alice", Key: "SHA256:k", Getenv: tsEnv("203.0.113.9")}
+	o := public
+	o.Ancestors = viaTS
+	if code, f := serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "came through Tailscale SSH") || !strings.Contains(f.Error.Hint, "autogroup:nonroot") {
+		t.Fatalf("public via Tailscale SSH: %d %+v", code, f.Error)
+	}
+	o.Ancestors = viaSSHD
+	if code, f := serveTailscale(t, o, VerbHello); code != 0 {
+		t.Fatalf("public via sshd: %d %+v", code, f.Error)
+	}
+	// Unreadable ancestry is not a refusal.
+	o.Ancestors = func() ([]string, error) { return nil, errors.New("no /proc") }
+	if code, f := serveTailscale(t, o, VerbHello); code != 0 {
+		t.Fatalf("unreadable ancestry: %d %+v", code, f.Error)
+	}
+	if _, err := ProcAncestors(); err != nil {
+		t.Fatalf("ProcAncestors: %v", err)
+	}
+}

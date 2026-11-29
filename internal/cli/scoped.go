@@ -109,16 +109,14 @@ func (a *app) openGate() (*remote.Gate, string, error) {
 	if a.tailnetGate() {
 		// The tailnet Gate is reached over the tailnet, not a Cloudflare
 		// Tunnel. It accepts any key (the tailnet identity is the
-		// credential), but ssh must offer one: make one when there is none.
+		// credential), but ssh must offer one: Yoho's own, always.
 		o.CloudflareHostname = ""
 		cfg, cerr := os.UserConfigDir()
-		key, err := tailnetIdentity(cfg, cerr, agentHasKeys(), sshKeygen)
+		key, err := tailnetIdentity(cfg, cerr, sshKeygen)
 		if err != nil {
 			return nil, "", err
 		}
-		if key != "" {
-			o.ExtraArgs = append(o.ExtraArgs, "-i", key)
-		}
+		o.ExtraArgs = append(o.ExtraArgs, "-i", key)
 	}
 	if gateSSHOptions != nil {
 		o = gateSSHOptions(o)

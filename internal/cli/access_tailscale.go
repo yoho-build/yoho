@@ -122,6 +122,20 @@ type tailscaleSelf struct {
 // LoggedIn reports a node that is up on a tailnet.
 func (t *tailscaleSelf) LoggedIn() bool { return t != nil && t.BackendState == "Running" }
 
+// addrs parses the node's tailnet addresses.
+func (t *tailscaleSelf) addrs() []netip.Addr {
+	if t == nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, s := range t.IPs {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, a.Unmap())
+		}
+	}
+	return out
+}
+
 // sshOff reports Tailscale SSH confirmed off.
 func (t *tailscaleSelf) sshOff() bool { return t != nil && t.RunSSHKnown && !t.RunSSH }
 
@@ -191,6 +205,12 @@ func tailscaleStatus(ctx context.Context, h remote.Host, sudo bool) (*tailscaleS
 	s := doctorSections(out)
 	return parseTailscaleStatus([]byte(s["status"]), []byte(s["prefs"]))
 }
+
+// publicTailscaleSSHWarning is printed (install) and reported (doctor) for
+// a public Gate on a Server whose Tailscale SSH is on or unknown:
+// tailscaled would give the Gate user a shell if the tailnet policy's ssh
+// rules allow it.
+const publicTailscaleSSHWarning = "Tailscale SSH is on (or cannot be confirmed off) on this Server: the tailnet policy's ssh rules must not allow the Gate user, or tailscaled gives it a shell (\"autogroup:nonroot\" includes it); list users explicitly, or turn Tailscale SSH off with `tailscale set --ssh=false`"
 
 // tailscaleSSHHint is the fix for Tailscale SSH on a tailnet Gate.
 const tailscaleSSHHint = "turn Tailscale SSH off on the Server with `tailscale set --ssh=false` (check with `sudo tailscale debug prefs`), or pass --network public"
@@ -426,18 +446,25 @@ func sshdSpec(user, addr, laddr string) string {
 }
 
 // sshdEffectiveScript prints `sshd -T` for the cases a tailnet Gate cares
-// about, as sections: tailnet (peer and local address on the tailnet),
-// public (peer outside), publiclocal (local address outside), other (root
-// from the tailnet, to catch a Match that leaks), plus the OpenSSH
-// version. Needs root.
-func sshdEffectiveScript(user string) string {
+// about, as sections: tailnet (a tailnet peer to the Server's tailnet
+// address laddr), public (peer outside), publiclocal (local address
+// outside), other (root from the tailnet, to catch a Match that leaks),
+// groups (the Gate user's groups, for AllowGroups/DenyGroups), plus the
+// OpenSSH version. laddr is a shell word (quoted address or command
+// substitution); empty falls back to a tailnet address. Needs root.
+func sshdEffectiveScript(user, laddr string) string {
 	q := remote.Quote(user)
-	return "echo '@@version'; ssh -V 2>&1 || true\n" +
-		"echo '@@tailnet'; " + sshdSpec(q, checkTailnetPeer, checkTailnetLocal) +
-		"echo '@@public'; " + sshdSpec(q, checkPublicPeer, checkTailnetLocal) +
+	return "laddr=" + laddr + "\n[ -n \"$laddr\" ] || laddr=" + checkTailnetLocal + "\n" +
+		"echo '@@version'; ssh -V 2>&1 || true\n" +
+		"echo '@@groups'; id -Gn " + q + " 2>/dev/null || true\n" +
+		"echo '@@tailnet'; " + sshdSpec(q, checkTailnetPeer, "$laddr") +
+		"echo '@@public'; " + sshdSpec(q, checkPublicPeer, "$laddr") +
 		"echo '@@publiclocal'; " + sshdSpec(q, checkTailnetPeer, checkPublicLocal) +
-		"echo '@@other'; " + sshdSpec("root", checkTailnetPeer, checkTailnetLocal)
+		"echo '@@other'; " + sshdSpec("root", checkTailnetPeer, "$laddr")
 }
+
+// doctorLaddr is the shell word for the Server's first tailnet address.
+const doctorLaddr = `"$(tailscale ip 2>/dev/null | head -n 1)"`
 
 // sshdInstallScript installs the drop-in from stdin, keeping the previous
 // one as .yoho-old until the reload succeeds (sshdReloadScript) or the
@@ -445,7 +472,7 @@ func sshdEffectiveScript(user string) string {
 // config before the change, to catch a leaking Match), checks `sshd -t`
 // (restoring on failure), and prints the sshdEffectiveScript sections.
 // Without an OpenSSH server it prints only @@absent.
-func sshdInstallScript(user string) string {
+func sshdInstallScript(user, laddr string) string {
 	return "set -eu\nPATH=\"$PATH:/usr/sbin:/sbin\"\n" +
 		"if ! command -v sshd >/dev/null 2>&1; then cat >/dev/null; echo '@@absent'; exit 0; fi\n" +
 		"f=" + remote.Quote(gateSSHDConfig) + "\n" +
@@ -457,7 +484,7 @@ func sshdInstallScript(user string) string {
 		"mv -f \"$t\" \"$f\"\ntrap - EXIT\n" +
 		"if ! sshd -t; then\n" + restoreDropIn +
 		"  echo 'sshd -t refused the Gate drop-in; restored the previous one' >&2; exit 1\nfi\n" +
-		sshdEffectiveScript(user)
+		sshdEffectiveScript(user, remote.Quote(laddr))
 }
 
 // restoreDropIn puts back the drop-in saved by sshdInstallScript (or
@@ -482,15 +509,29 @@ func sshdReloadScript() string {
 
 // sshdAllowScript removes the drop-in of a tailnet Gate (back to public):
 // it checks `sshd -t` and reloads sshd, putting the drop-in back if either
-// fails. It prints removed or none, or fails.
-func sshdAllowScript() string {
+// fails. A .yoho-old left by an interrupted earlier attempt (renamed, not
+// reloaded) is finished the same way. With force (a network switch) it
+// reloads even when there is nothing to remove, so the running daemon
+// matches the files before gate.json changes. It prints removed,
+// reloaded or none, or fails.
+func sshdAllowScript(force bool) string {
+	f := "0"
+	if force {
+		f = "1"
+	}
 	return "set -eu\nPATH=\"$PATH:/usr/sbin:/sbin\"\n" + reloadSSHDFunc +
-		"f=" + remote.Quote(gateSSHDConfig) + "\n" +
-		"if [ ! -e \"$f\" ]; then echo none; exit 0; fi\n" +
-		"rm -f \"$f.yoho-old\" \"$f.yoho-none\"\nmv -f \"$f\" \"$f.yoho-old\"\n" +
-		"if ! sshd -t; then mv -f \"$f.yoho-old\" \"$f\"; echo 'sshd -t fails without the Gate drop-in; kept it' >&2; exit 1; fi\n" +
-		"if ! reload_sshd; then mv -f \"$f.yoho-old\" \"$f\"; echo 'could not reload sshd; kept the Gate drop-in' >&2; exit 1; fi\n" +
-		"rm -f \"$f.yoho-old\"\necho removed\n"
+		"f=" + remote.Quote(gateSSHDConfig) + "\nforce=" + f + "\n" +
+		"changed=0\n" +
+		"if [ -e \"$f\" ]; then rm -f \"$f.yoho-old\" \"$f.yoho-none\"; mv -f \"$f\" \"$f.yoho-old\"; changed=1\n" +
+		"elif [ -e \"$f.yoho-old\" ]; then changed=1\nfi\n" +
+		"rm -f \"$f.yoho-none\"\n" +
+		"if [ \"$changed\" = 0 ] && [ \"$force\" = 0 ]; then echo none; exit 0; fi\n" +
+		"if command -v sshd >/dev/null 2>&1; then\n" +
+		"  if ! sshd -t; then [ ! -e \"$f.yoho-old\" ] || mv -f \"$f.yoho-old\" \"$f\"; echo 'sshd -t fails without the Gate drop-in; kept it' >&2; exit 1; fi\n" +
+		"  if ! reload_sshd; then [ ! -e \"$f.yoho-old\" ] || mv -f \"$f.yoho-old\" \"$f\"; echo 'could not reload sshd; kept the Gate drop-in' >&2; exit 1; fi\n" +
+		"fi\n" +
+		"rm -f \"$f.yoho-old\"\n" +
+		"if [ \"$changed\" = 1 ]; then echo removed; else echo reloaded; fi\n"
 }
 
 // sshdSettings parses `sshd -T` output: lowercased keyword → values (one
@@ -537,8 +578,11 @@ func openSSHVersion(s string) (int, int, bool) {
 }
 
 // listensOnTailnet reports whether sshd's effective ListenAddress values
-// include port 22 on a wildcard or tailnet address.
-func listensOnTailnet(s map[string][]string) bool {
+// include port 22 on one of the Server's tailnet addresses ips: the
+// address itself, or the wildcard of its family (sshd binds :: with
+// IPV6_V6ONLY, so 0.0.0.0 covers IPv4 and :: covers IPv6 only). Without
+// ips it accepts any tailnet address.
+func listensOnTailnet(s map[string][]string, ips []netip.Addr) bool {
 	for _, la := range s["listenaddress"] {
 		host, port, ok := strings.Cut(strings.TrimPrefix(la, "["), "]:")
 		if !ok {
@@ -554,14 +598,80 @@ func listensOnTailnet(s map[string][]string) bool {
 		if port != "22" {
 			continue
 		}
-		if host == "0.0.0.0" || host == "::" {
-			return true
+		a, err := netip.ParseAddr(host)
+		if err != nil {
+			continue
 		}
-		if a, err := netip.ParseAddr(host); err == nil && gate.TailnetAddr(a) {
-			return true
+		a = a.Unmap()
+		if len(ips) == 0 {
+			if a.IsUnspecified() || gate.TailnetAddr(a) {
+				return true
+			}
+			continue
+		}
+		for _, ip := range ips {
+			if a == ip || a.IsUnspecified() && a.Is4() == ip.Is4() {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// sshdPatternMatch reports whether an sshd AllowUsers/DenyUsers pattern
+// (USER or USER@HOST, with * and ? wildcards; HOST may be a CIDR) selects
+// user connecting from peer.
+func sshdPatternMatch(pattern, user, peer string) bool {
+	u, host, hasHost := strings.Cut(pattern, "@")
+	if ok, _ := path.Match(u, user); !ok {
+		return false
+	}
+	if !hasHost {
+		return true
+	}
+	if p, err := netip.ParsePrefix(host); err == nil {
+		a, err := netip.ParseAddr(peer)
+		return err == nil && p.Contains(a)
+	}
+	ok, _ := path.Match(host, peer)
+	return ok
+}
+
+// sshdAdmits returns why sshd's user and group lists keep user (with
+// groups) out when connecting from peer, or "".
+func sshdAdmits(s map[string][]string, user string, groups []string, peer string) string {
+	fields := func(k string) []string {
+		var out []string
+		for _, v := range s[k] {
+			out = append(out, strings.Fields(v)...)
+		}
+		return out
+	}
+	anyGroup := func(patterns []string) string {
+		for _, p := range patterns {
+			for _, g := range groups {
+				if ok, _ := path.Match(p, g); ok {
+					return p
+				}
+			}
+		}
+		return ""
+	}
+	for _, p := range fields("denyusers") {
+		if sshdPatternMatch(p, user, peer) {
+			return "DenyUsers " + p + " denies " + user + " (a global DenyUsers beats the tailnet Match)"
+		}
+	}
+	if p := anyGroup(fields("denygroups")); p != "" {
+		return "DenyGroups " + p + " denies " + user
+	}
+	if allow := fields("allowusers"); len(allow) > 0 && !slices.ContainsFunc(allow, func(p string) bool { return sshdPatternMatch(p, user, peer) }) {
+		return "AllowUsers (" + strings.Join(allow, " ") + ") does not admit " + user
+	}
+	if allow := fields("allowgroups"); len(allow) > 0 && anyGroup(allow) == "" {
+		return "AllowGroups (" + strings.Join(allow, " ") + ") admits none of " + user + "'s groups (" + strings.Join(groups, " ") + ")"
+	}
+	return ""
 }
 
 // leakKeys are root's settings that the Gate's drop-in must not change.
@@ -570,7 +680,7 @@ var leakKeys = []string{"passwordauthentication", "pubkeyauthentication", "permi
 // judgeSSHD checks the effective sshd configuration of a tailnet Gate (the
 // sshdEffectiveScript sections, and @@baseline when install captured it)
 // and returns what is wrong.
-func judgeSSHD(user string, secs map[string]string) []string {
+func judgeSSHD(user string, ips []netip.Addr, secs map[string]string) []string {
 	var bad []string
 	if maj, min, ok := openSSHVersion(secs["version"]); ok && (maj < 7 || maj == 7 && min < 4) {
 		bad = append(bad, fmt.Sprintf("OpenSSH %d.%d is too old; a tailnet Gate needs 7.4 or newer", maj, min))
@@ -599,8 +709,8 @@ func judgeSSHD(user string, secs map[string]string) []string {
 			bad = append(bad, fmt.Sprintf("tailnet peers: %s is %q, want %q", k, got, want[k]))
 		}
 	}
-	if sshdDenies(tn, user) {
-		bad = append(bad, "tailnet peers: sshd denies "+user+" (a global DenyUsers beats the tailnet Match)")
+	if why := sshdAdmits(tn, user, strings.Fields(secs["groups"]), checkTailnetPeer); why != "" {
+		bad = append(bad, "tailnet peers: "+why)
 	}
 	for _, v := range tn["acceptenv"] {
 		for _, p := range strings.Fields(v) {
@@ -611,8 +721,16 @@ func judgeSSHD(user string, secs map[string]string) []string {
 			}
 		}
 	}
-	if !listensOnTailnet(tn) {
-		bad = append(bad, "sshd does not listen on port 22 on a tailnet or wildcard address (ListenAddress: "+strings.Join(tn["listenaddress"], ", ")+")")
+	if !listensOnTailnet(tn, ips) {
+		where := "a tailnet address"
+		if len(ips) > 0 {
+			var addrs []string
+			for _, ip := range ips {
+				addrs = append(addrs, ip.String())
+			}
+			where = "the Server's tailnet address (" + strings.Join(addrs, ", ") + ")"
+		}
+		bad = append(bad, "sshd does not listen on port 22 on "+where+" or its family's wildcard (ListenAddress: "+strings.Join(tn["listenaddress"], ", ")+")")
 	}
 	if !sshdDenies(sshdSettings(secs["public"]), user) {
 		bad = append(bad, "sshd does not deny "+user+" to peers outside the tailnet")
@@ -639,7 +757,13 @@ func judgeSSHD(user string, secs map[string]string) []string {
 // drop-in, checks the effective configuration for both address classes,
 // and reloads sshd (always, so a daemon that missed an earlier reload
 // catches up). A failed check or reload restores the previous drop-in.
-func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string) error {
+func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string, ts *tailscaleSelf) error {
+	ips := ts.addrs()
+	if len(ips) == 0 {
+		err := errors.New("tailscale reports no tailnet address for the Server")
+		a.ui.Step(h.Name(), "OpenSSH serves %s only from the tailnet", user).Fail(err, "check `tailscale status` on the Server")
+		return &silentError{err}
+	}
 	step := a.ui.Step(h.Name(), "Authorized keys command %s", gateKeysPath)
 	if err := h.Run(ctx, remote.Cmd{Script: rootFileInstallScript(gateKeysPath, "0755"), Stdin: strings.NewReader(gateKeysScript(user, gateTailnetCommand())), Sudo: true}); err != nil {
 		step.Fail(err, "")
@@ -657,7 +781,7 @@ func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string
 	}
 	step.Done()
 	step = a.ui.Step(h.Name(), "OpenSSH serves %s only from the tailnet (%s)", user, gateSSHDConfig)
-	out, err = h.Output(ctx, remote.Cmd{Script: sshdInstallScript(user), Stdin: strings.NewReader(sshdTailnetConfig(user)), Sudo: true})
+	out, err = h.Output(ctx, remote.Cmd{Script: sshdInstallScript(user, ips[0].String()), Stdin: strings.NewReader(sshdTailnetConfig(user)), Sudo: true})
 	if err != nil {
 		step.Fail(err, "check `sshd -t` on the Server; a tailnet Gate needs OpenSSH 8.2+ with `Include /etc/ssh/sshd_config.d/*.conf`")
 		return &silentError{err}
@@ -668,10 +792,10 @@ func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string
 		step.Fail(err, "install openssh-server; a tailnet Gate is served by OpenSSH")
 		return &silentError{err}
 	}
-	if bad := judgeSSHD(user, secs); len(bad) > 0 {
+	if bad := judgeSSHD(user, ips, secs); len(bad) > 0 {
 		_ = h.Run(ctx, remote.Cmd{Script: sshdRestoreScript(), Sudo: true})
 		err := errors.New("the effective sshd configuration is not what a tailnet Gate needs: " + strings.Join(bad, "; "))
-		step.Fail(err, "sshd must read /etc/ssh/sshd_config.d/*.conf (an `Include` at the top of /etc/ssh/sshd_config), listen on port 22 on the tailnet, and the main config must not override the drop-in; the previous drop-in was restored")
+		step.Fail(err, "sshd must read /etc/ssh/sshd_config.d/*.conf (an `Include` at the top of /etc/ssh/sshd_config), listen on port 22 on the tailnet, admit "+user+" in any AllowUsers/AllowGroups, and the main config must not override the drop-in; the previous drop-in was restored")
 		return &silentError{err}
 	}
 	r, err := h.Output(ctx, remote.Cmd{Script: sshdReloadScript(), Sudo: true})
@@ -686,9 +810,11 @@ func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string
 	return nil
 }
 
-// allowGateSSHD removes a tailnet Gate's drop-in when going back to public.
-func (a *app) allowGateSSHD(ctx context.Context, h remote.Host) error {
-	out, err := h.Output(ctx, remote.Cmd{Script: sshdAllowScript(), Sudo: true})
+// allowGateSSHD removes a tailnet Gate's drop-in when going back to
+// public (also finishing an interrupted earlier attempt); on a network
+// switch it reloads sshd even with nothing to remove.
+func (a *app) allowGateSSHD(ctx context.Context, h remote.Host, switching bool) error {
+	out, err := h.Output(ctx, remote.Cmd{Script: sshdAllowScript(switching), Sudo: true})
 	if err != nil {
 		step := a.ui.Step(h.Name(), "Remove %s (public Gate)", gateSSHDConfig)
 		step.Fail(err, "check `sshd -t` and `systemctl status ssh` on the Server, then run `yoho access install --network public` again")
@@ -742,22 +868,18 @@ func selectorConflict(m *gate.Members, name string, mem gate.Member) error {
 // tailnetKeyName is the key Yoho makes for a Member with no SSH key.
 const tailnetKeyName = "tailnet-gate_ed25519"
 
-// tailnetIdentity returns the key to offer a tailnet Gate: "" when the
-// agent holds a key, else Yoho's own passphrase-less key under
-// configDir/yoho, made with keygen on first use. A default key in ~/.ssh
-// is not enough: it may have a passphrase, which BatchMode cannot ask
-// for. The Gate accepts any key; the tailnet identity is the credential.
-// configErr is os.UserConfigDir's error: the key is never written to a
-// relative path.
-func tailnetIdentity(configDir string, configErr error, agentHasKeys bool, keygen func(path string) error) (string, error) {
-	if agentHasKeys {
-		return "", nil
-	}
+// tailnetIdentity returns Yoho's own passphrase-less key for a tailnet
+// Gate, under configDir/yoho, made with keygen on first use. The CLI
+// passes it with -i, so ssh offers it whatever the agent, IdentitiesOnly
+// or a passphrase on a default key would do; the Gate accepts any key, and
+// the tailnet identity is the credential. configErr is os.UserConfigDir's
+// error: the key is never written to a relative path.
+func tailnetIdentity(configDir string, configErr error, keygen func(path string) error) (string, error) {
 	if configErr != nil || configDir == "" || !filepath.IsAbs(configDir) {
 		if configErr == nil {
 			configErr = fmt.Errorf("%q is not an absolute directory", configDir)
 		}
-		return "", fmt.Errorf("no place for the tailnet Gate's SSH key (%v); load a key into ssh-agent, or set XDG_CONFIG_HOME/HOME", configErr)
+		return "", fmt.Errorf("no place for the tailnet Gate's SSH key (%v); set XDG_CONFIG_HOME or HOME", configErr)
 	}
 	p := filepath.Join(configDir, "yoho", tailnetKeyName)
 	if _, err := os.Stat(p); err == nil {
@@ -770,16 +892,6 @@ func tailnetIdentity(configDir string, configErr error, agentHasKeys bool, keyge
 		return "", fmt.Errorf("make an SSH key for the tailnet Gate: %w", err)
 	}
 	return p, nil
-}
-
-// agentHasKeys reports whether ssh-agent holds at least one key
-// (`ssh-add -L` exits 0 with a key line).
-func agentHasKeys() bool {
-	if os.Getenv("SSH_AUTH_SOCK") == "" {
-		return false
-	}
-	out, err := exec.Command("ssh-add", "-L").Output()
-	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
 // sshKeygen makes a passphrase-less ed25519 key at p.
