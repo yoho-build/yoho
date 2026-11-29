@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -557,42 +558,66 @@ func TestGatePartialArchiveValidatesLoadedIndex(t *testing.T) {
 	}
 }
 
-// A PAX sparse entry expands to logical bytes that never pass the stream
-// limit; the Gate must refuse it before writing them.
-func TestGatePartialArchiveRefusesSparseOversize(t *testing.T) {
-	setup(t, "")
-	writeSettings(t, Settings{})
-	ref := "yoho/shop-production-web:v2"
+func sparseArchive(t *testing.T, prefix []byte, realSize int64) []byte {
+	t.Helper()
 	name := "blobs/sha256/" + strings.Repeat("a", 64)
-	const realSize = 8 << 20
 	pax := paxRecord("GNU.sparse.major", "1") + paxRecord("GNU.sparse.minor", "0") +
 		paxRecord("GNU.sparse.name", name) + paxRecord("GNU.sparse.realsize", fmt.Sprint(realSize))
 	sparseMap := pad512([]byte(fmt.Sprintf("1\n%d\n1\n", realSize-1)))
 	data := append(sparseMap, 'x')
 
-	var raw []byte
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	for _, e := range []struct {
+	entries := []struct {
 		n string
 		b []byte
-	}{{"oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`)}, {"index.json", []byte(`{"schemaVersion":2,"manifests":[]}`)}} {
-		tw.WriteHeader(&tar.Header{Name: e.n, Mode: 0o644, Size: int64(len(e.b)), Typeflag: tar.TypeReg})
+	}{{"oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`)}, {"index.json", []byte(`{"schemaVersion":2,"manifests":[]}`)}}
+	if prefix != nil {
+		entries = append(entries, struct {
+			n string
+			b []byte
+		}{"blobs/sha256/" + strings.TrimPrefix(digestOf(prefix), "sha256:"), prefix})
+	}
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e.n, Mode: 0o644, Size: int64(len(e.b)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
 		tw.Write(e.b)
 	}
 	tw.Flush()
-	raw = append(raw, buf.Bytes()...)
+	raw := append([]byte{}, buf.Bytes()...)
 	raw = append(raw, tarBlock("PaxHeaders/x", 'x', int64(len(pax)))...)
 	raw = append(raw, pad512([]byte(pax))...)
 	raw = append(raw, tarBlock("GNUSparseFile.0/x", '0', int64(len(data)))...)
 	raw = append(raw, pad512(data)...)
-	raw = append(raw, make([]byte, 1024)...)
+	return append(raw, make([]byte, 1024)...)
+}
 
-	run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
-	err := run(raw, Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30})
-	var ge *remote.GateError
-	if !errors.As(err, &ge) || ge.Code != "denied" {
-		t.Fatalf("sparse entry beyond the limit must be refused as too large, got %v", err)
+// A PAX sparse entry expands to logical bytes that never pass the stream
+// limit; the Gate must refuse it before writing them, also when the declared
+// size would overflow the running total.
+func TestGatePartialArchiveRefusesSparseOversize(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	ref := "yoho/shop-production-web:v2"
+	for name, raw := range map[string][]byte{
+		"over limit": sparseArchive(t, nil, 8<<20),
+		"overflow":   sparseArchive(t, []byte("small"), math.MaxInt64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
+			done := make(chan error, 1)
+			go func() { done <- run(raw, Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30}) }()
+			select {
+			case err := <-done:
+				var ge *remote.GateError
+				if !errors.As(err, &ge) || ge.Code != "denied" {
+					t.Fatalf("sparse entry beyond the limit must be refused as too large, got %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("sparse entry was written to disk")
+			}
+		})
 	}
 }
 

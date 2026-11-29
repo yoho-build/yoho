@@ -511,9 +511,10 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 			if !transport.ValidSHA256Digest(digest) {
 				return invalid(fmt.Sprintf("image archive: invalid blob path %q", name))
 			}
-			if declared += hdr.Size; hdr.Size < 0 || (l.MaxUploadBytes > 0 && declared > l.MaxUploadBytes) {
+			if hdr.Size < 0 || (l.MaxUploadBytes > 0 && hdr.Size > l.MaxUploadBytes-declared) {
 				return tooLarge(l.MaxUploadBytes)
 			}
+			declared += hdr.Size
 			bf, err := os.OpenFile(filepath.Join(blobDir, hexDigest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				return err
@@ -602,7 +603,8 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 		}
 	}
 	reused := map[string]int64{}
-	walked := map[string]bool{}
+	walked := map[string]bool{}     // descriptors walked
+	checkedCfg := map[string]bool{} // configs whose labels were checked
 
 	var walkDesc func(desc ociDesc, depth int) error
 	walkDesc = func(desc ociDesc, depth int) error {
@@ -640,24 +642,27 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 			if !transport.ValidSHA256Digest(doc.Config.Digest) {
 				return invalid(fmt.Sprintf("image archive: invalid config digest %q", doc.Config.Digest))
 			}
-			cfgBytes, err := readUploadedMeta(doc.Config.Digest)
-			if err != nil {
-				return err
-			}
-			if doc.Config.Size > 0 && int64(len(cfgBytes)) != doc.Config.Size {
+			if sz, ok := uploaded[doc.Config.Digest]; ok && doc.Config.Size > 0 && sz != doc.Config.Size {
 				return invalid(fmt.Sprintf("image archive: config blob %s size mismatch", doc.Config.Digest))
 			}
-			// Check ownership labels on uploaded image configs: refuse configs
-			// claiming another App Destination.
-			appLbl, destLbl, err := configLabels(cfgBytes)
-			if err != nil {
-				return invalid("image archive parse config " + doc.Config.Digest + ": " + err.Error())
-			}
-			if appLbl != "" && appLbl != c.req.App {
-				return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelApp, appLbl, c.req.App), "")
-			}
-			if destLbl != "" && destLbl != c.req.Destination {
-				return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelDestination, destLbl, c.req.Destination), "")
+			// Check ownership labels on uploaded image configs (once per
+			// digest): refuse configs claiming another App Destination.
+			if !checkedCfg[doc.Config.Digest] {
+				checkedCfg[doc.Config.Digest] = true
+				cfgBytes, err := readUploadedMeta(doc.Config.Digest)
+				if err != nil {
+					return err
+				}
+				appLbl, destLbl, err := configLabels(cfgBytes)
+				if err != nil {
+					return invalid("image archive parse config " + doc.Config.Digest + ": " + err.Error())
+				}
+				if appLbl != "" && appLbl != c.req.App {
+					return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelApp, appLbl, c.req.App), "")
+				}
+				if destLbl != "" && destLbl != c.req.Destination {
+					return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelDestination, destLbl, c.req.Destination), "")
+				}
 			}
 			markRef(doc.Config.Digest)
 
