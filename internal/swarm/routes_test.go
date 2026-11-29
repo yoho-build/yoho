@@ -278,3 +278,26 @@ func TestSwarmDesiredRoutesMatchReplicaModes(t *testing.T) {
 		}
 	}
 }
+
+// A root route this Release drops is removed by removeRoutes, so it must not
+// lend its TLS setting to a path-prefix route in the inherited-TLS preflight.
+func TestSwarmRoutePreflightIgnoresDroppedRootTLS(t *testing.T) {
+	withRoot(t)
+	h := newFake(newSim())
+	respond := h.respond
+	h.respond = func(script string) (string, error) {
+		if strings.Contains(script, "kamal-proxy list --json") {
+			return `{"shop-production-old":{"hosts":["plain.example.com"],"targets":["yoho-shop-production_old:3000"],"tls":true}}`, nil
+		}
+		return respond(script)
+	}
+	d := testDeploy(t, h, nil)
+	desired := []proxy.Route{
+		{Service: "shop-production-secure", Hosts: []string{"secure.example.com"}, TLS: true},
+		{Service: "shop-production-api", Hosts: []string{"plain.example.com", "secure.example.com"}, PathPrefixes: []string{"/v1"}},
+	}
+	var tlsErr *proxy.InheritedTLSError
+	if err := preflightRoutes(context.Background(), d, desired); !errors.As(err, &tlsErr) {
+		t.Fatalf("dropped root route counted for inherited TLS: %v", err)
+	}
+}

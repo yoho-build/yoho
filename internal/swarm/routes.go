@@ -97,8 +97,20 @@ func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route)
 		if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
 			return fmt.Errorf("Server %s: %w", s.Name, err)
 		}
-		// Swarm keeps routes the Release drops, so only desired routes replace.
-		if err := proxy.CheckInheritedTLS(desired, routes, nil); err != nil {
+		// removeRoutes drops this App Destination's routes that the Release
+		// no longer proxies, so they must not count as roots after deploy.
+		keep := map[string]bool{}
+		for _, rt := range desired {
+			keep[rt.Service] = true
+		}
+		gone := map[string]bool{}
+		prefix := deploy.RouteName(d.App, d.Destination, "")
+		for _, rt := range routes {
+			if strings.HasPrefix(rt.Service, prefix) && !keep[rt.Service] {
+				gone[rt.Service] = true
+			}
+		}
+		if err := proxy.CheckInheritedTLS(desired, routes, gone); err != nil {
 			return fmt.Errorf("Server %s: %w", s.Name, err)
 		}
 	}
