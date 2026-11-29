@@ -735,22 +735,40 @@ func (a *app) proxyConfig() config.ProxyConfig {
 	return p
 }
 
+// proxyTLS is the Service's tls setting, honoring its ssl alias.
+func proxyTLS(p *config.ServiceProxy) bool {
+	if p.SSL != nil {
+		return *p.SSL
+	}
+	return p.TLS
+}
+
 // urls returns a hint with where proxied Services answer.
 func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 	var urls []string
 	p := a.proxyConfig()
+	// kamal-proxy applies the TLS setting of a host's root-path Service to
+	// its path-prefix Services too.
+	rootTLS := map[string]bool{}
+	for _, ext := range r.Ext {
+		if ext.Proxy != nil && proxyTLS(ext.Proxy) && ext.Proxy.ServesRootPath() {
+			for _, h := range ext.Proxy.Hosts {
+				rootTLS[strings.ToLower(h)] = true
+			}
+		}
+	}
 	for _, name := range sortedKeys(r.Ext) {
 		ext := r.Ext[name]
 		if ext.Proxy == nil {
 			continue
 		}
-		scheme := "http"
-		if ext.Proxy.TLS {
-			scheme = "https"
-		}
 		prefixes := ext.Proxy.NormalizedPathPrefixes()
 		if len(ext.Proxy.Hosts) > 0 {
 			for _, h := range ext.Proxy.Hosts {
+				scheme := "http"
+				if proxyTLS(ext.Proxy) || rootTLS[strings.ToLower(h)] {
+					scheme = "https"
+				}
 				for _, pp := range prefixes {
 					if pp == "/" {
 						urls = append(urls, scheme+"://"+h)

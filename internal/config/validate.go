@@ -394,8 +394,10 @@ func (p ServiceProxy) ValidatePathPrefixes() error {
 		if strings.Contains(strings.TrimRight(raw, "/"), "//") {
 			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain empty path segments", raw)
 		}
-		if slices.Contains(strings.Split(raw, "/"), "..") {
-			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain '..' segments", raw)
+		// kamal-proxy matches the cleaned request path, so a prefix with
+		// "." or ".." segments could never match.
+		if segs := strings.Split(raw, "/"); slices.Contains(segs, "..") || slices.Contains(segs, ".") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain '.' or '..' segments", raw)
 		}
 		norm := "/" + strings.Trim(raw, "/")
 		if seen[norm] {

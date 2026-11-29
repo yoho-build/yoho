@@ -799,6 +799,15 @@ func (r *tunnelRouter) precheck(ctx context.Context, h plan.NamedHost, host, che
 		if err != nil {
 			return res, err
 		}
+		// The Service was picked by hostname; the inferred path must reach it
+		// too, not another route on the same host.
+		served, err := proxyRouteForPath(routes, owner, host, res.path)
+		if err != nil {
+			return res, fmt.Errorf("%w: GET %s on %s: %w", errNeedCheckPath, res.path, host, err)
+		}
+		if served.Service != rt.Service {
+			return res, fmt.Errorf("%w: GET %s on %s reaches route %s, not %s", errNeedCheckPath, res.path, host, served.Service, rt.Service)
+		}
 	}
 	res.network, res.ip, err = proxyAddrForConnector(ctx, h.Host, a.cfg.App, a.destName)
 	if err != nil {
@@ -826,13 +835,23 @@ func precheckHint(err error) string {
 	if errors.As(err, &fe) && fe.Hint != "" {
 		return fe.Hint
 	}
+	if errors.Is(err, errNeedCheckPath) {
+		return "pass --check-path with a path this App Destination's route serves with 2xx (see `yoho proxy status`)"
+	}
+	if errors.Is(err, errPathNotRouted) {
+		return "pass a --check-path under a path prefix the Proxy routes for the hostname (see `yoho proxy status`)"
+	}
 	if errors.Is(err, errNoRoute) {
 		return "deploy the App with x-yoho.proxy.hosts listing the hostname first"
 	}
 	return "fix the route (see `yoho proxy status` and `yoho app logs`), or pass --check-path for a path that answers 2xx"
 }
 
-var errNoRoute = errors.New("no Proxy route")
+var (
+	errNoRoute       = errors.New("no Proxy route")
+	errPathNotRouted = errors.New("the Proxy routes no path prefix")
+	errNeedCheckPath = errors.New("cannot infer a check path")
+)
 
 func routeHasHost(rt proxy.Route, host string) bool {
 	for _, h := range rt.Hosts {
@@ -865,6 +884,18 @@ func catchAll(rt proxy.Route) bool {
 		}
 	}
 	return true
+}
+
+// proxyMatchPath is the path kamal-proxy matches path prefixes against for a
+// request to checkPath: without query or fragment, URL-decoded and cleaned.
+func proxyMatchPath(checkPath string) string {
+	p := checkPath
+	if u, err := url.ParseRequestURI(checkPath); err == nil {
+		p = u.Path
+	} else if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	return path.Clean("/" + p)
 }
 
 func pathPrefixMatchLen(prefix, reqPath string) int {
@@ -900,33 +931,43 @@ func proxyRouteFor(routes []proxy.Route, owner, host string) (proxy.Route, error
 }
 
 // proxyRouteForPath is proxyRouteFor restricted to the longest matching path
-// prefix when checkPath is non-empty.
+// prefix when checkPath is non-empty. Like kamal-proxy, it picks the hostname
+// tier first (exact, wildcard, catch-all) and matches the path only within
+// that tier: a tier whose routes match no prefix of the path does not fall
+// through to the next.
 func proxyRouteForPath(routes []proxy.Route, owner, host, checkPath string) (proxy.Route, error) {
+	reqPath := ""
+	if checkPath != "" {
+		reqPath = proxyMatchPath(checkPath)
+	}
 	for _, pick := range []func(proxy.Route) bool{
 		func(rt proxy.Route) bool { return routeHasHost(rt, host) },
 		func(rt proxy.Route) bool { return routeHasWildcard(rt, host) },
 		catchAll,
 	} {
-		var ours, theirs []proxy.Route
+		var tier []proxy.Route
+		for _, rt := range routes {
+			if pick(rt) {
+				tier = append(tier, rt)
+			}
+		}
+		if len(tier) == 0 {
+			continue
+		}
 		bestLen := 0
-		if checkPath != "" {
-			for _, rt := range routes {
-				if !pick(rt) {
-					continue
-				}
-				if n := routePathMatchLen(rt, checkPath); n > bestLen {
+		if reqPath != "" {
+			for _, rt := range tier {
+				if n := routePathMatchLen(rt, reqPath); n > bestLen {
 					bestLen = n
 				}
 			}
 			if bestLen == 0 {
-				continue
+				return proxy.Route{}, fmt.Errorf("%w for %s%s: the routes for %s (%s) match none of its path", errPathNotRouted, host, checkPath, host, tier[0].Service)
 			}
 		}
-		for _, rt := range routes {
-			if !pick(rt) {
-				continue
-			}
-			if checkPath != "" && routePathMatchLen(rt, checkPath) != bestLen {
+		var ours, theirs []proxy.Route
+		for _, rt := range tier {
+			if reqPath != "" && routePathMatchLen(rt, reqPath) != bestLen {
 				continue
 			}
 			if strings.HasPrefix(rt.Service, owner) {
@@ -935,13 +976,11 @@ func proxyRouteForPath(routes []proxy.Route, owner, host, checkPath string) (pro
 				theirs = append(theirs, rt)
 			}
 		}
-		if len(ours) == 0 && len(theirs) > 0 {
+		if len(ours) == 0 {
 			return proxy.Route{}, fmt.Errorf("the Proxy serves %s with route %s, which is not this App Destination's", host, theirs[0].Service)
 		}
-		if len(ours) > 0 {
-			sort.SliceStable(ours, func(i, j int) bool { return rootRoute(ours[i]) && !rootRoute(ours[j]) })
-			return ours[0], nil
-		}
+		sort.SliceStable(ours, func(i, j int) bool { return rootRoute(ours[i]) && !rootRoute(ours[j]) })
+		return ours[0], nil
 	}
 	return proxy.Route{}, fmt.Errorf("%w for %s: the Proxy has no route of %s for it", errNoRoute, host, strings.TrimSuffix(owner, "-"))
 }
@@ -1024,10 +1063,10 @@ func currentPrecheckPath(ctx context.Context, h remote.Host, app, dest, service 
 	if err != nil {
 		return "", err
 	}
-	return precheckPathFor(p, rt), nil
+	return precheckPathFor(p, rt)
 }
 
-func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) string {
+func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) (string, error) {
 	hp := "/up"
 	strip := true
 	if p != nil {
@@ -1036,17 +1075,22 @@ func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) string {
 		}
 		strip = p.StripPathPrefixEnabled()
 	}
-	if rootRoute(rt) {
-		return hp
-	}
-	if !strip && routePathMatchLen(rt, hp) > 0 {
-		return hp
-	}
-	prefix := "/" + strings.Trim(rt.PathPrefixes[0], "/")
 	if !strings.HasPrefix(hp, "/") {
 		hp = "/" + hp
 	}
-	return strings.TrimRight(prefix, "/") + hp
+	if rootRoute(rt) {
+		return hp, nil
+	}
+	if !strip {
+		// The backend sees the request path unchanged, so only a health path
+		// under one of the route's prefixes reaches it.
+		if routePathMatchLen(rt, proxyMatchPath(hp)) > 0 {
+			return hp, nil
+		}
+		return "", fmt.Errorf("%w: %s keeps its path prefixes (strip_path_prefix: false) and its health_path %s is under none of %s", errNeedCheckPath, rt.Service, hp, strings.Join(rt.PathPrefixes, ", "))
+	}
+	prefix := "/" + strings.Trim(rt.PathPrefixes[0], "/")
+	return strings.TrimRight(prefix, "/") + hp, nil
 }
 
 // networksScript prints, for yoho-proxy, the yoho-tunnel connectors and

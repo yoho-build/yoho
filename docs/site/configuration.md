@@ -180,7 +180,7 @@ The Cloudflare API token needs Account > Cloudflare Tunnel > Edit. It is resolve
 | Key | Description |
 |---|---|
 | `proxy.hosts` | Hostnames routed to the Service. Empty: catch-all. Cannot be set with `custom_domains`. |
-| `proxy.path_prefixes` | Path prefixes routed to the Service (kamal-proxy `--path-prefix`, e.g. `[/v1, /healthz, /mcp]`). Empty serves `/`. Use `!override` in Destination compose overlays to replace rather than append. |
+| `proxy.path_prefixes` | Path prefixes routed to the Service (kamal-proxy `--path-prefix`, e.g. `[/v1, /healthz, /mcp]`). Empty serves `/`. Each entry starts with `/` and has no empty, `.` or `..` segments, query or fragment (kamal-proxy matches the decoded, cleaned request path). Use `!override` in Destination compose overlays to replace rather than append. |
 | `proxy.strip_path_prefix` | Strip the matched `path_prefix` before forwarding to the Service (kamal-proxy `--strip-path-prefix`). Default `true`; set `false` to forward the full path. |
 | `proxy.custom_domains.allow` | On-demand TLS for customer hostnames: a path on this Service or an absolute `http(s)` URL. Requires `tls: true` and no `hosts`. kamal-proxy GETs `?host=` and issues a certificate only on HTTP 200. See [Customer-owned domains](custom-domains.md). |
 | `proxy.port` | Container port. Default 80. |

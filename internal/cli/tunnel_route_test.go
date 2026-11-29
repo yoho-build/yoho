@@ -273,6 +273,12 @@ func TestTunnelRoutePrecheckFailureChangesNothing(t *testing.T) {
 		{"other App", func(f *routeFixture) {
 			f.h.routes = `{"blog-production-web":{"hosts":["app.example.com"],"targets":["c:1"]}}`
 		}, "not this App Destination's"},
+		{"health path routed to another App", func(f *routeFixture) {
+			// web's health path /healthz goes to blog's route on the same host,
+			// whose 2xx must not count for web.
+			f.h.routes = `{"shop-production-web":{"hosts":["app.example.com"],"targets":["c1:3000"]},` +
+				`"blog-production-health":{"hosts":["app.example.com"],"path_prefixes":["/healthz"],"targets":["c2:80"]}}`
+		}, "pass --check-path"},
 		{"no shared network", func(f *routeFixture) {
 			f.h.networks = strings.Replace(routeNetworks, "/yoho-tunnel|cloudflare/cloudflared:2026.10.0|yoho=172.18.0.3", "/yoho-tunnel|cloudflare/cloudflared:2026.10.0|host=", 1)
 		}, "shares no Docker network"},
@@ -718,13 +724,53 @@ func TestProxyRouteForPathPrefixes(t *testing.T) {
 
 	stripFalse := false
 	apiRoute := proxy.Route{Service: "shop-production-api", PathPrefixes: []string{"/v1", "/healthz"}}
-	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/up"}, apiRoute); got != "/v1/up" {
-		t.Errorf("strip=true precheck path = %q, want /v1/up", got)
+	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/up"}, apiRoute); err != nil || got != "/v1/up" {
+		t.Errorf("strip=true precheck path = %q %v, want /v1/up", got, err)
 	}
-	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/healthz", StripPathPrefix: &stripFalse}, apiRoute); got != "/healthz" {
-		t.Errorf("strip=false matching health_path = %q, want /healthz", got)
+	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/healthz", StripPathPrefix: &stripFalse}, apiRoute); err != nil || got != "/healthz" {
+		t.Errorf("strip=false matching health_path = %q %v, want /healthz", got, err)
 	}
-	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/up", StripPathPrefix: &stripFalse}, apiRoute); got != "/v1/up" {
-		t.Errorf("strip=false non-matching health_path = %q, want /v1/up", got)
+	// Without stripping, /v1/up would reach the backend as /v1/up: no guess.
+	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/up", StripPathPrefix: &stripFalse}, apiRoute); !errors.Is(err, errNeedCheckPath) {
+		t.Errorf("strip=false non-matching health_path = %q %v, want errNeedCheckPath", got, err)
+	} else if !strings.Contains(precheckHint(err), "--check-path") {
+		t.Errorf("hint = %q", precheckHint(err))
+	}
+}
+
+func TestProxyRouteForPathStaysInTheHostTier(t *testing.T) {
+	routes := []proxy.Route{
+		{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/api"}},
+		{Service: "shop-production-web", Hosts: []string{"*.example.com"}},
+	}
+	// kamal-proxy picks the exact-host tier; /up is not routed there and does
+	// not fall through to the wildcard.
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", "/up"); !errors.Is(err, errPathNotRouted) {
+		t.Fatalf("/up: %v %v", rt, err)
+	}
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", "/api/x"); err != nil || rt.Service != "shop-production-api" {
+		t.Fatalf("/api/x: %v %v", rt, err)
+	}
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "b.example.com", "/up"); err != nil || rt.Service != "shop-production-web" {
+		t.Fatalf("b.example.com: %v %v", rt, err)
+	}
+}
+
+func TestProxyRouteForPathMatchesTheCleanedDecodedPath(t *testing.T) {
+	routes := []proxy.Route{
+		{Service: "shop-production-web", Hosts: []string{"app.example.com"}},
+		{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/api"}},
+	}
+	for checkPath, want := range map[string]string{
+		"/api?x=1":       "shop-production-api",
+		"/%61pi/items":   "shop-production-api",
+		"/x/../api/v1":   "shop-production-api",
+		"/./api":         "shop-production-api",
+		"/api/../up":     "shop-production-web",
+		"/apix?q=/api/x": "shop-production-web",
+	} {
+		if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", checkPath); err != nil || rt.Service != want {
+			t.Errorf("%s: %v %v, want %s", checkPath, rt.Service, err, want)
+		}
 	}
 }
