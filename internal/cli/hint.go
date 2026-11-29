@@ -73,7 +73,23 @@ func hintFor(err error, def string) string {
 	if errors.As(err, &ge) && ge.Hint != "" {
 		return ge.Hint
 	}
+	if h := unsafePathHint(err); h != "" {
+		return h
+	}
 	return def
+}
+
+// unsafePathHint explains safepath ownership/mode failures, including the
+// common case of connecting as root against a yoho-owned <root>.
+func unsafePathHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "unsafe Backup path") || strings.Contains(msg, "unsafe audit log path") || strings.Contains(msg, "unsafe operation") {
+		return "every directory in the path must be owned by root or the connecting SSH user and not group- or other-writable; connect as setup.user (servers.<name>.ssh: <setup.user>@<host>) and, if files under " + release.Root + " belong to another user, run `sudo chown -R <setup.user> " + release.Root + "` or re-run `yoho setup` (never chown it to root unless setup.user is root); `yoho doctor` names the failing directory"
+	}
+	return ""
 }
 
 // lockHint is the next step when the Destination lock (or gate) is held:

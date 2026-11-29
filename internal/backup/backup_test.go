@@ -1261,3 +1261,464 @@ func TestRestoreVolumeShRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestParseExternalVolumes(t *testing.T) {
+	doc := []byte(`
+volumes:
+  blobs:
+    external: true
+    name: legacy_blobs
+  same:
+    external: true
+  legacy:
+    external:
+      name: old_data
+  managed:
+    name: custom_managed
+  plain: null
+`)
+	got, err := parseExternalVolumes(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got["blobs"] != "legacy_blobs" || got["same"] != "same" || got["legacy"] != "old_data" {
+		t.Fatalf("unexpected external volumes: %v", got)
+	}
+	if _, err := parseExternalVolumes([]byte("volumes:\n  bad:\n    external: true\n    name: 'bad;rm -rf /'\n")); err == nil {
+		t.Fatal("invalid external volume name accepted")
+	}
+}
+
+func TestRunExternalVolume(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	baseResp := dockerResponder(nil)
+	h := &fakeHost{
+		files: map[string][]byte{
+			composeFile: extComposeFile("app", "legacy_blobs"),
+		},
+		respond: func(ctx context.Context, s string) (string, error) {
+			switch {
+			case isCurrentProbe(s):
+				return "present\n", nil
+			case isLiveMountProbe(s):
+				return "ok\n", nil
+			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker volume ls -q --filter"):
+				return "", nil // external volume has no compose labels
+			case strings.Contains(s, "{{range .Mounts}}"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker ps -q --filter 'volume=legacy_blobs'"):
+				return "cid123\n", nil
+			}
+			return baseResp(ctx, s)
+		},
+	}
+	res, err := Run(context.Background(), RunOptions{
+		App: "shop", Destination: "production", Host: h,
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"app": {Volumes: []string{"blobs"}}},
+		Now:      func() time.Time { return time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("backup with external volume failed: %v\n%s", err, h.scripts())
+	}
+	if res == nil || !strings.Contains(h.scripts(), "'legacy_blobs:/data:ro'") {
+		t.Fatalf("did not mount external volume legacy_blobs:\n%s", h.scripts())
+	}
+
+	// Missing external volume fails clearly via docker volume inspect.
+	hMissing := &fakeHost{
+		files: map[string][]byte{
+			composeFile: extComposeFile("app", "missing_blobs"),
+		},
+		respond: dockerResponder(func(s string) (string, error) {
+			if isCurrentProbe(s) {
+				return "present\n", nil
+			}
+			if strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'missing_blobs'") {
+				return "", errors.New("Error: No such volume: missing_blobs")
+			}
+			return "", nil
+		}),
+	}
+	if _, err := Run(context.Background(), RunOptions{
+		App: "shop", Destination: "production", Host: hMissing,
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"app": {Volumes: []string{"blobs"}}},
+	}); err == nil || !strings.Contains(err.Error(), "missing_blobs") {
+		t.Fatalf("expected missing external volume error, got %v", err)
+	}
+}
+
+func TestRestoreExternalVolume(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	data := "/var/lib/yoho/backups/shop/production/restore-20261126T120000Z/data"
+	m := Manifest{App: "shop", Destination: "production", Services: map[string]ManifestService{
+		"db": {Volumes: map[string]string{"blobs": "db-blobs.tar.gz"}, Quiesce: "pause"},
+	}}
+	mj, _ := json.Marshal(m)
+	h := &fakeHost{
+		files: map[string][]byte{
+			composeFile:             extComposeFile("db", "legacy_blobs"),
+			data + "/manifest.json": mj,
+		},
+		respond: dockerResponder(func(s string) (string, error) {
+			switch {
+			case isCurrentProbe(s):
+				return "present\n", nil
+			case isLiveMountProbe(s):
+				return "ok\n", nil
+			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker volume ls -q --filter"):
+				return "", nil
+			case strings.Contains(s, "docker ps -aq --filter 'volume=legacy_blobs'"):
+				return "cid123\n", nil
+			}
+			return "", nil
+		}),
+	}
+	_, err := Restore(context.Background(), RestoreOptions{
+		App: "shop", Destination: "production", Host: h, Confirm: true,
+		ID:       "yoho-shop-production-20261126T120000Z.tar.gz",
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"db": {Volumes: []string{"blobs"}}},
+		Now:      func() time.Time { return time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("restore with external volume failed: %v\n%s", err, h.scripts())
+	}
+	if !strings.Contains(h.scripts(), "'legacy_blobs:/data'") {
+		t.Fatalf("restore did not target legacy_blobs:\n%s", h.scripts())
+	}
+}
+
+// isLiveMountProbe matches liveServiceMounts' runtime check.
+func isLiveMountProbe(s string) bool {
+	return strings.Contains(s, "label=com.docker.compose.service=") && strings.Contains(s, "echo ok")
+}
+
+// isCurrentProbe matches readDeployedVolumes' existence probe of current/.
+func isCurrentProbe(s string) bool { return strings.Contains(s, "then echo present; exit 0; fi") }
+
+// extComposeFile is a deployed compose file where svc mounts the external
+// volume key blobs (Docker name name).
+func extComposeFile(svc, name string) []byte {
+	return []byte("services:\n  " + svc + ":\n    image: x\n    volumes:\n      - type: volume\n        source: blobs\n        target: /data\n" +
+		"volumes:\n  blobs:\n    external: true\n    name: " + name + "\n")
+}
+
+func TestServiceVolumeMounts(t *testing.T) {
+	got, err := serviceVolumeMounts([]byte(`
+services:
+  app:
+    volumes:
+      - type: volume
+        source: blobs
+        target: /a
+      - type: bind
+        source: /srv/x
+        target: /b
+      - data:/c:ro
+      - ./local:/d
+      - /anon
+  other:
+    image: x
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got["app"]["blobs"] || !got["app"]["data"] || len(got["app"]) != 2 || len(got["other"]) != 0 {
+		t.Fatalf("mounts = %v", got)
+	}
+}
+
+// restoreOneVolume restores Service db's volume key. compose is the deployed
+// compose file (nil: none), probe the current/ existence answer, unsafe makes
+// the current/ path check fail, labelVolume "" makes label lookup find nothing.
+func restoreOneVolume(t *testing.T, key string, compose []byte, probe string, unsafe bool, labelVolume string) (*fakeHost, error) {
+	return restoreOneVolumeLive(t, key, compose, probe, unsafe, labelVolume, "ok\n")
+}
+
+// restoreOneVolumeLive is restoreOneVolume with the runtime mount answer.
+func restoreOneVolumeLive(t *testing.T, key string, compose []byte, probe string, unsafe bool, labelVolume, live string) (*fakeHost, error) {
+	t.Helper()
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	data := "/var/lib/yoho/backups/shop/production/restore-20261126T120000Z/data"
+	m := Manifest{App: "shop", Destination: "production", Services: map[string]ManifestService{
+		"db": {Volumes: map[string]string{key: "db-" + key + ".tar.gz"}, Quiesce: "pause"},
+	}}
+	mj, _ := json.Marshal(m)
+	files := map[string][]byte{data + "/manifest.json": mj}
+	if compose != nil {
+		files[composeFile] = compose
+	}
+	h := &fakeHost{
+		files: files,
+		respond: dockerResponder(func(s string) (string, error) {
+			switch {
+			case isCurrentProbe(s):
+				return probe, nil
+			case isLiveMountProbe(s):
+				return live, nil
+			case unsafe && strings.Contains(s, "yoho_owner '"+release.AppDir("shop", "production")+"/current'"):
+				return "", errors.New("unsafe Backup path: " + release.AppDir("shop", "production") + "/current")
+			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker ps -aq --filter 'volume=legacy_blobs'"):
+				return "cid123\n", nil
+			}
+			return "", nil
+		}),
+	}
+	if labelVolume == "" {
+		base := h.respond
+		h.respond = func(ctx context.Context, s string) (string, error) {
+			if strings.HasPrefix(s, "docker volume ls") {
+				return "", nil
+			}
+			return base(ctx, s)
+		}
+	}
+	_, err := Restore(context.Background(), RestoreOptions{
+		App: "shop", Destination: "production", Host: h, Confirm: true,
+		ID:       "yoho-shop-production-20261126T120000Z.tar.gz",
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"db": {Volumes: []string{key}}},
+		Now:      func() time.Time { return time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) },
+	})
+	return h, err
+}
+
+func TestRestoreRefusesDetachedExternalVolume(t *testing.T) {
+	// blobs is declared external, but Service db no longer mounts it.
+	detached := []byte("services:\n  db:\n    image: x\nvolumes:\n  blobs:\n    external: true\n    name: legacy_blobs\n")
+	h, err := restoreOneVolume(t, "blobs", detached, "present\n", false, "")
+	if err == nil || !strings.Contains(err.Error(), "not mounted by Service db") {
+		t.Fatalf("detached external volume not refused: %v", err)
+	}
+	if strings.Contains(h.scripts(), "legacy_blobs:/data") {
+		t.Fatalf("restore touched detached volume:\n%s", h.scripts())
+	}
+	// Another Service mounting it is not proof for db.
+	other := extComposeFile("app", "legacy_blobs")
+	if _, err := restoreOneVolume(t, "blobs", other, "present\n", false, ""); err == nil || !strings.Contains(err.Error(), "not mounted by Service db") {
+		t.Fatalf("external volume mounted by another Service not refused: %v", err)
+	}
+}
+
+func TestRestoreWithoutDeployedComposeUsesLabels(t *testing.T) {
+	// No current/: managed volumes still resolve by labels (pre-external behaviour).
+	h, err := restoreOneVolume(t, "pgdata", nil, "missing\n", false, "yoho-shop-production_pgdata")
+	if err != nil {
+		t.Fatalf("restore without deployed compose failed: %v\n%s", err, h.scripts())
+	}
+	if strings.Contains(h.scripts(), "yoho_owner '"+release.AppDir("shop", "production")+"/current'") {
+		t.Fatal("checked a missing current/ instead of falling back to labels")
+	}
+}
+
+func TestRestoreUnsafeDeployedCompose(t *testing.T) {
+	// Unsafe current/: managed volumes still resolve by labels.
+	if h, err := restoreOneVolume(t, "pgdata", extComposeFile("db", "legacy_blobs"), "present\n", true, "yoho-shop-production_pgdata"); err != nil {
+		t.Fatalf("managed volume with unsafe current/ failed: %v\n%s", err, h.scripts())
+	}
+	// A volume labels cannot find may be external: refuse with the path error, never trust the file.
+	h, err := restoreOneVolume(t, "blobs", extComposeFile("db", "legacy_blobs"), "present\n", true, "")
+	if err == nil || !strings.Contains(err.Error(), "unsafe Backup path") {
+		t.Fatalf("expected unsafe path error, got %v", err)
+	}
+	if strings.Contains(h.scripts(), "legacy_blobs") {
+		t.Fatalf("trusted an unsafe compose file:\n%s", h.scripts())
+	}
+}
+
+func TestRestoreExternalVolumeNeedsLiveMount(t *testing.T) {
+	for name, live := range map[string]string{
+		"no container":              "none\n",
+		"replaced by failed deploy": "missing cidnew\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, err := restoreOneVolumeLive(t, "blobs", extComposeFile("db", "legacy_blobs"), "present\n", false, "", live)
+			if err == nil || !strings.Contains(err.Error(), "refusing") {
+				t.Fatalf("restore without live mount proof not refused: %v", err)
+			}
+			if strings.Contains(h.scripts(), "legacy_blobs:/data") {
+				t.Fatalf("restore touched unproven volume:\n%s", h.scripts())
+			}
+		})
+	}
+}
+
+func TestRestoreUnreadableDeployedComposeUsesLabels(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	h := &fakeHost{respond: func(ctx context.Context, s string) (string, error) {
+		if isCurrentProbe(s) {
+			return "present\n", nil
+		}
+		if strings.HasPrefix(s, "docker volume ls") {
+			return "yoho-shop-production_pgdata", nil
+		}
+		return "", nil
+	}}
+	d, err := readDeployedVolumes(context.Background(), &unreadableHost{fakeHost: h, path: composeFile}, "shop", "production")
+	if err != nil || d == nil || d.unread == nil {
+		t.Fatalf("unreadable compose: d=%+v err=%v", d, err)
+	}
+	if name, err := d.volumeName(context.Background(), h, "yoho-shop-production", "db", "pgdata", "compose"); err != nil || name != "yoho-shop-production_pgdata" {
+		t.Fatalf("label lookup with unreadable compose: %q %v", name, err)
+	}
+}
+
+// unreadableHost fails ReadFile of path with a permission error.
+type unreadableHost struct {
+	*fakeHost
+	path string
+}
+
+func (u *unreadableHost) ReadFile(ctx context.Context, p string, sudo bool) ([]byte, error) {
+	if p == u.path {
+		return nil, os.ErrPermission
+	}
+	return u.fakeHost.ReadFile(ctx, p, sudo)
+}
+
+// TestLiveServiceMountsScript runs the Compose check against a fake docker.
+func TestLiveServiceMountsScript(t *testing.T) {
+	// The fake lists regular containers only when asked to exclude one-offs
+	// (oneoff=False); oneoffs are listed otherwise. So a one-off-only Service
+	// proves nothing and the filter must be passed.
+	for name, tc := range map[string]struct {
+		regular, oneoff, mounts string
+		want                    string
+	}{
+		"mounted":         {"c1 c2", "", "legacy_blobs other", ""},
+		"replaced":        {"c1", "", "other", "does not mount it"},
+		"no object":       {"", "", "", "no deployed container"},
+		"only a one-off":  {"", "o1", "legacy_blobs", "no deployed container"},
+		"one-off ignored": {"c1", "o1", "legacy_blobs", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			fake := "#!/bin/sh\ncase \"$1\" in ps) case \"$*\" in *com.docker.compose.oneoff=False*) l=" + remote.Quote(tc.regular) + ";; *) l=" + remote.Quote(tc.regular+" "+tc.oneoff) + ";; esac; echo \"$l\" | tr ' ' '\\n' | sed '/^$/d';; inspect) echo " + remote.Quote(tc.mounts) + ";; esac\n"
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			err := liveServiceMounts(context.Background(), &remote.Local{}, "yoho-shop-production", "db", "legacy_blobs")
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSwarmExternalVolumeRefused(t *testing.T) {
+	d, err := parseDeployedVolumes(extComposeFile("db", "legacy_blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{}
+	if _, err := d.volumeName(context.Background(), h, "yoho-shop-production", "db", "blobs", "swarm"); err == nil || !strings.Contains(err.Error(), "not supported for Swarm") {
+		t.Fatalf("swarm external volume not refused: %v", err)
+	}
+	if len(h.cmds) != 0 {
+		t.Fatalf("ran commands before refusing: %v", h.scripts())
+	}
+}
+
+// TestReadDeployedVolumesProbe runs the real current/ probe: missing is
+// "not deployed", an unsearchable parent is a kept, unread error.
+func TestReadDeployedVolumesProbe(t *testing.T) {
+	base := privateTemp(t)
+	old := release.Root
+	release.Root = filepath.Join(base, "yoho")
+	t.Cleanup(func() { release.Root = old })
+	appDir := release.AppDir("shop", "production")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := readDeployedVolumes(context.Background(), &remote.Local{}, "shop", "production")
+	if err != nil || d != nil {
+		t.Fatalf("missing current/: d=%+v err=%v", d, err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can search any directory")
+	}
+	if err := os.Chmod(filepath.Dir(appDir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Dir(appDir), 0o700) })
+	d, err = readDeployedVolumes(context.Background(), &remote.Local{}, "shop", "production")
+	if err != nil || d == nil || d.unread == nil || !strings.Contains(d.unread.Error(), "not searchable") {
+		t.Fatalf("unsearchable parent: d=%+v err=%v", d, err)
+	}
+}
+
+func TestComposeRestoreChecksSwarmSpecs(t *testing.T) {
+	spec := `{"ID":"other_web","Labels":{"yoho.app":"","yoho.destination":"","com.docker.stack.namespace":"other"},"Mounts":[{"Type":"volume","Source":"legacy_blobs"}]}`
+	for name, tc := range map[string]struct {
+		state string
+		want  string
+	}{
+		"manager with foreign spec": {"active|true", "Swarm Service other_web, which a Compose restore cannot stop"},
+		"worker":                    {"active|false", "cannot be checked"},
+		"no swarm":                  {"inactive|false", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &fakeHost{respond: func(_ context.Context, s string) (string, error) {
+				switch {
+				case strings.Contains(s, "docker info -f"):
+					return tc.state, nil
+				case strings.Contains(s, "docker service ls -q"):
+					return "sid1", nil
+				case strings.Contains(s, "docker service inspect"):
+					return spec, nil
+				}
+				return "", nil
+			}}
+			err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "compose")
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegularObjectsDropsOneOffs(t *testing.T) {
+	objs := []restoreObject{
+		{ID: "o1", Labels: map[string]string{"com.docker.compose.oneoff": "True"}},
+		{ID: "c1", Labels: map[string]string{"com.docker.compose.oneoff": "False"}},
+	}
+	if got := regularObjects(objs); len(got) != 1 || got[0].ID != "c1" {
+		t.Fatalf("regular = %+v", got)
+	}
+	if got := regularObjects(objs[:1]); len(got) != 0 {
+		t.Fatalf("one-off counted as deployed: %+v", got)
+	}
+}
+
+func TestComposeRestoreRefusesSameLabelSwarmSpec(t *testing.T) {
+	// A stale stack of this same App (runtime switch) is still a live user.
+	spec := `{"ID":"yoho-shop-production_db","Labels":{"yoho.app":"shop","yoho.destination":"production","com.docker.stack.namespace":"yoho-shop-production"},"Mounts":[{"Type":"volume","Source":"legacy_blobs"}]}`
+	h := &fakeHost{respond: func(_ context.Context, s string) (string, error) {
+		switch {
+		case strings.Contains(s, "docker info -f"):
+			return "active|true", nil
+		case strings.Contains(s, "docker service ls -q"):
+			return "sid1", nil
+		case strings.Contains(s, "docker service inspect"):
+			return spec, nil
+		}
+		return "", nil
+	}}
+	err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "compose")
+	if err == nil || !strings.Contains(err.Error(), "docker stack rm") {
+		t.Fatalf("same-label Swarm spec not refused: %v", err)
+	}
+	// The Swarm runtime still accepts its own stack's Service.
+	if err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "swarm"); err != nil {
+		t.Fatalf("swarm runtime refused its own Service: %v", err)
+	}
+}

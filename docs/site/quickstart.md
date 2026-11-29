@@ -74,7 +74,7 @@ yoho config check
 yoho setup            # per step: y, N, or a; or yoho setup -y
 ```
 
-`yoho setup` installs Docker, the deploy user, keys, linger, and the firewall. Re-running only does what is still needed. [Server setup](setup.md).
+`yoho setup` installs Docker, the deploy user (`yoho` by default), keys, linger, and the firewall. If you started with `root@YOUR_SERVER`, switch `servers.primary.ssh` to `yoho@YOUR_SERVER` after setup (or set `setup.user: root` to deploy as root) so Backups and audit logs match `/var/lib/yoho`'s owner. Re-running only does what is still needed. [Server setup](setup.md).
 
 ## 5. Deploy
 

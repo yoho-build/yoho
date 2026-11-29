@@ -449,6 +449,8 @@ func backupHint(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return "wait for the running deploy or Backup to finish"
+	case unsafePathHint(err) != "":
+		return unsafePathHint(err)
 	case strings.Contains(err.Error(), "no running container"):
 		return "deploy the App first (`yoho deploy`), then check `yoho app ps`"
 	case strings.Contains(err.Error(), "restic"):
@@ -844,15 +846,26 @@ Services that an interrupted restore stopped are not resumed afterwards.`,
 	return c
 }
 
+// withPathHint appends the unsafe path hint, when err has one, to hint.
+func withPathHint(err error, hint string) string {
+	if ph := unsafePathHint(err); ph != "" {
+		return hint + "; also: " + ph
+	}
+	return hint
+}
+
 func restoreHint(err error) string {
 	var le *deploy.LockedError
 	switch {
 	case errors.As(err, &le):
 		return "wait for the running deploy or Backup to finish"
 	case strings.Contains(err.Error(), "isolation cleanup failed"):
-		return "verify and manually stop this App's Services immediately; repair or rerun the restore before resuming (data was not rolled back)"
+		// Emergency recovery comes first; a path problem is appended.
+		return withPathHint(err, "verify and manually stop this App's Services immediately; repair or rerun the restore before resuming (data was not rolled back)")
 	case strings.Contains(err.Error(), "Services left stopped"):
-		return "Services stay stopped: fix the cause and rerun the restore, which resumes the Services that ran before the first attempt once it succeeds; or inspect and repair the data and start them by hand from prior-state.json (`yoho deploy` starts every Service and does not roll back volume data)"
+		return withPathHint(err, "Services stay stopped: fix the cause and rerun the restore, which resumes the Services that ran before the first attempt once it succeeds; or inspect and repair the data and start them by hand from prior-state.json (`yoho deploy` starts every Service and does not roll back volume data)")
+	case unsafePathHint(err) != "":
+		return unsafePathHint(err)
 	case strings.Contains(err.Error(), "restore isolation"):
 		return "check deployed ownership and isolate the restore target's published ports, Proxy/Tunnel access and shared networks before retrying; no routes were removed"
 	case strings.Contains(err.Error(), "deploy the App"):

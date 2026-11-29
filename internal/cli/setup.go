@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/setup"
 )
@@ -110,7 +111,7 @@ Supports Debian and Ubuntu.`,
 				}
 				u.Title("Setup %s (%s)", name, srv.SSH)
 				h := connected[name]
-				err = a.setupServer(cmd, h, name, cfg, planOnly, yes)
+				err = a.setupServer(cmd, h, name, srv.SSH, cfg, planOnly, yes)
 				if err != nil {
 					return err
 				}
@@ -152,7 +153,7 @@ Supports Debian and Ubuntu.`,
 	return c
 }
 
-func (a *app) setupServer(cmd *cobra.Command, h remote.Host, name string, cfg setup.Config, planOnly, yes bool) error {
+func (a *app) setupServer(cmd *cobra.Command, h remote.Host, name, sshTarget string, cfg setup.Config, planOnly, yes bool) error {
 	u := a.ui
 	ctx := cmd.Context()
 	step := u.Step(name, "Inspect Server")
@@ -184,6 +185,27 @@ func (a *app) setupServer(cmd *cobra.Command, h remote.Host, name string, cfg se
 	for _, ps := range steps {
 		if ps.Needed && ps.Blocked != "" {
 			u.Warn("%s", ps.Blocked)
+			break
+		}
+	}
+	deployUser := cfg.Setup.User
+	if deployUser == "" {
+		deployUser = "yoho"
+	}
+	if sshUser, sshHost, sshPort, perr := remote.ParseTarget(sshTarget); perr == nil && deployUser != "root" {
+		if sshUser == "root" {
+			u.Warn("Server %s connects as root while %s is owned by %s: switch servers.%s.ssh to %s before deploying (or set setup.user: root to deploy as root); deploying as root against a %s-owned root breaks Backups and audit logs",
+				name, release.Root, deployUser, name, suggestSSHTarget(deployUser, sshHost, sshPort), deployUser)
+		} else if sshUser == "" {
+			if out, oerr := h.Output(ctx, remote.Cmd{Script: "id -u"}); oerr == nil && strings.TrimSpace(out) == "0" {
+				u.Warn("Server %s connects as root while %s is owned by %s: set User %s in ~/.ssh/config or switch servers.%s.ssh to %s before deploying (or set setup.user: root); deploying as root against a %s-owned root breaks Backups and audit logs",
+					name, release.Root, deployUser, deployUser, name, suggestSSHTarget(deployUser, sshHost, sshPort), deployUser)
+			}
+		}
+	}
+	for _, ps := range steps {
+		if ps.Step.ID == "dirs" && ps.Needed && strings.Contains(ps.Detail, "currently ") {
+			u.Warn("existing Yoho directories under %s have different ownership; setup only updates the top-level directories, so check existing files under %s (such as apps/ and audit/) if changing deploy users", release.Root, release.Root)
 			break
 		}
 	}

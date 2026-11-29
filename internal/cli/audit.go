@@ -14,6 +14,7 @@ import (
 
 	"github.com/yoho-build/yoho/internal/audit"
 	"github.com/yoho-build/yoho/internal/operation"
+	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
 	"github.com/yoho-build/yoho/internal/ui"
@@ -235,7 +236,11 @@ func (r *auditRun) append(ctx context.Context, rec audit.Record) {
 	}
 	if err := audit.Append(ctx, r.h, rec); err != nil {
 		r.dead = true
-		r.a.ui.Warn("audit log not written (the command goes on): %s", firstLine(r.red.String(err.Error())))
+		msg := firstLine(r.red.String(err.Error()))
+		if strings.Contains(err.Error(), "unsafe audit log path") {
+			msg += " (connect as setup.user, which owns " + release.Root + "; `yoho doctor` names the failing directory)"
+		}
+		r.a.ui.Warn("audit log not written (the command goes on): %s", msg)
 	}
 }
 

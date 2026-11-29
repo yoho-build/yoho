@@ -759,7 +759,7 @@ func TestDrillFailsWhereRestoreRefuses(t *testing.T) {
 	r := newRestoreRig(t, "compose", false)
 	o := DrillOptions{App: "shop", Destination: "production", Host: r.h, Services: r.o.Services}
 	run := func() error {
-		return restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, []string{"db"}, []string{"pgdata"})
+		return restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, []string{"db"}, []volumeRef{{"db", "pgdata"}}, nil)
 	}
 	if err := run(); err != nil {
 		t.Fatalf("safe App refused: %v", err)
@@ -775,5 +775,23 @@ func TestDrillFailsWhereRestoreRefuses(t *testing.T) {
 	}
 	if r.h.index("docker stop") >= 0 || r.h.index("docker start") >= 0 {
 		t.Fatalf("report-only preflight changed the App:\n%s", r.h.scripts())
+	}
+}
+
+func TestRestoreRefusesOneOffOnlyPrerequisite(t *testing.T) {
+	r := newRestoreRig(t, "compose", true)
+	var o restoreObject
+	_ = json.Unmarshal([]byte(restoreFixtureJSON("compose", "postgres", "running", 1)), &o)
+	o.Labels["com.docker.compose.oneoff"] = "True" // `docker compose run postgres`
+	b, _ := json.Marshal(o)
+	r.objects["postgres"] = string(b)
+	r.running["postgres"] = 1
+	r.o.Services = map[string]config.ServiceBackup{"db": {PostRestore: []string{"/post"}}}
+	const base = "/var/lib/yoho/apps/shop/production/current/"
+	r.h.files[base+"plan.json"] = []byte(`[{"name":"db","depends_on":["postgres"],"dependency_conditions":{"postgres":"service_healthy"}},{"name":"postgres"}]`)
+	r.h.files[base+"compose.yaml"] = []byte("services:\n  db:\n    depends_on:\n      postgres:\n        condition: service_healthy\n  postgres: {}\n")
+	_, err := Restore(context.Background(), r.o)
+	if err == nil || !strings.Contains(err.Error(), "exactly one deployed container") || r.h.index("docker stop") >= 0 || r.h.index("-exec rm -rf {} +") >= 0 {
+		t.Fatalf("one-off-only prerequisite not refused before mutation: %v\n%s", err, r.h.scripts())
 	}
 }

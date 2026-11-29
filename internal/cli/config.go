@@ -15,6 +15,7 @@ import (
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/hooks"
 	"github.com/yoho-build/yoho/internal/release"
+	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
 	"github.com/yoho-build/yoho/internal/templates"
 	"github.com/yoho-build/yoho/internal/ui"
@@ -611,7 +612,46 @@ func (a *app) configFindings(r *composefile.Result, keys []string) []composefile
 				Message: "custom_domains needs a published Proxy port for ACME (HTTP-01 on 80 or TLS-ALPN on 443); http_port and https_port are both 0"})
 		}
 	}
+	setupUser := a.cfg.Setup.User
+	if setupUser == "" {
+		setupUser = "yoho"
+	}
+	if setupUser != "root" {
+		seen := map[string]bool{}
+		for _, name := range a.dest.Servers {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			srv := a.cfg.Servers[name]
+			user, host, port, err := remote.ParseTarget(srv.SSH)
+			if err != nil || user != "root" {
+				continue
+			}
+			root := srv.Root
+			if root == "" {
+				root = release.DefaultRoot
+			}
+			findings = append(findings, composefile.Finding{
+				Level: composefile.LevelWarning,
+				Message: fmt.Sprintf("server %s connects as root while setup.user is %s: if %s is owned by %s, Backups and the audit log refuse it (path checks require root or the connecting user); switch servers.%s.ssh to %s after setup, or set setup.user: root",
+					name, setupUser, root, setupUser, name, suggestSSHTarget(setupUser, host, port)),
+			})
+		}
+	}
 	return findings
+}
+
+func suggestSSHTarget(user, host string, port int) string {
+	h := host
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		h = "[" + h + "]"
+	}
+	target := user + "@" + h
+	if port > 0 {
+		target += fmt.Sprintf(":%d", port)
+	}
+	return target
 }
 
 func portDisabled(p *int) bool {
