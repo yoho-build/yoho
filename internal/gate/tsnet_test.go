@@ -178,7 +178,7 @@ func TestRolloutWorkerTakesIdentityFromState(t *testing.T) {
 	line, _ := remote.EncodeGateRequest("shop", "production", VerbHello, nil)
 	os.WriteFile(rolloutRequestPath("shop", "production"), line, 0o600)
 	id := &TailscaleIdentity{Node: "runner", NodeID: "nB", Tags: []string{"tag:yoho-ci"}}
-	if err := writeRolloutState("shop", "production", &rolloutState{ID: "r1", Verb: VerbHello, Member: "ci", Tailscale: id, Status: rolloutStatusRunning}); err != nil {
+	if err := writeRolloutState("shop", "production", &rolloutState{ID: "r1", Verb: VerbHello, Member: "ci", Tailscale: id, Client: "100.64.1.2", Status: rolloutStatusRunning}); err != nil {
 		t.Fatal(err)
 	}
 	// Forged arguments name another Member and identity; the state wins.
@@ -189,7 +189,7 @@ func TestRolloutWorkerTakesIdentityFromState(t *testing.T) {
 		t.Fatalf("worker exit %d: %s", code, b)
 	}
 	e := lastAudit(t)
-	if e.Member != "ci" || e.Via != "tsnet" || e.Tailscale == nil || e.Tailscale.NodeID != "nB" {
+	if e.Member != "ci" || e.Via != "tsnet" || e.Client != "100.64.1.2" || e.Tailscale == nil || e.Tailscale.NodeID != "nB" {
 		t.Fatalf("audit %+v %+v", e, e.Tailscale)
 	}
 }
@@ -503,8 +503,44 @@ func TestTsnetServerPerNodeCap(t *testing.T) {
 	<-held
 	c2, _ := net.Dial("tcp", ln.Addr().String())
 	defer c2.Close()
-	if f := gateClient(t, c2, VerbHello); f.Error == nil || !strings.Contains(f.Error.Message, "already has 1 connections") {
+	if f := gateClient(t, c2, VerbHello); f.Error == nil || !strings.Contains(f.Error.Message, "too many connections from 127.0.0.1") {
 		t.Fatalf("second connection from one node: %+v", f)
 	}
 	close(unblock)
+}
+
+// A client that connects and sends nothing does not hold a Gate process
+// past the request header timeout.
+func TestRunGateProcessHeaderTimeout(t *testing.T) {
+	setup(t, tsMembers)
+	old := RequestHeaderTimeout
+	RequestHeaderTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { RequestHeaderTimeout = old })
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer ln.Close()
+	cli, _ := net.Dial("tcp", ln.Addr().String())
+	defer cli.Close()
+	srv, _ := ln.Accept()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- RunGateProcess(os.Args[0], []string{handoffChildArg, release.Root, strconv.Itoa(os.Getpid())}, srv,
+			&TsnetHandoff{Version: handoffVersion, Identity: TailscaleIdentity{Login: "alice@example.com", NodeID: "nA"}}, io.Discard)
+	}()
+	select {
+	case <-errc:
+	case <-time.After(10 * time.Second):
+		t.Fatal("silent client held the Gate")
+	}
+}
+
+// A client that stops reading is cut off after OutputStallTimeout.
+func TestCopyWithProgressStall(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	err := copyWithProgress(a, strings.NewReader(strings.Repeat("x", 1<<20)), 50*time.Millisecond)
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("got %v", err)
+	}
 }

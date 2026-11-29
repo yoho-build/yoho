@@ -127,14 +127,17 @@ func TestTsnetGateIntegration(t *testing.T) {
 	go func() { served <- srv.Serve(sctx) }()
 	t.Cleanup(func() { stop(); <-served })
 
-	// hello as the CLI sends it, through the Member's own node.
-	hello := func(member *tsnode.Node) (*gate.HelloResult, error) {
-		old := tsnetGateDial
-		tsnetGateDial = func(ctx context.Context, addr string) (net.Conn, error) { return member.Dial(ctx, addr) }
-		defer func() { tsnetGateDial = old }()
+	// hello as the CLI sends it, through the Member's own node: the CLI
+	// finds the Gate among the node's peers by name and tag and dials
+	// that peer's tailnet address.
+	dest := config.Destination{Servers: []string{"web-1"}, Access: "scoped", GateNetwork: "tsnet"}
+	hello := func(path tailnetPath, dest config.Destination) (*gate.HelloResult, error) {
+		old := tsnetPathOverride
+		tsnetPathOverride = path
+		defer func() { tsnetPathOverride = old }()
 		a := &app{g: &globals{}, ui: ui.Discard(), destName: "production",
 			cfg:  &config.Config{App: "shop", Servers: map[string]config.Server{"web-1": {SSH: "deploy@203.0.113.7"}}},
-			dest: config.Destination{Servers: []string{"web-1"}, Access: "scoped", GateNetwork: "tsnet"}}
+			dest: dest}
 		g, _, err := a.openGate()
 		if err != nil {
 			return nil, err
@@ -144,34 +147,43 @@ func TestTsnetGateIntegration(t *testing.T) {
 		}
 		var h gate.HelloResult
 		var last error
-		// The first packets may race the nodes' DERP handshake.
-		for range 10 {
+		// The first packets may race the nodes' DERP handshake, and a new
+		// node may not see its peers yet.
+		for range 20 {
 			if last = g.Call(ctx, gate.VerbHello, nil, nil, nil, &h); last == nil || !remote.IsDisconnect(last) {
 				break
 			}
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 		}
 		return &h, last
 	}
 
+	// An untagged node with the Gate's name is never taken for the Gate.
+	testNode(t, ctx, controlURL, "yoho-gate-web-1")
 	userNode, _ := testNode(t, ctx, controlURL, "alice-laptop")
-	h, err := hello(userNode)
+	h, err := hello(userNode, dest)
 	if err != nil || h.Member != "alice" || len(h.Verbs) != 4 {
 		t.Fatalf("alice: %+v %v", h, err)
 	}
 	ciNode, _ := testNode(t, ctx, controlURL, "yoho-ci", "tag:yoho-ci")
-	if h, err = hello(ciNode); err != nil || h.Member != "ci" {
+	if h, err = hello(ciNode, dest); err != nil || h.Member != "ci" {
 		t.Fatalf("ci: %+v %v", h, err)
 	}
 	otherNode, _ := testNode(t, ctx, controlURL, "stranger", "tag:other")
 	var ge *remote.GateError
-	if _, err = hello(otherNode); !errors.As(err, &ge) || ge.Code != "denied" || !strings.Contains(ge.Message, "tag:other on stranger") || !strings.Contains(ge.Message, "is not a Member here") {
+	if _, err = hello(otherNode, dest); !errors.As(err, &ge) || ge.Code != "denied" || !strings.Contains(ge.Message, "tag:other on stranger") || !strings.Contains(ge.Message, "is not a Member here") {
 		t.Fatalf("stranger: %v", err)
+	}
+	// A Gate without the expected tag is refused by the CLI, fail closed.
+	wrongTag := dest
+	wrongTag.GateTsnetTag = "tag:other-gate"
+	if _, err = hello(userNode, wrongTag); err == nil || !strings.Contains(err.Error(), "does not carry tag:other-gate") || !remote.IsDialError(err) {
+		t.Fatalf("wrong tag: %v", err)
 	}
 
 	// The Gate's own node (a local process using its tsnet node, say) is
 	// refused before any Gate process starts.
-	if _, err = hello(gateNode); !errors.As(err, &ge) || !strings.Contains(ge.Message, "came from the Gate's own node") {
+	if _, err = hello(mixedPath{peers: userNode, dial: gateNode}, dest); !errors.As(err, &ge) || !strings.Contains(ge.Message, "came from the Gate's own node") {
 		t.Fatalf("own node: %v", err)
 	}
 
@@ -188,4 +200,12 @@ func TestTsnetGateIntegration(t *testing.T) {
 	if strings.Count(log, `"client":"100.`) != 3 {
 		t.Errorf("audit clients:\n%s", log)
 	}
+}
+
+// mixedPath lists peers as one node sees them and dials from another.
+type mixedPath struct{ peers, dial *tsnode.Node }
+
+func (m mixedPath) Peers(ctx context.Context) ([]tsnode.Peer, error) { return m.peers.Peers(ctx) }
+func (m mixedPath) Dial(ctx context.Context, addr string) (net.Conn, error) {
+	return m.dial.Dial(ctx, addr)
 }

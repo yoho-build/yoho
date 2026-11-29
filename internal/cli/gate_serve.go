@@ -24,16 +24,31 @@ import (
 // gateServeCmd is the resident tsnet Gate (ADR 0023), run by the
 // yoho-gate-tsnet systemd unit as root.
 func gateServeCmd() *cobra.Command {
-	return &cobra.Command{
+	var check bool
+	c := &cobra.Command{
 		Use:    "serve",
 		Short:  "Run the tsnet Gate: an embedded tailnet node that serves Gate requests (systemd unit " + gate.TsnetUnit + ")",
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if check {
+				// `yoho access install` asks the Server's binary before
+				// installing a tsnet Gate with it.
+				if !tsnode.Available {
+					return tsnode.ErrUnavailable
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), tsnetCheckOK)
+				return nil
+			}
 			return runGateServe(cmd.Context())
 		},
 	}
+	c.Flags().BoolVar(&check, "check", false, "Only report whether this binary can serve a tsnet Gate")
+	return c
 }
+
+// tsnetCheckOK is what `yoho gate serve --check` prints when it can.
+const tsnetCheckOK = "tsnet: available"
 
 // tsnetServeStatus is gate.TsnetStatusPath: what install and doctor read.
 type tsnetServeStatus struct {

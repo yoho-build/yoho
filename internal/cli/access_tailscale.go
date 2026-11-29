@@ -238,6 +238,9 @@ type gateNetworkInputs struct {
 	Tailscale      *tailscaleSelf
 	// Systemd: the Server runs systemd, which a tsnet Gate needs.
 	Systemd bool
+	// NoTsnet: this yoho is built without tsnet, so it never picks tsnet
+	// by itself (an explicit tsnet is still checked on the Server binary).
+	NoTsnet bool
 }
 
 // pickGateNetwork chooses the Gate network: --network, else gate_network,
@@ -264,7 +267,7 @@ func pickGateNetwork(in gateNetworkInputs) (gateNetworkChoice, error) {
 	if c.Network == "" && in.Pending && in.PendingNetwork != "" {
 		c.Network, c.Why = in.PendingNetwork, "retrying the first install"
 	}
-	if c.Network == "" && !in.Pending && in.Systemd {
+	if c.Network == "" && !in.Pending && in.Systemd && !in.NoTsnet {
 		c.Network, c.Why = gate.NetworkTsnet, "first install: the Gate is its own tailnet node"
 	}
 	switch c.Network {
@@ -297,6 +300,8 @@ func pickGateNetwork(in gateNetworkInputs) (gateNetworkChoice, error) {
 			first = "retrying a first install"
 		case !in.Systemd:
 			first = "first install without systemd"
+		case in.NoTsnet:
+			first = "first install by a yoho built without tsnet"
 		}
 		switch {
 		case st.LoggedIn() && st.sshOff():

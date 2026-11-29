@@ -126,6 +126,9 @@ func Validate(c *Config) []error {
 		default:
 			add("destinations.%s.gate_network %q must be tsnet, public or tailscale", n, d.GateNetwork)
 		}
+		if d.GateTsnetTag != "" && !tsnetTagRe.MatchString(d.GateTsnetTag) {
+			add("destinations.%s.gate_tsnet_tag %q must be a Tailscale tag like tag:yoho-gate", n, d.GateTsnetTag)
+		}
 		if d.GateTsnetHostname != "" && !tsnetHostnameRe.MatchString(d.GateTsnetHostname) {
 			add("destinations.%s.gate_tsnet_hostname %q must be one DNS label (lowercase letters, digits, dashes)", n, d.GateTsnetHostname)
 		}
@@ -782,6 +785,8 @@ func RcloneWarnings(c *Config) []string {
 	}
 	return warnings
 }
+
+var tsnetTagRe = regexp.MustCompile(`^tag:[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
 
 var tsnetHostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 

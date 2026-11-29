@@ -23,6 +23,7 @@ import (
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
+	"github.com/yoho-build/yoho/internal/tsnode"
 )
 
 func init() { extraCommands = append(extraCommands, accessCmd) }
@@ -286,7 +287,11 @@ func accessLsCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return a.fail(err)
 			}
-			keys, err := readGateKeys(ctx, h, a.gateUser())
+			conf, err := readGateConfig(ctx, h, a.gateUser())
+			if err != nil {
+				return a.fail(err)
+			}
+			keys, err := a.gateKeysFor(ctx, h, conf)
 			if err != nil {
 				return a.fail(err)
 			}
@@ -305,14 +310,24 @@ func accessLsCmd(g *globals) *cobra.Command {
 				rows = append(rows, []string{name, strings.Join(m.Members[name].Verbs, ","), sel, strings.Join(fps, " ")})
 			}
 			a.ui.Table([]string{"MEMBER", "VERBS", "TAILSCALE", "KEYS"}, rows)
-			conf, err := readGateConfig(ctx, h, a.gateUser())
-			if err != nil {
-				return a.fail(err)
-			}
 			a.ui.Info("%s", gateNetworkLine(conf))
 			return nil
 		},
 	}
+}
+
+// gateUserExists reports whether the Gate's Unix user exists.
+func gateUserExists(ctx context.Context, h remote.Host, user string) bool {
+	return h.Run(ctx, remote.Cmd{Script: "id -u " + remote.Quote(user) + " >/dev/null 2>&1", Sudo: true}) == nil
+}
+
+// gateKeysFor reads the Gate user's keys; a tsnet Gate without a Gate user
+// (it never needs one) has none.
+func (a *app) gateKeysFor(ctx context.Context, h remote.Host, conf *GateConfig) ([]gateKey, error) {
+	if conf != nil && conf.Network == gate.NetworkTsnet && !gateUserExists(ctx, h, a.gateUser()) {
+		return nil, nil
+	}
+	return readGateKeys(ctx, h, a.gateUser())
 }
 
 // gateKey is one Yoho-managed line of the Gate user's authorized_keys.
@@ -480,6 +495,14 @@ func accessKeyCmd(g *globals) *cobra.Command {
 				return err
 			}
 			defer h.Close()
+			conf, err := readGateConfig(ctx, h, a.gateUser())
+			if err != nil {
+				return a.fail(err)
+			}
+			if conf != nil && conf.Network == gate.NetworkTsnet && !gateUserExists(ctx, h, a.gateUser()) {
+				return a.fail(&hintError{"this Server's Gate is a tsnet Gate: it identifies Members by their tailnet identity, and there is no Gate user to hold keys",
+					"select the Member with `yoho access add " + member + " --tailscale LOGIN` (CI: --tailscale-tag TAG); keys need `yoho access install --network public`"})
+			}
 			keys, err := readGateKeys(ctx, h, a.gateUser())
 			if err != nil {
 				return a.fail(err)
@@ -519,9 +542,17 @@ func accessKeyCmd(g *globals) *cobra.Command {
 				return err
 			}
 			defer h.Close()
-			keys, err := readGateKeys(ctx, h, a.gateUser())
+			conf, err := readGateConfig(ctx, h, a.gateUser())
 			if err != nil {
 				return a.fail(err)
+			}
+			keys, err := a.gateKeysFor(ctx, h, conf)
+			if err != nil {
+				return a.fail(err)
+			}
+			if len(keys) == 0 && conf != nil && conf.Network == gate.NetworkTsnet && !gateUserExists(ctx, h, a.gateUser()) {
+				a.ui.Finished(nil, "no keys: this Server's Gate is a tsnet Gate")
+				return nil
 			}
 			n := len(keys)
 			keys = slices.DeleteFunc(keys, func(k gateKey) bool { return k.Member == args[0] })
@@ -811,6 +842,7 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, ts ts
 	choice, err := pickGateNetwork(gateNetworkInputs{
 		Flag: networkFlag, Configured: a.dest.GateNetwork, Recorded: recorded,
 		Pending: state.Pending, PendingNetwork: state.PendingNetwork, Tailscale: tsSelf, Systemd: systemd,
+		NoTsnet: !tsnode.Available,
 	})
 	network, why := choice.Network, choice.Why
 	if err != nil {
@@ -878,8 +910,27 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, ts ts
 	binaryChanged := false
 	if got, _ := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: true}); strings.TrimSpace(got) != want {
 		binaryChanged = true
-		if err := h.WriteFile(ctx, GateBinary, data, 0o755, true); err != nil {
+		// Staged next to the Gate binary and checked before it replaces
+		// the running one.
+		staged := GateBinary + ".yoho-new"
+		if err := h.WriteFile(ctx, staged, data, 0o755, true); err != nil {
 			step.Fail(err, "")
+			return &silentError{err}
+		}
+		if network == gate.NetworkTsnet {
+			if err := checkTsnetBinary(ctx, h, staged); err != nil {
+				_ = h.Run(ctx, remote.Cmd{Script: "rm -f " + remote.Quote(staged), Sudo: true})
+				step.Fail(err, tsnetBinaryHint)
+				return &silentError{err}
+			}
+		}
+		if err := h.Run(ctx, remote.Cmd{Script: "set -eu\nmv -f " + remote.Quote(staged) + " " + remote.Quote(GateBinary), Sudo: true}); err != nil {
+			step.Fail(err, "")
+			return &silentError{err}
+		}
+	} else if network == gate.NetworkTsnet {
+		if err := checkTsnetBinary(ctx, h, GateBinary); err != nil {
+			step.Fail(err, tsnetBinaryHint)
 			return &silentError{err}
 		}
 	}
@@ -951,6 +1002,22 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, ts ts
 		return nil
 	}
 	u.Finished(nil, "Gate installed on "+h.Name()+"\n  next: `yoho access secrets push`, `yoho access add MEMBER`, `yoho access key add MEMBER KEY.pub`")
+	return nil
+}
+
+// tsnetBinaryHint is the fix for a Gate binary that cannot serve tsnet.
+const tsnetBinaryHint = "install a yoho built without -tags notsnet (pass --binary), or pass --network public"
+
+// checkTsnetBinary asks the Server's yoho at p whether it can serve a tsnet
+// Gate (older versions and -tags notsnet builds cannot).
+func checkTsnetBinary(ctx context.Context, h remote.Host, p string) error {
+	out, err := h.Output(ctx, remote.Cmd{Script: remote.Quote(p) + " gate serve --check 2>&1 || true", Sudo: true})
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(out, tsnetCheckOK) {
+		return fmt.Errorf("the yoho binary for the Server cannot serve a tsnet Gate: %s", strings.TrimSpace(out))
+	}
 	return nil
 }
 

@@ -62,6 +62,8 @@ func (a *app) tsnetGateConfig(f tsnetInstallFlags, recorded *GateConfig) (*Tsnet
 	switch {
 	case f.TagSet && strings.TrimSpace(f.Tag) == "":
 		return nil, errors.New("--tailscale-advertise-tag must not be empty: a tsnet Gate node is always tagged, so it belongs to no user and its key does not expire")
+	case !f.TagSet && a.dest.GateTsnetTag != "":
+		c.Tag = a.dest.GateTsnetTag
 	case !f.TagSet && old.Tag != "":
 		c.Tag = old.Tag
 	case c.Tag == "":
@@ -94,7 +96,8 @@ func tsnetUnitFile() string {
 		"Documentation=https://github.com/yoho-build/yoho/blob/main/docs/adr/0023-tsnet-gate.md\n" +
 		"Wants=network-online.target\n" +
 		"After=network-online.target docker.service\n" +
-		"StartLimitIntervalSec=0\n" +
+		"StartLimitIntervalSec=600\n" +
+		"StartLimitBurst=20\n" +
 		"\n" +
 		"[Service]\n" +
 		"Type=simple\n" +
@@ -121,7 +124,10 @@ func tsnetPrepareScriptAt(dir, unit string, purge bool) string {
 	d := remote.Quote(dir)
 	s := "set -eu\n"
 	if purge {
-		s += "systemctl stop " + remote.Quote(unit) + " >/dev/null 2>&1 || true\nrm -rf " + d + "\n"
+		s += "if command -v systemctl >/dev/null 2>&1; then\n" +
+			"  systemctl stop " + remote.Quote(unit) + " >/dev/null 2>&1 || true\n" +
+			"  case \"$(systemctl is-active " + remote.Quote(unit) + " 2>/dev/null || true)\" in active|activating|deactivating|reloading) echo " + remote.Quote(unit) + " did not stop >&2; exit 1 ;; esac\n" +
+			"fi\nrm -rf " + d + "\n"
 	}
 	return s + "install -d -m 0755 -o root -g root " + remote.Quote(path.Dir(dir)) + "\n" +
 		"[ -L " + d + " ] && { echo " + d + " is a symlink >&2; exit 1; }\n" +
@@ -160,6 +166,8 @@ func tsnetProbeScript() string {
 		"echo '@@tsnet-unit'; if [ -f " + remote.Quote(tsnetUnitPath) + " ]; then sha256sum " + remote.Quote(tsnetUnitPath) + " | cut -d' ' -f1; fi\n" +
 		"echo '@@tsnet-authkey'; if [ -e " + remote.Quote(gate.TsnetAuthKeyPath) + " ]; then echo present; fi\n" +
 		"echo '@@tsnet-url'; if command -v journalctl >/dev/null 2>&1; then journalctl -u " + u + " -n 60 --no-pager -o cat 2>/dev/null | grep -o 'go to: https://[^ ]*' | tail -n 1 | sed 's/^go to: //'; fi\n" +
+		"echo '@@tsnet-show'; systemctl show " + u + " -p MainPID -p NRestarts -p SubState 2>/dev/null || true\n" +
+		"echo '@@tsnet-legacy'; for f in " + remote.Quote(sudoersPath) + " " + remote.Quote(gateKeysPath) + " " + remote.Quote(gateSSHDConfig) + "; do [ ! -e \"$f\" ] || echo \"$f\"; done\n" +
 		"echo '@@tsnet-root'; id -u\n" +
 		"echo '@@tsnet-now'; date -u +%s\n"
 }
@@ -176,6 +184,12 @@ type tsnetProbe struct {
 	Root            bool
 	// Now is the Server's clock (Unix seconds), to judge the status age.
 	Now int64
+	// MainPID, NRestarts and SubState are systemd's view of the unit.
+	MainPID   int
+	NRestarts int
+	SubState  string
+	// Legacy lists OpenSSH Gate files that should not exist on a tsnet Gate.
+	Legacy []string
 }
 
 func parseTsnetProbe(out string) tsnetProbe {
@@ -187,6 +201,18 @@ func parseTsnetProbe(out string) tsnetProbe {
 		LogURL:         strings.TrimSpace(secs["tsnet-url"]), Root: strings.TrimSpace(secs["tsnet-root"]) == "0",
 	}
 	p.Now, _ = strconv.ParseInt(strings.TrimSpace(secs["tsnet-now"]), 10, 64)
+	for _, l := range strings.Split(secs["tsnet-show"], "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(l), "=")
+		switch k {
+		case "MainPID":
+			p.MainPID, _ = strconv.Atoi(v)
+		case "NRestarts":
+			p.NRestarts, _ = strconv.Atoi(v)
+		case "SubState":
+			p.SubState = v
+		}
+	}
+	p.Legacy = strings.Fields(secs["tsnet-legacy"])
 	if b := strings.TrimSpace(secs["tsnet-status"]); b != "" {
 		var st tsnetServeStatus
 		if err := json.Unmarshal([]byte(b), &st); err != nil {
@@ -283,33 +309,34 @@ func (a *app) installTsnetGate(ctx context.Context, h remote.Host, recorded *Gat
 		step.Done("running")
 	}
 
-	oldPID := 0
-	if restart && probe.Status != nil {
-		oldPID = probe.Status.PID
-	}
-	st, err := a.waitTsnetNode(ctx, h, conf, f.LoginTimeout, oldPID)
+	st, err := a.waitTsnetNode(ctx, h, conf, f.LoginTimeout)
 	if err != nil {
 		return err
 	}
-	// Only now that the tsnet Gate serves, retire the OpenSSH Gate: a
-	// failed switch leaves the old pieces in place (gate.json already says
-	// tsnet, so the old Gate refuses forced commands meanwhile).
-	if recorded != nil && recorded.Network != gate.NetworkTsnet {
-		// Members' keys and the tailnet sshd Match must not reach the Gate
-		// any more. The Gate user and its authorized_keys stay, so
-		// switching back to public keeps the keys.
-		if err := a.allowGateSSHD(ctx, h, recorded.Network == gate.NetworkTailscale); err != nil {
-			return err
-		}
-		step := u.Step(h.Name(), "Retire the OpenSSH Gate (%s, %s)", sudoersPath, gateKeysPath)
-		if err := h.Run(ctx, remote.Cmd{Script: "set -eu\nrm -f " + remote.Quote(sudoersPath) + " " + remote.Quote(gateKeysPath) + "\n", Sudo: true}); err != nil {
-			step.Fail(err, "")
-			return &silentError{err}
-		}
-		step.Done()
+	// Only now that the tsnet Gate serves, retire any OpenSSH Gate pieces,
+	// whatever the recorded network says: a switch interrupted before this
+	// point (gate.json already says tsnet) is finished by the next run.
+	// The Gate user and its authorized_keys stay, so switching back to
+	// public keeps the keys.
+	if err := a.allowGateSSHD(ctx, h, recorded != nil && recorded.Network == gate.NetworkTailscale); err != nil {
+		return err
+	}
+	out, err = h.Output(ctx, remote.Cmd{Script: retireOpenSSHGateScript(sudoersPath, gateKeysPath), Sudo: true})
+	if err != nil {
+		u.Step(h.Name(), "Retire the OpenSSH Gate (%s, %s)", sudoersPath, gateKeysPath).Fail(err, "")
+		return &silentError{err}
+	}
+	if strings.TrimSpace(out) == "removed" {
+		u.Step(h.Name(), "Retire the OpenSSH Gate (%s, %s)", sudoersPath, gateKeysPath).Done()
 	}
 	u.Finished(nil, tsnetInstallMessage(h.Name(), a.dest.Servers[0], conf, st))
 	return nil
+}
+
+// retireOpenSSHGateScript removes the OpenSSH Gate's sudoers rule and keys
+// command if they exist, printing removed or none. Idempotent.
+func retireOpenSSHGateScript(sudoers, keys string) string {
+	return "set -eu\nif [ -e " + remote.Quote(sudoers) + " ] || [ -e " + remote.Quote(keys) + " ]; then rm -f " + remote.Quote(sudoers) + " " + remote.Quote(keys) + "; echo removed; else echo none; fi\n"
 }
 
 // mustOutput runs a read-only script, returning "" on failure.
@@ -329,38 +356,57 @@ func rootSecretFileScript(p string) string {
 var tsnetPollInterval = 2 * time.Second
 
 // waitTsnetNode waits for the node to be up, printing its login URL once
-// (like `rex server --tailscale`) while it waits for a person. After a
-// restart it ignores the status file of the process it replaced (oldPID).
-func (a *app) waitTsnetNode(ctx context.Context, h remote.Host, conf *TsnetGateConfig, timeout time.Duration, oldPID int) (*tsnetServeStatus, error) {
+// (like `rex server --tailscale`) while it waits for a person. Ready means
+// the unit is active and the status was written by its current main
+// process, which is logged in and listening on the Gate port; a status
+// left by an earlier process does not count. A crash loop (restarts, a
+// unit in auto-restart or failed, or a status error) fails at once with
+// the journal's tail.
+func (a *app) waitTsnetNode(ctx context.Context, h remote.Host, conf *TsnetGateConfig, timeout time.Duration) (*tsnetServeStatus, error) {
 	u := a.ui
 	step := u.Step(h.Name(), "tsnet node %s logs in", conf.Hostname)
 	deadline := time.Now().Add(timeout)
+	want := fmt.Sprintf(":%d", conf.port())
 	printed := ""
+	restarts := -1
 	for {
 		p := parseTsnetProbe(mustOutput(ctx, h, tsnetProbeScript()))
-		fresh := p.Status != nil && (oldPID == 0 || p.Status.PID != oldPID)
-		if fresh && p.Status.Running() {
+		current := p.Status != nil && p.MainPID > 0 && p.Status.PID == p.MainPID
+		if restarts < 0 {
+			restarts = p.NRestarts
+		}
+		if p.Active == "active" && current && p.Status.Running() && p.Status.Listening && p.Status.Listen == want {
 			step.Done(strings.Join(p.Status.IPs, ", "))
 			for _, w := range tsnetNodeWarnings(conf, p.Status, time.Now()) {
 				u.Warn("%s", w)
 			}
 			return p.Status, nil
 		}
-		if p.Active == "failed" {
-			err := errors.New(gate.TsnetUnit + " failed")
-			if fresh && p.Status.Error != "" {
-				err = fmt.Errorf("%s failed: %s", gate.TsnetUnit, p.Status.Error)
+		crash := ""
+		switch {
+		case p.Active == "failed":
+			crash = gate.TsnetUnit + " failed"
+		case p.SubState == "auto-restart" || p.NRestarts > restarts:
+			crash = gate.TsnetUnit + " keeps restarting"
+		case current && p.Status.Error != "":
+			crash = gate.TsnetUnit + ": " + p.Status.Error
+		}
+		if crash != "" {
+			tail := strings.TrimSpace(mustOutput(ctx, h, "journalctl -u "+remote.Quote(gate.TsnetUnit)+" -n 20 --no-pager -o cat 2>/dev/null || true"))
+			err := errors.New(crash)
+			if tail != "" {
+				err = fmt.Errorf("%s; last log lines:\n%s", crash, tail)
 			}
-			step.Fail(err, "see `journalctl -u "+gate.TsnetUnit+"` on the Server")
+			step.Fail(err, "fix the cause, then run `yoho access install --network tsnet` again")
 			return nil, &silentError{err}
 		}
-		if url := p.loginURL(); url != "" && url != printed && (fresh || p.Status == nil) {
+		if url := p.loginURL(); url != "" && url != printed && (current || p.Status == nil) {
 			printed = url
 			u.Warn("log the Gate's tailnet node in: open %s\n  (or rerun with --tailscale-auth-key-file KEYFILE); waiting up to %s", url, timeout.Round(time.Second))
 		}
 		if time.Now().After(deadline) {
 			err := fmt.Errorf("the node did not log in within %s", timeout)
-			if fresh {
+			if current {
 				err = fmt.Errorf("the node is %s after %s", p.Status.BackendState, timeout)
 			}
 			step.Fail(err, "log it in with the URL above, or pass --tailscale-auth-key-file; the unit keeps running and waiting, and `yoho access install` again picks up where it is")
@@ -437,7 +483,10 @@ func tsnetRemoveScriptAt(unitName, unitPath, keyPath, stateDir string, purge boo
 	}
 	return "set -eu\npurge=" + p + "\n" +
 		"if [ ! -e " + unit + " ] && [ ! -e " + key + " ] && { [ \"$purge\" = 0 ] || [ ! -e " + d + " ]; }; then echo none; exit 0; fi\n" +
-		"if command -v systemctl >/dev/null 2>&1; then systemctl disable --now " + u + " >/dev/null 2>&1 || true; fi\n" +
+		"if [ -e " + unit + " ] && command -v systemctl >/dev/null 2>&1; then\n" +
+		"  systemctl disable --now " + u + " >/dev/null 2>&1 || true\n" +
+		"  case \"$(systemctl is-active " + u + " 2>/dev/null || true)\" in active|activating|deactivating|reloading) echo " + u + " did not stop >&2; exit 1 ;; esac\n" +
+		"fi\n" +
 		"rm -f " + unit + " " + key + "\n" +
 		"if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi\n" +
 		"if [ \"$purge\" = 1 ]; then rm -rf " + d + "; fi\n" +
@@ -518,6 +567,9 @@ func tsnetDoctorFindings(server string, conf GateConfig, out string, now time.Ti
 	}
 	if p.AuthKeyPresent && p.Status != nil && p.Status.Running() {
 		res = append(res, f(severityWarning, gate.TsnetAuthKeyPath+" is still on the Server although the node is up", "remove it: `sudo rm "+gate.TsnetAuthKeyPath+"` (the Gate removes it itself after its first login)"))
+	}
+	for _, l := range p.Legacy {
+		res = append(res, f(severityError, l+" is still there: an OpenSSH Gate piece left by a switch to tsnet", reinstall+" (it removes it once the node serves), or remove it by hand"))
 	}
 	st := p.Status
 	switch {

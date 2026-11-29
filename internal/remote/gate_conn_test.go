@@ -89,3 +89,45 @@ func TestGateDialerErrorsAndDisconnects(t *testing.T) {
 		t.Fatalf("cancel: %v", err)
 	}
 }
+
+type failingReader struct{ n int }
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.n == 0 {
+		return 0, errors.New("docker save failed")
+	}
+	f.n--
+	return copy(p, "x"), nil
+}
+
+// A payload that fails locally ends the call with that error at once,
+// instead of leaving the Gate waiting for the rest.
+func TestGateDialerPayloadError(t *testing.T) {
+	g := pipeGate(func(conn net.Conn) {
+		defer conn.Close()
+		_, br, err := ReadGateRequest(conn)
+		if err != nil {
+			return
+		}
+		io.Copy(io.Discard, GatePayload(br)) // waits for the end of the payload
+		NewFrameWriter(conn).Result("done")
+	})
+	done := make(chan error, 1)
+	go func() { done <- g.Call(context.Background(), "deploy", nil, &failingReader{n: 3}, nil, nil) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "docker save failed") || IsDisconnect(err) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("call hung on a failed payload")
+	}
+	// A failed dial is a dial error: nothing was sent.
+	g = NewGateDialer("web-1", "x:7022", func(context.Context) (net.Conn, error) { return nil, errors.New("no route") }, "shop", "production")
+	if err := g.Call(context.Background(), "deploy", nil, nil, nil, nil); !IsDialError(err) {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := (&DisconnectError{Host: "web-1", Code: 255, conn: true}); strings.Contains(err.Error(), "key") {
+		t.Fatalf("tsnet disconnect mentions keys: %v", err)
+	}
+}

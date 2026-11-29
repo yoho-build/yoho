@@ -82,3 +82,12 @@ func ParseAddrPort(s string) (netip.Addr, error) {
 	}
 	return ap.Addr().Unmap(), nil
 }
+
+// Peer is another node on the tailnet, as this node sees it.
+type Peer struct {
+	HostName string
+	DNSName  string // without the final dot
+	NodeID   string
+	IPs      []string
+	Tags     []string
+}

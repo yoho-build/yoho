@@ -19,6 +19,7 @@ import (
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/gate"
 	"github.com/yoho-build/yoho/internal/remote"
+	"github.com/yoho-build/yoho/internal/tsnode"
 	"github.com/yoho-build/yoho/internal/ui"
 )
 
@@ -78,8 +79,8 @@ func TestTsnetGateConfig(t *testing.T) {
 	if err != nil || c.Hostname != "gate-new" || c.Port != 0 || c.Tag != "tag:new" {
 		t.Fatalf("flags: %+v %v", c, err)
 	}
-	a = tsnetApp(config.Destination{GateTsnetHostname: "edge-gate"})
-	if c, _ = a.tsnetGateConfig(def, rec); c.Hostname != "edge-gate" {
+	a = tsnetApp(config.Destination{GateTsnetHostname: "edge-gate", GateTsnetTag: "tag:edge"})
+	if c, _ = a.tsnetGateConfig(def, rec); c.Hostname != "edge-gate" || c.Tag != "tag:edge" {
 		t.Fatalf("gate_tsnet_hostname: %+v", c)
 	}
 }
@@ -116,7 +117,8 @@ func fakeSystemBin(t *testing.T) (bin, log string) {
 	bin = t.TempDir()
 	log = filepath.Join(t.TempDir(), "calls")
 	scripts := map[string]string{
-		"systemctl":  "#!/bin/sh\necho \"systemctl $*\" >> " + remote.Quote(log) + "\nexit 0\n",
+		// is-active prints the content of $FAKE_ACTIVE_FILE, if any.
+		"systemctl":  "#!/bin/sh\nif [ \"$1\" = is-active ]; then [ -n \"${FAKE_ACTIVE_FILE:-}\" ] && [ -f \"$FAKE_ACTIVE_FILE\" ] && cat \"$FAKE_ACTIVE_FILE\"; exit 0; fi\necho \"systemctl $*\" >> " + remote.Quote(log) + "\nexit 0\n",
 		"journalctl": "#!/bin/sh\nexit 0\n",
 		"chown":      "#!/bin/sh\necho \"chown $*\" >> " + remote.Quote(log) + "\nexit 0\n",
 		// install -d [-m MODE] [-o U] [-g G] DIR..., or install [-m MODE] SRC DST
@@ -271,7 +273,7 @@ func probeOutput(active string, st *tsnetServeStatus, extra map[string]string) s
 		body = string(j)
 	}
 	sec("status", body)
-	for _, k := range []string{"statedir", "unit", "authkey", "url", "root", "now"} {
+	for _, k := range []string{"statedir", "unit", "authkey", "url", "root", "now", "show", "legacy"} {
 		v, ok := extra[k]
 		if !ok {
 			switch k {
@@ -281,6 +283,8 @@ func probeOutput(active string, st *tsnetServeStatus, extra map[string]string) s
 				v = fmt.Sprintf("%x", sha256Sum(tsnetUnitFile()))
 			case "root":
 				v = "0"
+			case "show":
+				v = "MainPID=42\nNRestarts=0\nSubState=running"
 			}
 		}
 		sec(k, v)
@@ -344,6 +348,7 @@ func TestTsnetDoctorFindings(t *testing.T) {
 		{"not logged in", probeOutput("active", login, nil), severityError, "NeedsLogin"},
 		{"not listening", probeOutput("active", notListening, nil), severityError, "does not listen on :7022"},
 		{"key file left", probeOutput("active", runningStatus(), map[string]string{"authkey": "present"}), severityWarning, "still on the Server"},
+		{"legacy sudoers", probeOutput("active", runningStatus(), map[string]string{"legacy": "/etc/sudoers.d/yoho-gate\n/etc/ssh/sshd_config.d/yoho-gate.conf"}), severityError, "/etc/sudoers.d/yoho-gate is still there"},
 		{"no root", probeOutput("active", nil, map[string]string{"root": "1000"}), severityWarning, "without root"},
 		{"no status", probeOutput("active", nil, nil), severityError, "has written no status"},
 		{"stale status", probeOutput("active", runningStatus(), map[string]string{"now": fmt.Sprint(now.Add(time.Hour).Unix())}), severityWarning, "old"},
@@ -424,33 +429,56 @@ func TestWaitTsnetNodePrintsLoginURLOnce(t *testing.T) {
 	stale := runningStatus() // the replaced process's status
 	up := runningStatus()
 	up.PID = 43
+	main43 := map[string]string{"show": "MainPID=43\nNRestarts=0\nSubState=running"}
 	h := &tsnetFakeHost{probes: []string{
-		probeOutput("active", stale, nil),
-		probeOutput("activating", nil, nil),
-		probeOutput("active", waiting, nil),
-		probeOutput("active", waiting, nil),
-		probeOutput("active", waiting, nil),
-		probeOutput("active", up, nil),
+		probeOutput("active", stale, main43), // written by the replaced process
+		probeOutput("activating", nil, main43),
+		probeOutput("active", waiting, main43),
+		probeOutput("active", waiting, main43),
+		probeOutput("active", waiting, main43),
+		probeOutput("active", up, main43),
 	}}
 	var buf bytes.Buffer
 	a := tsnetApp(config.Destination{})
 	a.ui = ui.New(&buf, ui.Human, false)
 	conf := &TsnetGateConfig{Hostname: "yoho-gate-web-1", Tag: "tag:yoho-gate"}
-	st, err := a.waitTsnetNode(context.Background(), h, conf, time.Minute, 42)
+	st, err := a.waitTsnetNode(context.Background(), h, conf, time.Minute)
 	if err != nil || st.PID != 43 || !st.Running() {
 		t.Fatalf("%+v %v\n%s", st, err, buf.String())
 	}
 	if n := strings.Count(buf.String(), "https://login.tailscale.com/a/xyz"); n != 1 {
 		t.Fatalf("URL printed %d times:\n%s", n, buf.String())
 	}
-	// A failed unit fails the wait with the hint to its journal.
-	h = &tsnetFakeHost{probes: []string{probeOutput("failed", nil, nil)}}
-	if _, err := a.waitTsnetNode(context.Background(), h, conf, time.Minute, 0); err == nil {
-		t.Fatal("failed unit: want error")
+	// A stale Running status from an earlier process is never ready.
+	h = &tsnetFakeHost{probes: []string{probeOutput("active", stale, main43)}}
+	if _, err := a.waitTsnetNode(context.Background(), h, conf, 10*time.Millisecond); err == nil {
+		t.Fatal("stale status taken as ready")
+	}
+	// Up but not listening on the Gate port is not ready.
+	deaf := runningStatus()
+	deaf.Listening = false
+	h = &tsnetFakeHost{probes: []string{probeOutput("active", deaf, nil)}}
+	if _, err := a.waitTsnetNode(context.Background(), h, conf, 10*time.Millisecond); err == nil {
+		t.Fatal("not listening taken as ready")
+	}
+	// A failed unit, a restart loop, or a status error fail at once.
+	broken := runningStatus()
+	broken.BackendState, broken.Error = "NoState", "listen :7022: address in use"
+	for name, probes := range map[string][]string{
+		"failed":       {probeOutput("failed", nil, nil)},
+		"auto-restart": {probeOutput("activating", nil, map[string]string{"show": "MainPID=0\nNRestarts=3\nSubState=auto-restart"})},
+		"restarts":     {probeOutput("activating", nil, nil), probeOutput("activating", nil, map[string]string{"show": "MainPID=44\nNRestarts=1\nSubState=start"})},
+		"status error": {probeOutput("active", broken, nil)},
+	} {
+		h = &tsnetFakeHost{probes: probes}
+		start := time.Now()
+		if _, err := a.waitTsnetNode(context.Background(), h, conf, time.Minute); err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 	// A timeout names the state.
-	h = &tsnetFakeHost{probes: []string{probeOutput("active", waiting, nil)}}
-	if _, err := a.waitTsnetNode(context.Background(), h, conf, 10*time.Millisecond, 0); err == nil || !strings.Contains(err.Error(), "NeedsLogin") {
+	h = &tsnetFakeHost{probes: []string{probeOutput("active", waiting, main43)}}
+	if _, err := a.waitTsnetNode(context.Background(), h, conf, 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "NeedsLogin") {
 		t.Fatalf("timeout: %v", err)
 	}
 }
@@ -538,3 +566,185 @@ func TestGateViaTsnetRefusesArgvIdentity(t *testing.T) {
 }
 
 func sha256Sum(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+
+func TestPickGatePeer(t *testing.T) {
+	gatePeer := tsnode.Peer{HostName: "yoho-gate-web-1", DNSName: "yoho-gate-web-1.tail1234.ts.net", NodeID: "nG", IPs: []string{"fd7a:115c:a1e0::9", "100.64.0.9"}, Tags: []string{"tag:yoho-gate"}}
+	impostor := tsnode.Peer{HostName: "yoho-gate-web-1", DNSName: "yoho-gate-web-1-1.tail1234.ts.net", NodeID: "nI", IPs: []string{"100.64.0.66"}}
+	sameName := tsnode.Peer{HostName: "laptop", DNSName: "yoho-gate-web-1.other.ts.net", NodeID: "nL", IPs: []string{"100.64.0.77"}}
+	peers := []tsnode.Peer{impostor, gatePeer, sameName}
+	for _, host := range []string{"yoho-gate-web-1", "yoho-gate-web-1.tail1234.ts.net", "YOHO-GATE-WEB-1.tail1234.ts.net.", "100.64.0.9", "[fd7a:115c:a1e0::9]"} {
+		p, err := pickGatePeer(peers, host, "tag:yoho-gate")
+		if err != nil || p.NodeID != "nG" {
+			t.Errorf("%s: %+v %v", host, p, err)
+		}
+	}
+	for name, c := range map[string]struct {
+		peers []tsnode.Peer
+		host  string
+		tag   string
+		want  string
+	}{
+		"untagged impostor only": {[]tsnode.Peer{impostor}, "yoho-gate-web-1-1", "tag:yoho-gate", "does not carry tag:yoho-gate"},
+		"wrong tag":              {peers, "yoho-gate-web-1", "tag:edge", "does not carry tag:edge"},
+		"no such node":           {peers, "yoho-gate-db", "tag:yoho-gate", "no node named yoho-gate-db"},
+		"address of another":     {peers, "100.64.0.66", "tag:yoho-gate", "does not carry"},
+		"two tagged nodes":       {[]tsnode.Peer{gatePeer, {DNSName: "yoho-gate-web-1.x.ts.net", IPs: []string{"100.64.0.10"}, Tags: []string{"tag:yoho-gate"}}}, "yoho-gate-web-1", "tag:yoho-gate", "several tailnet nodes"},
+	} {
+		if _, err := pickGatePeer(c.peers, c.host, c.tag); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	got, err := parseHostPeers([]byte(`{"BackendState":"Running","Peer":{"nodekey:1":{"ID":"nG","HostName":"yoho-gate-web-1","DNSName":"yoho-gate-web-1.tail1234.ts.net.","TailscaleIPs":["100.64.0.9"],"Tags":["tag:yoho-gate"]}}}`))
+	if err != nil || len(got) != 1 || got[0].DNSName != "yoho-gate-web-1.tail1234.ts.net" || got[0].Tags[0] != "tag:yoho-gate" {
+		t.Fatalf("host peers: %+v %v", got, err)
+	}
+}
+
+func TestMemberHostname(t *testing.T) {
+	for in, want := range map[string]string{
+		"Mikes-MacBook-Pro.local": "yoho-member-mikes-macbook-pro-local",
+		"":                        "yoho-member",
+		"---":                     "yoho-member",
+		strings.Repeat("a", 80):   "yoho-member-" + strings.Repeat("a", 51),
+	} {
+		got := memberHostname(in)
+		if got != want || gate.ValidTsnetHostname(got) != nil {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+func TestTsnetClientConfigExplicitMeansEmbedded(t *testing.T) {
+	for _, k := range []string{"TS_AUTHKEY", "YOHO_TSNET", "YOHO_TSNET_TAGS", "TS_CONTROL_URL"} {
+		t.Setenv(k, "")
+	}
+	a := tsnetApp(config.Destination{})
+	if s := a.tsnetClientConfig(); s.Explicit || s.Err != nil {
+		t.Fatalf("plain: %+v", s)
+	}
+	t.Setenv("TS_CONTROL_URL", "https://hs.example.com")
+	if s := a.tsnetClientConfig(); !s.Explicit {
+		t.Fatal("TS_CONTROL_URL did not ask for the embedded node")
+	}
+	t.Setenv("TS_CONTROL_URL", "")
+	t.Setenv("YOHO_TSNET_TAGS", "tag:yoho-ci")
+	if s := a.tsnetClientConfig(); !s.Explicit || s.Tags[0] != "tag:yoho-ci" {
+		t.Fatal("YOHO_TSNET_TAGS")
+	}
+	t.Setenv("YOHO_TSNET", "host")
+	if s := a.tsnetClientConfig(); s.Err == nil {
+		t.Fatal("host mode with embedded settings accepted")
+	}
+	t.Setenv("YOHO_TSNET", "")
+	t.Setenv("YOHO_TSNET_TAGS", "")
+	t.Setenv("TS_AUTHKEY", "tskey-client-x")
+	if s := a.tsnetClientConfig(); !s.Explicit || !s.Ephemeral || s.Hostname != "yoho-ci" || s.Tags[0] != "tag:yoho-ci" {
+		t.Fatalf("CI: %+v", s)
+	}
+	// Without a config dir only the embedded, non-ephemeral node fails.
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if s := a.tsnetClientConfig(); s.Err != nil {
+		t.Fatalf("no config dir broke host mode: %v", s.Err)
+	}
+}
+
+// Switching away or purging never deletes the unit's files while it still
+// runs.
+func TestTsnetRemoveRefusesARunningUnit(t *testing.T) {
+	bin, _ := fakeSystemBin(t)
+	root := t.TempDir()
+	unit, key, state := filepath.Join(root, "unit"), filepath.Join(root, "key"), filepath.Join(root, "state")
+	os.WriteFile(unit, []byte("x"), 0o644)
+	os.WriteFile(key, []byte("x"), 0o600)
+	os.MkdirAll(state, 0o700)
+	active := filepath.Join(root, "active")
+	os.WriteFile(active, []byte("active\n"), 0o644)
+	t.Setenv("FAKE_ACTIVE_FILE", active)
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err == nil || !strings.Contains(out, "did not stop") {
+		t.Fatalf("remove: %v %s", err, out)
+	}
+	if _, err := runScript(t, bin, tsnetPrepareScriptAt(state, gate.TsnetUnit, true), ""); err == nil {
+		t.Fatal("purge of a running node's state")
+	}
+	for _, p := range []string{unit, key, state} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s deleted while the unit runs", p)
+		}
+	}
+	os.WriteFile(active, []byte("inactive\n"), 0o644)
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err != nil || strings.TrimSpace(out) != "removed" {
+		t.Fatalf("stopped: %v %s", err, out)
+	}
+	// Retiring the OpenSSH Gate is idempotent.
+	sud, keys := filepath.Join(root, "sudoers"), filepath.Join(root, "gate-keys")
+	os.WriteFile(sud, []byte("x"), 0o440)
+	if out, _ := runScript(t, bin, retireOpenSSHGateScript(sud, keys), ""); strings.TrimSpace(out) != "removed" {
+		t.Fatalf("retire: %s", out)
+	}
+	if out, _ := runScript(t, bin, retireOpenSSHGateScript(sud, keys), ""); strings.TrimSpace(out) != "none" {
+		t.Fatalf("retire again: %s", out)
+	}
+}
+
+// scriptHost answers scripts by substring.
+type scriptHost struct {
+	tsnetFakeHost
+	answers map[string]string
+	fail    map[string]bool
+	ran     []string
+}
+
+func (h *scriptHost) Output(_ context.Context, c remote.Cmd) (string, error) {
+	h.ran = append(h.ran, c.Script)
+	for k, v := range h.answers {
+		if strings.Contains(c.Script, k) {
+			return v, nil
+		}
+	}
+	for k := range h.fail {
+		if strings.Contains(c.Script, k) {
+			return "", fmt.Errorf("exit 1")
+		}
+	}
+	return "", nil
+}
+func (h *scriptHost) Run(ctx context.Context, c remote.Cmd) error {
+	_, err := h.Output(ctx, c)
+	return err
+}
+func (h *scriptHost) ReadFile(context.Context, string, bool) ([]byte, error) {
+	h.ran = append(h.ran, "readfile")
+	return nil, os.ErrNotExist
+}
+
+func TestCheckTsnetBinaryAndKeys(t *testing.T) {
+	h := &scriptHost{answers: map[string]string{"gate serve --check": tsnetCheckOK}}
+	if err := checkTsnetBinary(context.Background(), h, "/usr/local/bin/yoho.yoho-new"); err != nil {
+		t.Fatal(err)
+	}
+	h = &scriptHost{answers: map[string]string{"gate serve --check": "Error: this yoho was built without tsnet"}}
+	if err := checkTsnetBinary(context.Background(), h, "/usr/local/bin/yoho"); err == nil || !strings.Contains(err.Error(), "cannot serve a tsnet Gate") {
+		t.Fatalf("notsnet binary: %v", err)
+	}
+	// A fresh tsnet Gate has no Gate user: zero keys, no error.
+	a := tsnetApp(config.Destination{})
+	h = &scriptHost{fail: map[string]bool{"id -u": true}}
+	keys, err := a.gateKeysFor(context.Background(), h, &GateConfig{Network: "tsnet"})
+	if err != nil || keys != nil {
+		t.Fatalf("tsnet keys: %v %v", keys, err)
+	}
+	for _, r := range h.ran {
+		if r == "readfile" || strings.Contains(r, "getent") {
+			t.Fatalf("read keys of a missing user: %v", h.ran)
+		}
+	}
+}
+
+func TestPickGateNetworkWithoutTsnetBuild(t *testing.T) {
+	c, err := pickGateNetwork(gateNetworkInputs{Systemd: true, NoTsnet: true})
+	if err != nil || c.Network != "public" || !strings.Contains(c.Why, "without tsnet") {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

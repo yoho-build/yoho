@@ -137,6 +137,33 @@ func convertStatus(st *ipnstate.Status) *Status {
 	return s
 }
 
+// Peers lists the other nodes of the tailnet this node can see.
+func (n *Node) Peers(ctx context.Context) ([]Peer, error) {
+	lc, err := n.s.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Peer
+	for _, p := range st.Peer {
+		if p == nil {
+			continue
+		}
+		pe := Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), NodeID: string(p.ID)}
+		for _, ip := range p.TailscaleIPs {
+			pe.IPs = append(pe.IPs, ip.String())
+		}
+		if p.Tags != nil {
+			pe.Tags = p.Tags.AsSlice()
+		}
+		out = append(out, pe)
+	}
+	return out, nil
+}
+
 // Listen listens for TCP on addr (":7022") on the node's tailnet
 // addresses only: the listener lives in the node's own network stack and
 // is not reachable from the host's interfaces.

@@ -15,7 +15,7 @@ import (
 // session so it is not in the SSH/sudo process group. sshd sending SIGHUP
 // (or sudo dying with the session) does not kill the rollout.
 func StartDetachedProcess(job rolloutJob) (int, error) {
-	exe, err := os.Executable()
+	exe, err := GateExecutable()
 	if err != nil || exe == "" {
 		exe = os.Args[0]
 	}

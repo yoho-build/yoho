@@ -62,7 +62,7 @@ Install flags for the node:
 | --- | --- | --- |
 | `--tsnet-hostname NAME` | `gate_tsnet_hostname`, else the recorded one, else `yoho-gate-<server>` | The node's tailnet name. |
 | `--tsnet-port N` | the recorded one, else 7022 | The tailnet port the Gate listens on. |
-| `--tailscale-advertise-tag TAG` | `tag:yoho-gate` | The node's tag. It cannot be empty. |
+| `--tailscale-advertise-tag TAG` | `gate_tsnet_tag`, else the recorded one, else `tag:yoho-gate` | The node's tag. It cannot be empty. Members' `gate_tsnet_tag` must match it. |
 | `--tailscale-control-url URL` | the recorded one, else Tailscale's | Coordination server, such as headscale. |
 | `--tailscale-auth-key-file PATH` | none | Auth key for the node's first login (a global flag). |
 | `--tsnet-login-timeout D` | 10m | How long install waits for the node to log in. |
@@ -95,9 +95,10 @@ yoho app logs web -f -d production
 
 The CLI connects to `<gate_address, else gate_tsnet_hostname, else yoho-gate-<server>>:7022` with a plain TCP connection over the tailnet:
 
-- When this machine's tailscaled is up (`tailscale status` says Running, including the macOS app), the CLI dials through it, using MagicDNS.
+- When this machine's tailscaled is up (`tailscale status` says Running, including the macOS app), the CLI dials through it.
+- Either way, it first finds the Gate in the tailnet's peer list: the one node with that name (or address) that carries the Gate tag, `gate_tsnet_tag` (default `tag:yoho-gate`). It dials that node's tailnet address, so a DNS answer from elsewhere never receives a request, and it refuses an untagged node with the Gate's name. Set `gate_tsnet_tag` when the operator used another `--tailscale-advertise-tag`.
 - Otherwise the CLI starts its own tailnet node, `yoho-member-<host>`, with its state in `~/.config/yoho/tsnet` (on macOS, `~/Library/Application Support/yoho/tsnet`), mode 0700. It logs in with `TS_AUTHKEY`, else `--tailscale-auth-key-file`, else it prints a login URL once and waits up to 5 minutes. After the first login the node keeps its state.
-- `YOHO_TSNET=host` or `YOHO_TSNET=embedded` forces one of the two (default `auto`). `TS_CONTROL_URL` points the CLI's own node at headscale.
+- `YOHO_TSNET=host` or `YOHO_TSNET=embedded` forces one of the two (default `auto`; setting `TS_AUTHKEY`, `--tailscale-auth-key-file`, `YOHO_TSNET_TAGS` or `TS_CONTROL_URL` means the CLI's own node). `TS_CONTROL_URL` points the CLI's own node at headscale.
 
 No SSH key, no `known_hosts` and no Cloudflare Tunnel are involved. If the connection drops during a deploy, the rollout finishes on the Server, and the CLI reconnects and waits for the outcome.
 

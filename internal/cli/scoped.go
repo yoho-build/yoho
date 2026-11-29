@@ -223,7 +223,7 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 	}
 	g.OnAccepted = func() { markScopedMutation(ctx) }
 	err := g.Call(ctx, verb, args, payload, out, result)
-	if !remote.IsDisconnect(err) || h == nil || !h.Rollouts {
+	if !remote.IsDisconnect(err) || remote.IsDialError(err) || h == nil || !h.Rollouts {
 		return err
 	}
 	if a.tsnetGate() {

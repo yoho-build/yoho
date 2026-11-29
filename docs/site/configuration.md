@@ -118,7 +118,7 @@ Yoho moves the App directory with a rename, so `app_dir` (its parent, for a new 
 5. Set `app_dir: /new/app_dir` and run `yoho plan`: it shows no `app_dir` change, because the link already points at `app_dir`.
 6. Remove `<root>/apps/<app>/<destination>.old` once everything works.
 
-### Scoped access and SSH routing (`access`, `gate_user`, `gate_network`, `gate_address`, `gate_tsnet_hostname`, `ssh`)
+### Scoped access and SSH routing (`access`, `gate_user`, `gate_network`, `gate_address`, `gate_tsnet_hostname`, `gate_tsnet_tag`, `ssh`)
 
 ```yaml
 destinations:
@@ -128,12 +128,13 @@ destinations:
     gate_user: yoho-gate                             # default
     gate_network: tsnet                              # tsnet | public | tailscale; default for `access install`
     gate_tsnet_hostname: yoho-gate-home              # tsnet only; default yoho-gate-<server>
+    gate_tsnet_tag: tag:yoho-gate                    # tsnet only; the tag the Gate's node must carry
     gate_address: yoho-gate-home.tail1234.ts.net     # tsnet default: gate_tsnet_hostname:7022; else the host of servers.*.ssh
     ssh: {via: cloudflare, hostname: ssh.example.com}
 ```
 
 - `access: scoped` sends `deploy`, `plan`, `rollback`, `releases`, `app ps/logs/stats`, `tui` and `ui` through the Gate as the `gate_user`, and makes every other command that connects fail fast. `YOHO_ACCESS=operator|scoped` overrides it per shell. This option needs the compose runtime. See [Sharing one App with a team](team-access.md).
-- `gate_network: tsnet` means the Gate is its own tailnet node (`yoho gate serve` in the root systemd unit `yoho-gate-tsnet.service`) and the Member's tailnet login or tag is the credential; no SSH key, `known_hosts` or `gate_user` is used. The CLI connects to `gate_address` (port 7022 unless it names one), else `gate_tsnet_hostname:7022`, else `yoho-gate-<server>:7022`, through this machine's tailscaled when it is running, else through a tailnet node of its own (`TS_AUTHKEY`, `--tailscale-auth-key-file` or a login URL). `gate_tsnet_hostname` is one DNS label (lowercase letters, digits, dashes); `yoho access install` names the node with it. Set `gate_address` only when MagicDNS is off (use the node's 100.x address) or the Gate listens on another port.
+- `gate_network: tsnet` means the Gate is its own tailnet node (`yoho gate serve` in the root systemd unit `yoho-gate-tsnet.service`) and the Member's tailnet login or tag is the credential; no SSH key, `known_hosts` or `gate_user` is used. The CLI connects to `gate_address` (port 7022 unless it names one), else `gate_tsnet_hostname:7022`, else `yoho-gate-<server>:7022`, through this machine's tailscaled when it is running, else through a tailnet node of its own (`TS_AUTHKEY`, `--tailscale-auth-key-file` or a login URL). `gate_tsnet_hostname` is one DNS label (lowercase letters, digits, dashes); `yoho access install` names the node with it. `gate_tsnet_tag` (default `tag:yoho-gate`) is the tag install advertises and the only tag the CLI accepts on the Gate's node: it connects only to the tailnet peer with that name and tag. Set `gate_address` only when MagicDNS is off (use the node's 100.x address) or the Gate listens on another port.
 - `gate_network: tailscale` means OpenSSH serves the Gate user only to tailnet peers and the Member's tailnet login or tag is the credential (any SSH key completes the handshake; the CLI makes one if you have none). The CLI connects to `gate_user@gate_address` (default: `servers.*.ssh`, so set `gate_address` to the Server's tailnet name) and ignores `ssh.via` for the Gate. `gate_network` is also the default of `yoho access install --network`; unset, install keeps the network recorded on the Server, and a first install picks `tsnet` on a Server with systemd (without systemd: `tailscale` when the Server is logged in to a tailnet with Tailscale SSH off, else `public`). `gate_address` is a host or `host:port` without a user. See [Team access over Tailscale](access-tailscale.md).
 - `ssh.via: cloudflare` reaches the Destination's only Server through a Cloudflare Tunnel `ssh://` ingress (`cloudflared access ssh --hostname …` as ssh's ProxyCommand), on the operator path and the scoped path. `hostname` must be a plain DNS name. `yoho config check` and `yoho plan` warn when that hostname would be routed by a `cloudflared` Service in the same App (a deploy that restarts the connector drops the SSH session). Gate rollouts still finish on the Server; see [Sharing one App with a team](team-access.md).
 

@@ -36,3 +36,6 @@ func (*Node) WhoIs(context.Context, string) (*Identity, error) { return nil, Err
 
 // Close does nothing.
 func (*Node) Close() error { return nil }
+
+// Peers returns ErrUnavailable.
+func (*Node) Peers(context.Context) ([]Peer, error) { return nil, ErrUnavailable }

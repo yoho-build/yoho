@@ -236,15 +236,20 @@ type TsnetServer struct {
 	// MaxConns bounds connections served at once (default
 	// DefaultMaxTsnetConns); more are refused as busy.
 	MaxConns int
-	// MaxPerNode bounds connections from one tailnet node at once
-	// (default DefaultMaxTsnetPerNode), so one peer cannot take every slot.
+	// MaxPerNode bounds connections from one peer address at once
+	// (default DefaultMaxTsnetPerNode). It is applied before a global slot
+	// is taken, so one peer cannot hold every slot.
 	MaxPerNode   int
 	WhoisTimeout time.Duration
 	Now          func() time.Time
 	Logf         func(format string, args ...any)
 
-	mu      sync.Mutex
-	perNode map[string]int
+	mu       sync.Mutex
+	perPeer  map[string]int
+	busy     int       // busy refusals not logged yet
+	busyLog  time.Time // last busy log line
+	sem      chan struct{}
+	replying chan struct{} // bounds goroutines answering busy refusals
 }
 
 // Serve accepts connections until the listener closes or ctx ends.
@@ -264,13 +269,14 @@ func (s *TsnetServer) Serve(ctx context.Context) error {
 	if s.Logf == nil {
 		s.Logf = func(string, ...any) {}
 	}
+	s.sem = make(chan struct{}, s.MaxConns)
+	s.replying = make(chan struct{}, 16)
 	go func() {
 		<-ctx.Done()
 		s.Listener.Close()
 	}()
 	// In-flight connections are not waited for on shutdown: they end when
 	// the node closes, and a deploy's rollout runs on in its own session.
-	sem := make(chan struct{}, s.MaxConns)
 	for {
 		conn, err := s.Listener.Accept()
 		if err != nil {
@@ -283,31 +289,85 @@ func (s *TsnetServer) Serve(ctx context.Context) error {
 			}
 			return err
 		}
+		peer := remoteIP(conn)
+		if !s.takePeer(peer) {
+			s.busyRefuse(conn, "too many connections from "+peer)
+			continue
+		}
 		select {
-		case sem <- struct{}{}:
+		case s.sem <- struct{}{}:
 		default:
-			// Not audited: a flood of busy refusals must not fill the log.
-			go func() {
-				conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				remote.NewFrameWriter(conn).Fail(&remote.GateError{Message: "the Gate is busy", Hint: "try again shortly", Code: "failed"})
-				conn.Close()
-			}()
+			s.releasePeer(peer)
+			s.busyRefuse(conn, "the Gate is busy")
 			continue
 		}
 		go func() {
-			defer func() { <-sem }()
+			defer func() { <-s.sem }()
+			defer s.releasePeer(peer)
 			s.serveConn(ctx, conn)
 		}()
 	}
 }
 
+// remoteIP is the peer address of conn, without the port.
+func remoteIP(conn net.Conn) string {
+	if ap, err := netip.ParseAddrPort(conn.RemoteAddr().String()); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	return conn.RemoteAddr().String()
+}
+
+func (s *TsnetServer) takePeer(peer string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.perPeer == nil {
+		s.perPeer = map[string]int{}
+	}
+	if s.perPeer[peer] >= s.MaxPerNode {
+		return false
+	}
+	s.perPeer[peer]++
+	return true
+}
+
+func (s *TsnetServer) releasePeer(peer string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.perPeer[peer]--; s.perPeer[peer] <= 0 {
+		delete(s.perPeer, peer)
+	}
+}
+
+// busyRefuse answers a connection over a limit. It is not audited, logs at
+// most one line per minute, and answers from a bounded set of goroutines
+// (beyond that the connection is just closed), so a flood costs neither
+// disk nor unbounded memory.
+func (s *TsnetServer) busyRefuse(conn net.Conn, why string) {
+	s.mu.Lock()
+	s.busy++
+	if now := s.Now(); now.Sub(s.busyLog) >= time.Minute {
+		s.Logf("refused %d connection(s) over the limits (last: %s)", s.busy, why)
+		s.busy, s.busyLog = 0, now
+	}
+	s.mu.Unlock()
+	select {
+	case s.replying <- struct{}{}:
+	default:
+		conn.Close()
+		return
+	}
+	go func() {
+		defer func() { <-s.replying }()
+		conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		remote.NewFrameWriter(conn).Fail(&remote.GateError{Message: why, Hint: "try again shortly", Code: "failed"})
+		conn.Close()
+	}()
+}
+
 // serveConn identifies the peer and hands the connection to Handle.
 func (s *TsnetServer) serveConn(ctx context.Context, conn net.Conn) {
 	remoteAddr := conn.RemoteAddr().String()
-	client := ""
-	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
-		client = ap.Addr().Unmap().String()
-	}
+	client := remoteIP(conn)
 	const hint = "the operator checks `yoho doctor` on the Server; the Gate refuses everyone while its node cannot identify peers"
 	timeout := s.WhoisTimeout
 	if timeout <= 0 {
@@ -343,52 +403,28 @@ func (s *TsnetServer) serveConn(ctx context.Context, conn net.Conn) {
 		s.refuse(conn, id, client, denied("cannot identify "+client+": the node has neither a user nor tags", hint))
 		return
 	}
-	s.mu.Lock()
-	if s.perNode == nil {
-		s.perNode = map[string]int{}
-	}
-	if s.perNode[id.NodeID] >= s.MaxPerNode {
-		s.mu.Unlock()
-		s.refuse(conn, id, client, &remote.GateError{Message: fmt.Sprintf("%s already has %d connections to the Gate", id.String(), s.MaxPerNode), Hint: "wait for them to finish", Code: "failed"})
-		return
-	}
-	s.perNode[id.NodeID]++
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.perNode[id.NodeID]--; s.perNode[id.NodeID] <= 0 {
-			delete(s.perNode, id.NodeID)
-		}
-		s.mu.Unlock()
-	}()
 	s.Handle(ctx, conn, &TsnetHandoff{Version: handoffVersion, Client: client, Identity: *id})
 }
 
 // refuse audits the refusal in the Server's audit log (no request was
 // read, so no App Destination is known), writes the error frame and closes
-// conn.
+// conn. It runs in the connection's slot, so lingering is bounded too.
 func (s *TsnetServer) refuse(conn net.Conn, id *TailscaleIdentity, client string, err error) {
 	ge := gateError(err)
-	now := time.Now
-	if s.Now != nil {
-		now = s.Now
-	}
 	code := ExitFailed
 	if ge.Code == "denied" {
 		code = ExitDenied
 	}
-	e := AuditEntry{Time: now().UTC(), Client: client, Via: ViaTsnet, Tailscale: id, Exit: code, Error: truncate(ge.Message, 500)}
-	if err := AppendAudit(ServerAuditPath(), e); err != nil && s.Logf != nil {
+	e := AuditEntry{Time: s.Now().UTC(), Client: client, Via: ViaTsnet, Tailscale: id, Exit: code, Error: truncate(ge.Message, 500)}
+	if err := AppendAudit(ServerAuditPath(), e); err != nil {
 		s.Logf("audit log: %v", err)
 	}
-	if s.Logf != nil {
-		s.Logf("refused %s: %s", client, ge.Message)
-	}
+	s.Logf("refused %s: %s", client, ge.Message)
 	// Audited first, then answered: the refusal is on record before the
 	// client can act on it.
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	remote.NewFrameWriter(conn).Fail(ge)
-	go lingerClose(conn, 2*time.Second)
+	lingerClose(conn, 2*time.Second)
 }
 
 // lingerClose half-closes conn, drains what the client still sends for up
@@ -433,6 +469,38 @@ func ForkGate(_ context.Context, conn net.Conn, h *TsnetHandoff) {
 }
 
 var errGateStart = errors.New("start the Gate")
+
+// RequestHeaderTimeout bounds the wait for a client's first byte, and
+// OutputStallTimeout a client that stops reading the Gate's output.
+var (
+	RequestHeaderTimeout = 30 * time.Second
+	OutputStallTimeout   = 2 * time.Minute
+)
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// copyWithProgress copies src to conn, giving each write stall to make
+// progress: a reader that stops reading ends the copy.
+func copyWithProgress(conn net.Conn, src io.Reader, stall time.Duration) error {
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			conn.SetWriteDeadline(time.Now().Add(stall))
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
 
 // RunGateProcess runs exe args with conn as stdin and stdout and h on
 // descriptor 3, and waits for it.
@@ -479,7 +547,18 @@ func RunGateProcess(exe string, args []string, conn net.Conn, h *TsnetHandoff, s
 	inDone := make(chan struct{})
 	go func() {
 		defer close(inDone)
-		_, err := io.Copy(inW, conn)
+		// The request line must start within RequestHeaderTimeout; after
+		// that the Gate itself bounds the rest.
+		conn.SetReadDeadline(time.Now().Add(RequestHeaderTimeout))
+		first := true
+		_, err := io.Copy(inW, readerFunc(func(p []byte) (int, error) {
+			n, err := conn.Read(p)
+			if first && n > 0 {
+				first = false
+				conn.SetReadDeadline(time.Time{})
+			}
+			return n, err
+		}))
 		inW.Close() // the client went away or closed: stdin EOF
 		if err != nil {
 			// The Gate stopped reading (it exited, or refused a payload):
@@ -491,9 +570,11 @@ func RunGateProcess(exe string, args []string, conn net.Conn, h *TsnetHandoff, s
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := io.Copy(conn, outR); err != nil {
-			// The client is gone: the Gate's writes must fail, not block.
+		if err := copyWithProgress(conn, outR, OutputStallTimeout); err != nil {
+			// The client is gone or stalled: the Gate's writes must fail,
+			// not block (a deploy's rollout is detached and runs on).
 			outR.Close()
+			conn.Close()
 		}
 	}()
 	waitErr := cmd.Wait()

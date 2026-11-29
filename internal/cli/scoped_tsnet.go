@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,36 +51,163 @@ func (a *app) tsnetHostname() string {
 	return gate.TsnetHostname(a.dest.Servers[0])
 }
 
-// openTsnetGate is openGate for a tsnet Gate.
+// tsnetTag is the tag the Gate's node must carry: gate_tsnet_tag, else
+// tag:yoho-gate.
+func (a *app) tsnetTag() string {
+	if a.dest.GateTsnetTag != "" {
+		return a.dest.GateTsnetTag
+	}
+	return gate.DefaultTsnetTag
+}
+
+// openTsnetGate is openGate for a tsnet Gate. Each call resolves the Gate
+// among the tailnet's peers (by name, and it must carry the Gate tag) and
+// dials that peer's tailnet address, never a name the system resolver
+// might answer from elsewhere.
 func (a *app) openTsnetGate() (*remote.Gate, string, error) {
 	addr := a.tsnetGateAddr()
+	tag := a.tsnetTag()
 	dial := func(ctx context.Context) (net.Conn, error) {
-		if tsnetGateDial != nil {
-			return tsnetGateDial(ctx, addr)
+		path := tsnetPathOverride
+		if path == nil {
+			p, err := memberTailnet.path(ctx, a.tsnetClientConfig())
+			if err != nil {
+				return nil, err
+			}
+			path = p
 		}
-		return memberTailnet.dial(ctx, addr, a.tsnetClientConfig())
+		return dialTsnetGate(ctx, path, addr, tag)
 	}
 	return remote.NewGateDialer(a.dest.Servers[0], addr, dial, a.cfg.App, a.destName), addr + " (tsnet)", nil
 }
 
-// tsnetGateDial, when set, replaces the tailnet dial; tests use it.
-var tsnetGateDial func(ctx context.Context, addr string) (net.Conn, error)
+// tailnetPath is a way onto the tailnet: this machine's tailscaled or the
+// CLI's own node.
+type tailnetPath interface {
+	Peers(ctx context.Context) ([]tsnode.Peer, error)
+	Dial(ctx context.Context, addr string) (net.Conn, error)
+}
 
-// tsnetClientSettings is how this CLI joins the tailnet when the host has
-// no running tailscaled.
+// tsnetPathOverride, when set, replaces the tailnet path; tests use it.
+var tsnetPathOverride tailnetPath
+
+// dialTsnetGate finds the Gate's peer and dials its tailnet address.
+func dialTsnetGate(ctx context.Context, path tailnetPath, addr, tag string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	peers, err := path.Peers(pctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the tailnet's nodes: %w", err)
+	}
+	peer, err := pickGatePeer(peers, host, tag)
+	if err != nil {
+		return nil, err
+	}
+	ip := peer.IPs[0]
+	for _, p := range peer.IPs {
+		if a, err := netip.ParseAddr(p); err == nil && a.Is4() {
+			ip = p
+			break
+		}
+	}
+	dctx, cancel2 := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel2()
+	return path.Dial(dctx, net.JoinHostPort(ip, port))
+}
+
+// pickGatePeer returns the one tailnet peer named host (its MagicDNS
+// name, the first label of it, its hostname, or one of its addresses)
+// that carries tag. Anything else fails closed.
+func pickGatePeer(peers []tsnode.Peer, host, tag string) (tsnode.Peer, error) {
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	ip, ipErr := netip.ParseAddr(host)
+	var named, tagged []tsnode.Peer
+	for _, p := range peers {
+		match := false
+		if ipErr == nil {
+			for _, s := range p.IPs {
+				if a, err := netip.ParseAddr(s); err == nil && a.Unmap() == ip.Unmap() {
+					match = true
+				}
+			}
+		} else {
+			dns := strings.ToLower(p.DNSName)
+			first, _, _ := strings.Cut(dns, ".")
+			match = dns == host || first == host || strings.EqualFold(p.HostName, host) && dns == ""
+		}
+		if !match || len(p.IPs) == 0 {
+			continue
+		}
+		named = append(named, p)
+		if slices.Contains(p.Tags, tag) {
+			tagged = append(tagged, p)
+		}
+	}
+	switch {
+	case len(tagged) == 1:
+		return tagged[0], nil
+	case len(tagged) > 1:
+		var names []string
+		for _, p := range tagged {
+			names = append(names, p.DNSName)
+		}
+		return tsnode.Peer{}, fmt.Errorf("several tailnet nodes named %s carry %s (%s); set gate_address to the Gate node's MagicDNS name", host, tag, strings.Join(names, ", "))
+	case len(named) > 0:
+		return tsnode.Peer{}, fmt.Errorf("the tailnet node %s does not carry %s (tags: %s), so it is not trusted as the Gate; set gate_tsnet_tag if the operator chose another tag", named[0].DNSName, tag, strings.Join(orNone(named[0].Tags), ","))
+	}
+	return tsnode.Peer{}, fmt.Errorf("no node named %s on the tailnet this machine is on (is the Gate's node up, and does the tailnet policy let you see it?)", host)
+}
+
+// tsnetClientSettings is how this CLI joins the tailnet.
 type tsnetClientSettings struct {
 	// Mode: auto (host tailscaled if running, else embedded), host or
-	// embedded ($YOHO_TSNET).
+	// embedded ($YOHO_TSNET). An explicit embedded setting (TS_AUTHKEY,
+	// --tailscale-auth-key-file, YOHO_TSNET_TAGS, TS_CONTROL_URL) makes
+	// auto embedded.
 	Mode      string
+	Explicit  bool
 	AuthKey   string
 	Ephemeral bool
 	Tags      []string
 	StateDir  string
-	Hostname  string
+	// StateErr is why there is no state dir; it matters only for an
+	// embedded node that is not ephemeral.
+	StateErr error
+	Hostname string
 	// OnAuthURL prints the login URL of an interactive login (once).
 	OnAuthURL func(string)
 	// Err is a configuration error, reported on first use.
 	Err error
+}
+
+// memberHostname is this machine's node name: yoho-member-<host>, one DNS
+// label of at most 63 characters.
+func memberHostname(host string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(host) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	h := b.String()
+	for strings.Contains(h, "--") {
+		h = strings.ReplaceAll(h, "--", "-")
+	}
+	h = strings.Trim(h, "-")
+	if h == "" {
+		return "yoho-member"
+	}
+	h = "yoho-member-" + h
+	if len(h) > 63 {
+		h = strings.TrimRight(h[:63], "-")
+	}
+	return h
 }
 
 // tsnetClientConfig reads the settings: TS_AUTHKEY from the environment
@@ -94,14 +223,17 @@ func (a *app) tsnetClientConfig() tsnetClientSettings {
 		return s
 	}
 	if v := strings.TrimSpace(os.Getenv("TS_AUTHKEY")); v != "" {
-		s.AuthKey, s.Ephemeral = v, true
+		s.AuthKey, s.Ephemeral, s.Explicit = v, true, true
 	} else if p := a.g.tailscaleAuthKeyFile; p != "" {
 		k, err := readAuthKeyFile(p)
 		if err != nil {
 			s.Err = err
 			return s
 		}
-		s.AuthKey = k
+		s.AuthKey, s.Explicit = k, true
+	}
+	if strings.TrimSpace(os.Getenv("TS_CONTROL_URL")) != "" {
+		s.Explicit = true
 	}
 	for _, t := range strings.Split(os.Getenv("YOHO_TSNET_TAGS"), ",") {
 		if t = strings.TrimSpace(t); t != "" {
@@ -109,24 +241,24 @@ func (a *app) tsnetClientConfig() tsnetClientSettings {
 				s.Err = fmt.Errorf("YOHO_TSNET_TAGS: %w", err)
 				return s
 			}
-			s.Tags = append(s.Tags, t)
+			s.Tags, s.Explicit = append(s.Tags, t), true
 		}
+	}
+	if s.Mode == "host" && s.Explicit {
+		s.Err = errors.New("YOHO_TSNET=host uses this machine's tailscaled, but TS_AUTHKEY, --tailscale-auth-key-file, YOHO_TSNET_TAGS or TS_CONTROL_URL asks for Yoho's own node; unset one of them")
+		return s
 	}
 	// An OAuth client secret mints a key for tagged nodes only.
 	if strings.HasPrefix(s.AuthKey, "tskey-client-") && len(s.Tags) == 0 {
 		s.Tags = []string{"tag:yoho-ci"}
 	}
 	host, _ := os.Hostname()
-	s.Hostname = gate.TsnetHostname(host)
-	s.Hostname = "yoho-member-" + strings.TrimPrefix(s.Hostname, gate.TsnetHostnamePrefix)
+	s.Hostname = memberHostname(host)
 	if s.Ephemeral {
 		s.Hostname = "yoho-ci"
+	} else if cfg, err := os.UserConfigDir(); err != nil || !filepath.IsAbs(cfg) {
+		s.StateErr = fmt.Errorf("no place for this CLI's tailnet node state (%v); set XDG_CONFIG_HOME or HOME, or TS_AUTHKEY for an ephemeral node", err)
 	} else {
-		cfg, err := os.UserConfigDir()
-		if err != nil || !filepath.IsAbs(cfg) {
-			s.Err = fmt.Errorf("no place for this CLI's tailnet node state (%v); set XDG_CONFIG_HOME or HOME, or TS_AUTHKEY for an ephemeral node", err)
-			return s
-		}
 		s.StateDir = filepath.Join(cfg, "yoho", "tsnet")
 	}
 	ui := a.ui
@@ -155,57 +287,48 @@ var memberTailnet tailnetClient
 
 type tailnetClient struct {
 	mu   sync.Mutex
+	p    tailnetPath
 	node *tsnode.Node
-	host bool
 	tmp  string
 	err  error
 	done bool
 }
 
-// dial connects to addr over the tailnet.
-func (c *tailnetClient) dial(ctx context.Context, addr string, s tsnetClientSettings) (net.Conn, error) {
+// path picks the tailnet path once per process.
+func (c *tailnetClient) path(ctx context.Context, s tsnetClientSettings) (tailnetPath, error) {
 	if s.Err != nil {
 		return nil, s.Err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.done {
 		c.err = c.setup(ctx, s)
 		if c.err == nil || ctx.Err() == nil {
 			c.done = true
 		}
 	}
-	node, host, err := c.node, c.host, c.err
-	c.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	if host {
-		d := net.Dialer{Timeout: 15 * time.Second}
-		conn, err := d.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, fmt.Errorf("%w (through this machine's tailscaled; set gate_address to the Gate node's MagicDNS name or 100.x address if MagicDNS is off)", err)
-		}
-		return conn, nil
-	}
-	dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return node.Dial(dctx, addr)
+	return c.p, c.err
 }
 
 // setup picks the host's tailscaled or starts the embedded node.
 func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error {
-	if s.Mode != "embedded" && hostTailscaleRunning(ctx) {
-		c.host = true
-		return nil
-	}
-	if s.Mode == "host" {
-		return errors.New("YOHO_TSNET=host, but this machine's tailscaled is not running and logged in (`tailscale status`)")
+	if s.Mode == "host" || s.Mode != "embedded" && !s.Explicit {
+		if bin := tailscaleCLI(); bin != "" && hostTailscaleRunning(ctx, bin) {
+			c.p = hostTailnet{bin: bin}
+			return nil
+		}
+		if s.Mode == "host" {
+			return errors.New("YOHO_TSNET=host, but this machine's tailscaled is not running and logged in (`tailscale status`)")
+		}
 	}
 	if !tsnode.Available {
 		return fmt.Errorf("%w; start tailscaled on this machine instead", tsnode.ErrUnavailable)
 	}
 	dir := s.StateDir
-	if dir == "" {
+	if !s.Ephemeral && s.StateErr != nil {
+		return s.StateErr
+	}
+	if s.Ephemeral {
 		tmp, err := os.MkdirTemp("", "yoho-tsnet-")
 		if err != nil {
 			return err
@@ -228,7 +351,7 @@ func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error 
 		node.Close()
 		return errors.New(secrets.RedactTailscaleKeys(err.Error()))
 	}
-	c.node = node
+	c.node, c.p = node, node
 	return nil
 }
 
@@ -245,15 +368,48 @@ func (c *tailnetClient) close() {
 		os.RemoveAll(c.tmp)
 		c.tmp = ""
 	}
-	c.done, c.err = false, nil
+	c.p, c.done, c.err = nil, false, nil
+}
+
+// hostTailnet is this machine's tailscaled.
+type hostTailnet struct{ bin string }
+
+func (h hostTailnet) Peers(ctx context.Context) ([]tsnode.Peer, error) {
+	out, err := exec.CommandContext(ctx, h.bin, "status", "--json").Output()
+	if err != nil && len(bytes.TrimSpace(out)) == 0 {
+		return nil, fmt.Errorf("tailscale status: %v", err)
+	}
+	return parseHostPeers(out)
+}
+
+func (hostTailnet) Dial(ctx context.Context, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// parseHostPeers reads the Peer map of `tailscale status --json`.
+func parseHostPeers(b []byte) ([]tsnode.Peer, error) {
+	var st struct {
+		Peer map[string]struct {
+			ID           string
+			HostName     string
+			DNSName      string
+			TailscaleIPs []string
+			Tags         []string
+		}
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("tailscale status: %w", err)
+	}
+	var out []tsnode.Peer
+	for _, p := range st.Peer {
+		out = append(out, tsnode.Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), NodeID: p.ID, IPs: p.TailscaleIPs, Tags: p.Tags})
+	}
+	return out, nil
 }
 
 // hostTailscaleRunning reports a local tailscaled that is up and logged in.
-func hostTailscaleRunning(ctx context.Context) bool {
-	bin := tailscaleCLI()
-	if bin == "" {
-		return false
-	}
+func hostTailscaleRunning(ctx context.Context, bin string) bool {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, bin, "status", "--json", "--peers=false").Output()
@@ -280,6 +436,6 @@ func tailscaleCLI() string {
 // tsnetGateHint is the step hint when a tsnet Gate cannot be reached.
 func (a *app) tsnetGateHint(addr string) string {
 	return "check that the Gate's node is up (`yoho doctor` for the operator), that the tailnet policy grants you tcp:" + strconv.Itoa(gate.DefaultTsnetPort) +
-		" on the Gate's tag (tag:yoho-gate unless the operator chose another), and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); the CLI dials " + addr +
+		" on the Gate's tag (" + a.tsnetTag() + "), and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); the CLI dials " + addr +
 		" through this machine's tailscaled, or its own node (TS_AUTHKEY, --tailscale-auth-key-file or a login URL)"
 }
