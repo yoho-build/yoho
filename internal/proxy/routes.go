@@ -33,11 +33,12 @@ func (e *RouteConflictError) Error() string {
 // owned old route stops traffic until its replacement is healthy.
 const RouteConflictHint = "keep the existing Service name, or phase the rename using a different hostname first; to reuse the hostname, verify ownership and manually remove only your obsolete route on every affected Server with `docker exec yoho-proxy kamal-proxy remove <verified-owned-old-route>` during a maintenance window (traffic is interrupted until the replacement is healthy); never remove another App's route"
 
-// DesiredRoute models the actual --host StringSlice flags in kamal-proxy
-// v0.10.3: each flag is CSV, and only an empty resulting list is normalized to
-// the catch-all host. Hosts are NOT lowercased, trimmed, or stripped of ports.
-func DesiredRoute(name string, hosts []string) (Route, error) {
-	r := Route{Service: name, PathPrefixes: []string{"/"}}
+// DesiredRoute models the actual --host and --path-prefix StringSlice flags in
+// kamal-proxy v0.10.3: each flag is CSV, and only an empty resulting list is
+// normalized to the catch-all host / root path "/". Hosts are NOT lowercased,
+// trimmed, or stripped of ports.
+func DesiredRoute(name string, hosts, pathPrefixes []string) (Route, error) {
+	r := Route{Service: name}
 	for _, flag := range hosts {
 		if flag == "" { // pflag.readAsCSV special-cases an empty flag
 			continue
@@ -50,6 +51,19 @@ func DesiredRoute(name string, hosts []string) (Route, error) {
 	}
 	if len(r.Hosts) == 0 {
 		r.Hosts = []string{""}
+	}
+	for _, flag := range pathPrefixes {
+		if flag == "" {
+			continue
+		}
+		ps, err := csv.NewReader(strings.NewReader(flag)).Read()
+		if err != nil {
+			return Route{}, fmt.Errorf("Proxy route %s: invalid --path-prefix value: %w", name, err)
+		}
+		r.PathPrefixes = append(r.PathPrefixes, ps...)
+	}
+	if len(r.PathPrefixes) == 0 {
+		r.PathPrefixes = []string{"/"}
 	}
 	return r, nil
 }
@@ -77,7 +91,7 @@ func ProjectRoutes(app, dest string, p *types.Project, ext map[string]config.Ser
 		if pr == nil || (mode != "global" && (mode != "replicated" || replicas <= 0)) {
 			continue
 		}
-		rt, err := DesiredRoute(app+"-"+dest+"-"+name, pr.Hosts)
+		rt, err := DesiredRoute(app+"-"+dest+"-"+name, pr.Hosts, pr.PathPrefixes)
 		if err != nil {
 			return nil, err
 		}
@@ -109,11 +123,11 @@ func routeBindings(rt Route) []routeBinding {
 // from basecamp/kamal-proxy v0.10.3, commit d28ff16b1addfda26a2d822c2c0a624d39e6360f
 // (internal/server/service_map.go). Only equal literal host + equal normalized
 // path-prefix conflict. Catch-all/specific and wildcard/specific coexist;
-// request host port stripping is NOT reservation normalization. Yoho deploys
-// root-path routes, but existing manually managed path routes remain legitimate.
-// Desired hosts must come from DesiredRoute; existing hosts from List are
-// already decoded, with the lossy catch-all display handled explicitly below.
-// Same-route updates still need a separate ownership check by the caller.
+// request host port stripping is NOT reservation normalization.
+// Desired hosts and path prefixes must come from DesiredRoute; existing hosts
+// from List are already decoded, with the lossy catch-all display handled
+// explicitly below. Same-route updates still need a separate ownership check by
+// the caller.
 func CheckRouteConflicts(desired, existing []Route) error {
 	reserved := map[routeBinding]string{}
 	for _, rt := range desired {

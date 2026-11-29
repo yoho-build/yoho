@@ -477,3 +477,83 @@ func TestTLSStagingRequiresTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestServiceProxyPathPrefixes(t *testing.T) {
+	raw := map[string]any{
+		"proxy": map[string]any{
+			"hosts":             []any{"app.example.com"},
+			"path_prefixes":     []any{"/v1", "/healthz", "/mcp"},
+			"strip_path_prefix": false,
+			"port":              8080,
+		},
+	}
+	ext, err := DecodeServiceExt(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext.Proxy == nil || len(ext.Proxy.PathPrefixes) != 3 || ext.Proxy.StripPathPrefixEnabled() {
+		t.Fatalf("decoded proxy: %+v", ext.Proxy)
+	}
+	if err := ext.Proxy.Validate(); err != nil {
+		t.Fatalf("valid path_prefixes rejected: %v", err)
+	}
+	if ext.Proxy.ServesRootPath() {
+		t.Fatal("non-root path_prefixes reported ServesRootPath=true")
+	}
+
+	// Default StripPathPrefix is true and empty PathPrefixes serves "/".
+	def := ServiceProxy{Hosts: []string{"app.example.com"}}
+	if !def.StripPathPrefixEnabled() || !def.ServesRootPath() {
+		t.Fatalf("default proxy helpers wrong: strip=%v root=%v", def.StripPathPrefixEnabled(), def.ServesRootPath())
+	}
+
+	// Invalid path prefixes.
+	for _, bad := range [][]string{
+		{""},
+		{"v1"},
+		{" /v1"},
+		{"/v1 "},
+		{"//evil"},
+		{"/v1,/v2"},
+		{`/v1"x`},
+		{"/v1?a=1"},
+		{"/v1#frag"},
+		{"/v1/../v2"},
+		{"/v1//v2"},
+		{"/v1\n"},
+		{"/v1", "/v1/"},
+	} {
+		p := ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: bad}
+		if err := p.Validate(); err == nil {
+			t.Errorf("invalid path_prefixes %q accepted", bad)
+		}
+	}
+
+	// TLS requires serving the root path "/".
+	for _, tc := range []struct {
+		name string
+		p    ServiceProxy
+		want bool
+	}{
+		{"tls non-root rejected", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}, TLS: true}, false},
+		{"ssl non-root rejected", func() ServiceProxy { v := true; return ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}, SSL: &v} }(), false},
+		{"custom_domains non-root rejected", ServiceProxy{PathPrefixes: []string{"/v1"}, TLS: true, CustomDomains: &CustomDomains{Allow: "/allow"}}, false},
+		{"tls with root and prefix allowed", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/", "/v1"}, TLS: true}, true},
+		{"no tls with non-root allowed", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.p.Validate()
+			if (err == nil) != tc.want {
+				t.Fatalf("want ok=%v, got err=%v", tc.want, err)
+			}
+		})
+	}
+
+	schema, err := ServiceExtSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(schema), `"path_prefixes"`) || !strings.Contains(string(schema), `"strip_path_prefix"`) {
+		t.Fatalf("schema missing path_prefixes or strip_path_prefix: %s", schema)
+	}
+}

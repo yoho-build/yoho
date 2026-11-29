@@ -55,7 +55,7 @@ func checkOwnership(ctx context.Context, h remote.Host, app, dest string, plans 
 	var desired []proxy.Route
 	for _, sp := range plans {
 		if sp.proxied() {
-			rt, err := proxy.DesiredRoute(RouteName(app, dest, sp.Name), sp.Proxy.Hosts)
+			rt, err := proxy.DesiredRoute(RouteName(app, dest, sp.Name), sp.Proxy.Hosts, sp.Proxy.PathPrefixes)
 			if err != nil {
 				return err
 			}

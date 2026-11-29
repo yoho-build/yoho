@@ -18,7 +18,7 @@ func planRoutes(app, dest string, p stackPlan) ([]proxy.Route, error) {
 		if !sp.proxied() {
 			continue
 		}
-		rt, err := proxy.DesiredRoute(deploy.RouteName(app, dest, sp.Name), sp.Proxy.Hosts)
+		rt, err := proxy.DesiredRoute(deploy.RouteName(app, dest, sp.Name), sp.Proxy.Hosts, sp.Proxy.PathPrefixes)
 		if err != nil {
 			return nil, err
 		}

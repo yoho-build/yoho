@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/yoho-build/yoho/internal/composefile"
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/deploy"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/release"
 )
 
@@ -276,19 +278,17 @@ func (a *app) checkPreviewHostCollisions(ctx context.Context, template *composef
 }
 
 func (a *app) preparePreviewCompose(r *composefile.Result) error {
-	count := 0
-	for _, e := range r.Ext {
-		if e.Proxy != nil && len(e.Proxy.Hosts) > 0 {
-			count++
-		}
-	}
-	if count > 1 && !strings.Contains(a.cfg.Previews.Host, "{service}") {
-		return errors.New("previews.host needs {service} for multiple proxied Services; use {service}-{name}.preview.example.com")
-	}
-	for name, e := range r.Ext {
+	var previewRoutes []proxy.Route
+	for _, name := range sortedKeys(r.Ext) {
+		e := r.Ext[name]
 		e.Backup = nil
 		if e.Proxy != nil {
 			p := *e.Proxy
+			p.PathPrefixes = slices.Clone(p.PathPrefixes)
+			if p.StripPathPrefix != nil {
+				v := *p.StripPathPrefix
+				p.StripPathPrefix = &v
+			}
 			// Catch-all/custom-domain routes would steal traffic from the template.
 			if len(p.Hosts) == 0 {
 				return fmt.Errorf("preview Service %s needs explicit proxy.hosts on its template", name)
@@ -299,8 +299,19 @@ func (a *app) preparePreviewCompose(r *composefile.Result) error {
 			}
 			p.Hosts = []string{h}
 			e.Proxy = &p
+			rt, err := proxy.DesiredRoute(name, p.Hosts, p.PathPrefixes)
+			if err != nil {
+				return err
+			}
+			previewRoutes = append(previewRoutes, rt)
 		}
 		r.Ext[name] = e
+	}
+	if err := proxy.CheckRouteConflicts(previewRoutes, nil); err != nil {
+		if !strings.Contains(a.cfg.Previews.Host, "{service}") {
+			return errors.New("previews.host needs {service} for multiple proxied Services; use {service}-{name}.preview.example.com")
+		}
+		return err
 	}
 	// A preview must have independent named volumes and networks. Compose-go
 	// already derives ordinary resource names using the preview project name.
@@ -356,7 +367,11 @@ func (a *app) previewRecord(s *session) deploy.PreviewRecord {
 		e := s.r.Ext[name]
 		p.Services = append(p.Services, name)
 		if e.Proxy != nil {
-			p.Hosts = append(p.Hosts, e.Proxy.Hosts...)
+			for _, h := range e.Proxy.Hosts {
+				if !slices.Contains(p.Hosts, h) {
+					p.Hosts = append(p.Hosts, h)
+				}
+			}
 		}
 	}
 	return p

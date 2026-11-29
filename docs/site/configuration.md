@@ -64,7 +64,7 @@ Resolution order:
 
 An optional overlay next to the Yoho file, `yoho.<destination>.<ext>` (`yml`, `yaml`, `toml`, `json`, or `jsonc`), is deep-merged over the base before decoding. Maps merge recursively; scalars and lists replace. More than one overlay for the same Destination is an error. `yoho config show` prints the selected Destination and overlay path to stderr. The secrets file `.yoho/secrets.<destination>` is layered over `.yoho/secrets` the same way.
 
-Compose files follow the same idea. After the base files are resolved, Yoho also loads `name.<destination>.ext` when it exists (`compose.yaml` and `compose.staging.yaml` for `-d staging`) and merges those overlays after them, with Compose's own rules: scalars (`image`, `x-yoho.proxy.port`) and `command`/`entrypoint` replace, maps merge, and most lists, including `x-yoho.proxy.hosts`, `ports` and `volumes`, are appended. A staging overlay that lists `hosts: [staging.example.com]` therefore keeps the base file's hosts too, and its routes clash with production's on a shared Server. Replace a list with `!override`, or drop it with `!reset`:
+Compose files follow the same idea. After the base files are resolved, Yoho also loads `name.<destination>.ext` when it exists (`compose.yaml` and `compose.staging.yaml` for `-d staging`) and merges those overlays after them, with Compose's own rules: scalars (`image`, `x-yoho.proxy.port`) and `command`/`entrypoint` replace, maps merge, and most lists, including `x-yoho.proxy.hosts`, `x-yoho.proxy.path_prefixes`, `ports` and `volumes`, are appended. A staging overlay that lists `hosts: [staging.example.com]` therefore keeps the base file's hosts too, and its routes clash with production's on a shared Server. Replace a list with `!override`, or drop it with `!reset`:
 
 ```yaml
 # compose.staging.yaml
@@ -180,6 +180,8 @@ The Cloudflare API token needs Account > Cloudflare Tunnel > Edit. It is resolve
 | Key | Description |
 |---|---|
 | `proxy.hosts` | Hostnames routed to the Service. Empty: catch-all. Cannot be set with `custom_domains`. |
+| `proxy.path_prefixes` | Path prefixes routed to the Service (kamal-proxy `--path-prefix`, e.g. `[/v1, /healthz, /mcp]`). Empty serves `/`. Use `!override` in Destination compose overlays to replace rather than append. |
+| `proxy.strip_path_prefix` | Strip the matched `path_prefix` before forwarding to the Service (kamal-proxy `--strip-path-prefix`). Default `true`; set `false` to forward the full path. |
 | `proxy.custom_domains.allow` | On-demand TLS for customer hostnames: a path on this Service or an absolute `http(s)` URL. Requires `tls: true` and no `hosts`. kamal-proxy GETs `?host=` and issues a certificate only on HTTP 200. See [Customer-owned domains](custom-domains.md). |
 | `proxy.port` | Container port. Default 80. |
 | `proxy.health_path` | Default `/up`. |

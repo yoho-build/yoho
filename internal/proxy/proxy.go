@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,8 +401,12 @@ func List(ctx context.Context, host remote.Host) ([]Route, error) {
 // DeployOptions configure one route.
 type DeployOptions struct {
 	// Hostnames routed to the target. Empty: catch-all.
-	Hosts      []string
-	HealthPath string
+	Hosts []string
+	// Path prefixes routed to the target (kamal-proxy --path-prefix). Empty: "/".
+	PathPrefixes []string
+	// StripPathPrefix controls kamal-proxy --strip-path-prefix. Nil defaults to true.
+	StripPathPrefix *bool
+	HealthPath      string
 	// Zero: probe the traffic target port / use the pinned Proxy probe timeout.
 	HealthPort    int
 	HealthTimeout time.Duration
@@ -422,12 +427,26 @@ func ServiceDeployOptions(p config.ServiceProxy) (DeployOptions, error) {
 	if err := p.Validate(); err != nil {
 		return DeployOptions{}, err
 	}
+	tls := p.TLS
+	if p.SSL != nil {
+		tls = *p.SSL
+	}
 	o := DeployOptions{
-		Hosts: p.Hosts, HealthPath: p.HealthPath, TLS: p.TLS,
+		Hosts: slices.Clone(p.Hosts), HealthPath: p.HealthPath, TLS: tls,
 		TLSOnDemandURL: p.CustomDomainsAllow(),
 		TLSStaging:     p.TLSStaging,
 		DeployTimeout:  time.Duration(p.DeployTimeout) * time.Second,
 		DrainTimeout:   time.Duration(p.DrainTimeout) * time.Second,
+	}
+	if len(p.PathPrefixes) > 0 {
+		norm := p.NormalizedPathPrefixes()
+		if len(norm) > 1 || norm[0] != "/" {
+			o.PathPrefixes = norm
+		}
+	}
+	if p.StripPathPrefix != nil && !*p.StripPathPrefix {
+		v := false
+		o.StripPathPrefix = &v
 	}
 	if p.HealthPort != nil {
 		o.HealthPort = *p.HealthPort
@@ -446,6 +465,12 @@ func DeployArgs(service, target string, opts DeployOptions) []string {
 	argv := []string{"docker", "exec", ContainerName, "kamal-proxy", "deploy", service, "--target", target}
 	for _, h := range opts.Hosts {
 		argv = append(argv, "--host", h)
+	}
+	for _, pp := range opts.PathPrefixes {
+		argv = append(argv, "--path-prefix", pp)
+	}
+	if opts.StripPathPrefix != nil && !*opts.StripPathPrefix {
+		argv = append(argv, "--strip-path-prefix=false")
 	}
 	if opts.HealthPath != "" {
 		argv = append(argv, "--health-check-path", opts.HealthPath)
@@ -483,6 +508,18 @@ func Deploy(ctx context.Context, host remote.Host, service, target string, opts 
 	}
 	if opts.TLSStaging && !opts.TLS {
 		return fmt.Errorf("proxy deploy %s: tls-staging requires tls", service)
+	}
+	if opts.TLS && len(opts.PathPrefixes) > 0 {
+		hasRoot := false
+		for _, pp := range opts.PathPrefixes {
+			if "/"+strings.Trim(pp, "/") == "/" {
+				hasRoot = true
+				break
+			}
+		}
+		if !hasRoot {
+			return fmt.Errorf("proxy deploy %s: tls requires serving the root path /", service)
+		}
 	}
 	if opts.HealthPort < 0 || opts.HealthPort > 65535 || opts.HealthTimeout < 0 {
 		return fmt.Errorf("proxy deploy %s: invalid HTTP probe port or timeout", service)

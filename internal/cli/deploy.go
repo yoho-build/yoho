@@ -748,9 +748,16 @@ func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 		if ext.Proxy.TLS {
 			scheme = "https"
 		}
+		prefixes := ext.Proxy.NormalizedPathPrefixes()
 		if len(ext.Proxy.Hosts) > 0 {
 			for _, h := range ext.Proxy.Hosts {
-				urls = append(urls, scheme+"://"+h)
+				for _, pp := range prefixes {
+					if pp == "/" {
+						urls = append(urls, scheme+"://"+h)
+					} else {
+						urls = append(urls, scheme+"://"+h+pp)
+					}
+				}
 			}
 			continue
 		}
@@ -777,7 +784,13 @@ func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 		if port != 80 {
 			u += fmt.Sprintf(":%d", port)
 		}
-		urls = append(urls, u)
+		for _, pp := range prefixes {
+			if pp == "/" {
+				urls = append(urls, u)
+			} else {
+				urls = append(urls, u+pp)
+			}
+		}
 	}
 	if len(urls) == 0 {
 		return ""

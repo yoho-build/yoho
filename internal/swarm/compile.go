@@ -223,6 +223,18 @@ func proxyWithDefaults(p *config.ServiceProxy) *config.ServiceProxy {
 	}
 	c := *p
 	c.Hosts = slices.Clone(p.Hosts)
+	c.PathPrefixes = nil
+	if len(p.PathPrefixes) > 0 {
+		norm := p.NormalizedPathPrefixes()
+		if len(norm) > 1 || norm[0] != "/" {
+			c.PathPrefixes = norm
+		}
+	}
+	c.StripPathPrefix = nil
+	if p.StripPathPrefix != nil && !*p.StripPathPrefix {
+		v := false
+		c.StripPathPrefix = &v
+	}
 	if p.HealthPort != nil {
 		v := *p.HealthPort
 		c.HealthPort = &v

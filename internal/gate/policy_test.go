@@ -359,3 +359,28 @@ func TestGateErrorCarriesCheckHint(t *testing.T) {
 		t.Fatalf("%+v", ge)
 	}
 }
+
+func TestPolicyProxyPathPrefixes(t *testing.T) {
+	pol := Policy{Project: project, Reserved: []string{"yoho/"}, Routes: []string{"app.example.com"}}
+	r := load(t, `
+services:
+  web:
+    image: web:v1
+    x-yoho: {proxy: {hosts: [app.example.com], port: 3000}}
+  api:
+    image: api:v1
+    x-yoho: {proxy: {hosts: [app.example.com], path_prefixes: [/v1, /healthz, /mcp], strip_path_prefix: false, port: 8080}}
+`)
+	if err := pol.Check(r.Project, r.Ext); err != nil {
+		t.Fatalf("valid path_prefixes rejected: %v", err)
+	}
+	rBad := load(t, `
+services:
+  api:
+    image: api:v1
+    x-yoho: {proxy: {hosts: [app.example.com], path_prefixes: [/v1], tls: true, port: 8080}}
+`)
+	if err := pol.Check(rBad.Project, rBad.Ext); err == nil || !strings.Contains(err.Error(), "root path /") {
+		t.Fatalf("expected root path TLS error, got %v", err)
+	}
+}

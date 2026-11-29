@@ -646,6 +646,10 @@ func (pol Policy) checkRoutes(e config.ServiceExt, add func(string, ...any)) {
 	if e.Proxy == nil {
 		return
 	}
+	if err := e.Proxy.Validate(); err != nil {
+		add("%v", err)
+		return
+	}
 	// On-demand TLS mints certificates for any hostname the allow check
 	// approves, and the Proxy calls that endpoint: only the operator's
 	// exact allow value is accepted, never a plain catch-all grant.

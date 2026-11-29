@@ -538,3 +538,41 @@ func TestDeployRestartOnlyAffectedServices(t *testing.T) {
 		t.Fatalf("secret value in output:\n%s", progress)
 	}
 }
+
+func TestProxyPathPrefixesSavedRollback(t *testing.T) {
+	withRoot(t)
+
+	h := &dockerHost{local: &remote.Local{}, respond: respond(nil)}
+	d := testDeploy(t, h, nil)
+	d.RetainReleases = 5
+	ctx := context.Background()
+	stripFalse := false
+	d.Ext["web"].Proxy.PathPrefixes = []string{"/v1", "/healthz", "/mcp"}
+	d.Ext["web"].Proxy.StripPathPrefix = &stripFalse
+	if _, err := (Compose{}).Deploy(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"'--path-prefix' '/v1'", "'--path-prefix' '/healthz'", "'--path-prefix' '/mcp'", "'--strip-path-prefix=false'"} {
+		if !strings.Contains(h.all(), s) {
+			t.Fatalf("missing %s in %s", s, h.all())
+		}
+	}
+	d.Version = "v2"
+	d.Ext["web"].Proxy.PathPrefixes = []string{"/v2"}
+	d.Ext["web"].Proxy.StripPathPrefix = nil
+	if _, err := (Compose{}).Deploy(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	h.scripts = nil
+	if _, err := (Compose{}).Rollback(ctx, d, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"'--path-prefix' '/v1'", "'--path-prefix' '/healthz'", "'--path-prefix' '/mcp'", "'--strip-path-prefix=false'"} {
+		if !strings.Contains(h.all(), s) {
+			t.Fatalf("rollback lost %s: %s", s, h.all())
+		}
+	}
+	if strings.Contains(h.all(), "'/v2'") {
+		t.Fatalf("rollback used v2 path prefix: %s", h.all())
+	}
+}

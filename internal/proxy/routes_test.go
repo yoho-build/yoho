@@ -16,6 +16,7 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		desired, existing []string
+		desiredPaths      []string
 		paths             []string
 		same, conflict    bool
 	}{
@@ -37,9 +38,16 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 		{name: "path route coexists", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"/api"}},
 		{name: "normalized root prefix", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"///"}, conflict: true},
 		{name: "root among prefixes", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"/api", "/"}, conflict: true},
+		{name: "disjoint path prefixes coexist", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1", "/mcp"}, existing: []string{"a.example.com"}, paths: []string{"/"}},
+		{name: "disjoint non-root prefixes coexist", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v2"}},
+		{name: "overlapping path prefix", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1/"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, conflict: true},
+		{name: "overlapping among multiple prefixes", desired: []string{"a.example.com"}, desiredPaths: []string{"/v2", "/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, conflict: true},
+		{name: "same-name path prefix update", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, same: true},
+		{name: "catchall disjoint path prefixes", desiredPaths: []string{"/v1"}, paths: []string{"/v2"}},
+		{name: "catchall overlapping path prefix", desiredPaths: []string{"/v1"}, paths: []string{"/v1"}, conflict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			desired, err := DesiredRoute("new", tc.desired)
+			desired, err := DesiredRoute("new", tc.desired, tc.desiredPaths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,10 +71,13 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 			}
 		})
 	}
-	if _, err := DesiredRoute("web", []string{`"unterminated`}); err == nil {
+	if _, err := DesiredRoute("web", []string{`"unterminated`}, nil); err == nil {
 		t.Fatal("malformed CSV accepted")
 	}
-	rt, err := DesiredRoute("web", []string{"", "a.example.com", "a.example.com"})
+	if _, err := DesiredRoute("web", nil, []string{`"unterminated`}); err == nil {
+		t.Fatal("malformed --path-prefix CSV accepted")
+	}
+	rt, err := DesiredRoute("web", []string{"", "a.example.com", "a.example.com"}, nil)
 	if err != nil || !reflect.DeepEqual(rt.Hosts, []string{"a.example.com", "a.example.com"}) {
 		t.Fatalf("empty flag/duplicate same-route host: %+v %v", rt, err)
 	}
@@ -81,7 +92,7 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 
 func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 	for _, hosts := range [][]string{nil, {"*"}, {"app.example.com"}, {"*.example.com"}} {
-		want, err := DesiredRoute("new", hosts)
+		want, err := DesiredRoute("new", hosts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,8 +118,8 @@ func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 		}
 	}
 	// Unlike live List, known desired literal '*' and catch-all are distinct.
-	catchall, _ := DesiredRoute("catchall", nil)
-	literal, _ := DesiredRoute("literal", []string{"*"})
+	catchall, _ := DesiredRoute("catchall", nil, nil)
+	literal, _ := DesiredRoute("literal", []string{"*"}, nil)
 	if err := CheckRouteConflicts([]Route{catchall, literal}, nil); err != nil {
 		t.Fatalf("known local hosts over-normalized: %v", err)
 	}

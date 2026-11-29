@@ -788,14 +788,14 @@ func (r *tunnelRouter) precheck(ctx context.Context, h plan.NamedHost, host, che
 		return res, err
 	}
 	owner := a.cfg.App + "-" + a.destName + "-"
-	rt, err := proxyRouteFor(routes, owner, host)
+	rt, err := proxyRouteForPath(routes, owner, host, checkPath)
 	if err != nil {
 		return res, err
 	}
 	res.route = rt.Service
 	res.path = checkPath
 	if res.path == "" {
-		res.path, err = currentHealthPath(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner))
+		res.path, err = currentPrecheckPath(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner), rt)
 		if err != nil {
 			return res, err
 		}
@@ -867,18 +867,66 @@ func catchAll(rt proxy.Route) bool {
 	return true
 }
 
+func pathPrefixMatchLen(prefix, reqPath string) int {
+	p := "/" + strings.Trim(prefix, "/")
+	if p == "/" {
+		return 1
+	}
+	if reqPath == p || strings.HasPrefix(reqPath, p+"/") {
+		return len(p)
+	}
+	return 0
+}
+
+func routePathMatchLen(rt proxy.Route, reqPath string) int {
+	ps := rt.PathPrefixes
+	if len(ps) == 0 {
+		ps = []string{"/"}
+	}
+	best := 0
+	for _, p := range ps {
+		if n := pathPrefixMatchLen(p, reqPath); n > best {
+			best = n
+		}
+	}
+	return best
+}
+
 // proxyRouteFor picks the Proxy route that serves host: a route naming the
-// host, else one whose wildcard matches it, else a catch-all. It must belong to this App Destination (owner is
-// the route name prefix).
+// host, else one whose wildcard matches it, else a catch-all. It must belong to
+// this App Destination (owner is the route name prefix).
 func proxyRouteFor(routes []proxy.Route, owner, host string) (proxy.Route, error) {
+	return proxyRouteForPath(routes, owner, host, "")
+}
+
+// proxyRouteForPath is proxyRouteFor restricted to the longest matching path
+// prefix when checkPath is non-empty.
+func proxyRouteForPath(routes []proxy.Route, owner, host, checkPath string) (proxy.Route, error) {
 	for _, pick := range []func(proxy.Route) bool{
 		func(rt proxy.Route) bool { return routeHasHost(rt, host) },
 		func(rt proxy.Route) bool { return routeHasWildcard(rt, host) },
 		catchAll,
 	} {
 		var ours, theirs []proxy.Route
+		bestLen := 0
+		if checkPath != "" {
+			for _, rt := range routes {
+				if !pick(rt) {
+					continue
+				}
+				if n := routePathMatchLen(rt, checkPath); n > bestLen {
+					bestLen = n
+				}
+			}
+			if bestLen == 0 {
+				continue
+			}
+		}
 		for _, rt := range routes {
 			if !pick(rt) {
+				continue
+			}
+			if checkPath != "" && routePathMatchLen(rt, checkPath) != bestLen {
 				continue
 			}
 			if strings.HasPrefix(rt.Service, owner) {
@@ -936,24 +984,69 @@ func readPlanProxies(ctx context.Context, h remote.Host, app, dest, version stri
 
 // currentHealthPath is the health path of service in the current Release.
 func currentHealthPath(ctx context.Context, h remote.Host, app, dest, service string) (string, error) {
-	out, err := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(release.AppDir(app, dest), "current")) + " 2>/dev/null || true"})
-	if err != nil {
-		return "", fmt.Errorf("read current Release: %w", err)
-	}
-	ver := path.Base(strings.TrimSpace(out))
-	if ver == "" || ver == "." || ver == "/" {
-		return "", fmt.Errorf("%s/%s has no current Release on %s; deploy it first", app, dest, h.Name())
-	}
-	svcs, err := readPlanProxies(ctx, h, app, dest, ver)
+	p, err := currentServiceProxy(ctx, h, app, dest, service)
 	if err != nil {
 		return "", err
 	}
-	for _, s := range svcs {
-		if s.Name == service && s.Proxy != nil && s.Proxy.HealthPath != "" {
-			return s.Proxy.HealthPath, nil
-		}
+	if p != nil && p.HealthPath != "" {
+		return p.HealthPath, nil
 	}
 	return "/up", nil
+}
+
+func currentServiceProxy(ctx context.Context, h remote.Host, app, dest, service string) (*config.ServiceProxy, error) {
+	out, err := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(release.AppDir(app, dest), "current")) + " 2>/dev/null || true"})
+	if err != nil {
+		return nil, fmt.Errorf("read current Release: %w", err)
+	}
+	ver := path.Base(strings.TrimSpace(out))
+	if ver == "" || ver == "." || ver == "/" {
+		return nil, fmt.Errorf("%s/%s has no current Release on %s; deploy it first", app, dest, h.Name())
+	}
+	svcs, err := readPlanProxies(ctx, h, app, dest, ver)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range svcs {
+		if s.Name == service {
+			return s.Proxy, nil
+		}
+	}
+	return nil, nil
+}
+
+// currentPrecheckPath computes the HTTP path to probe through yoho-proxy for
+// service when --check-path is omitted. Non-root path-prefix routes prepend a
+// routed prefix unless strip_path_prefix is false and health_path already
+// matches one of the route's prefixes.
+func currentPrecheckPath(ctx context.Context, h remote.Host, app, dest, service string, rt proxy.Route) (string, error) {
+	p, err := currentServiceProxy(ctx, h, app, dest, service)
+	if err != nil {
+		return "", err
+	}
+	return precheckPathFor(p, rt), nil
+}
+
+func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) string {
+	hp := "/up"
+	strip := true
+	if p != nil {
+		if p.HealthPath != "" {
+			hp = p.HealthPath
+		}
+		strip = p.StripPathPrefixEnabled()
+	}
+	if rootRoute(rt) {
+		return hp
+	}
+	if !strip && routePathMatchLen(rt, hp) > 0 {
+		return hp
+	}
+	prefix := "/" + strings.Trim(rt.PathPrefixes[0], "/")
+	if !strings.HasPrefix(hp, "/") {
+		hp = "/" + hp
+	}
+	return strings.TrimRight(prefix, "/") + hp
 }
 
 // networksScript prints, for yoho-proxy, the yoho-tunnel connectors and

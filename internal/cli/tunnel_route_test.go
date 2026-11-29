@@ -697,3 +697,34 @@ func TestProxyRouteForPrefersExactHosts(t *testing.T) {
 		t.Errorf("a.b.example.com: %v %v", rt, err)
 	}
 }
+
+func TestProxyRouteForPathPrefixes(t *testing.T) {
+	routes := []proxy.Route{
+		{Service: "shop-production-web", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/"}},
+		{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1", "/healthz", "/mcp"}},
+		{Service: "blog-production-admin", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/admin"}},
+	}
+	// Longest prefix wins for checkPath.
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", "/v1/items"); err != nil || rt.Service != "shop-production-api" {
+		t.Fatalf("/v1/items: %v %v", rt, err)
+	}
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", "/v10/items"); err != nil || rt.Service != "shop-production-web" {
+		t.Fatalf("/v10/items must not match /v1: %v %v", rt, err)
+	}
+	// Another App owning the longest prefix refuses.
+	if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", "/admin/panel"); err == nil || !strings.Contains(err.Error(), "blog-production-admin") {
+		t.Fatalf("/admin/panel: %v %v", rt, err)
+	}
+
+	stripFalse := false
+	apiRoute := proxy.Route{Service: "shop-production-api", PathPrefixes: []string{"/v1", "/healthz"}}
+	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/up"}, apiRoute); got != "/v1/up" {
+		t.Errorf("strip=true precheck path = %q, want /v1/up", got)
+	}
+	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/healthz", StripPathPrefix: &stripFalse}, apiRoute); got != "/healthz" {
+		t.Errorf("strip=false matching health_path = %q, want /healthz", got)
+	}
+	if got := precheckPathFor(&config.ServiceProxy{HealthPath: "/up", StripPathPrefix: &stripFalse}, apiRoute); got != "/v1/up" {
+		t.Errorf("strip=false non-matching health_path = %q, want /v1/up", got)
+	}
+}

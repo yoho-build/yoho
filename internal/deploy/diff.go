@@ -522,12 +522,25 @@ func (c Compose) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error
 		wantRoutes[name] = true
 		r, ok := have[name]
 		if !ok {
-			add("route", name, plan.ActionCreate, false, "hosts "+routeHostsLabel(sp.Proxy))
+			reason := "hosts " + routeHostsLabel(sp.Proxy)
+			if !samePathPrefixes(nil, sp.Proxy.PathPrefixes) {
+				reason += ", paths " + pathsLabel(sp.Proxy.PathPrefixes)
+			}
+			if !sp.Proxy.StripPathPrefixEnabled() {
+				reason += ", strip_path_prefix false"
+			}
+			add("route", name, plan.ActionCreate, false, reason)
 			continue
 		}
 		var reasons []string
 		if !sameHosts(r.Hosts, sp.Proxy.Hosts) {
 			reasons = append(reasons, "hosts "+hostsLabel(r.Hosts)+" → "+routeHostsLabel(sp.Proxy))
+		}
+		if !samePathPrefixes(r.PathPrefixes, sp.Proxy.PathPrefixes) {
+			reasons = append(reasons, "paths "+pathsLabel(r.PathPrefixes)+" → "+pathsLabel(sp.Proxy.PathPrefixes))
+		}
+		if cur != nil && currentStripPathPrefix(cur, sp.Name) != sp.Proxy.StripPathPrefixEnabled() {
+			reasons = append(reasons, fmt.Sprintf("strip_path_prefix %t → %t", currentStripPathPrefix(cur, sp.Name), sp.Proxy.StripPathPrefixEnabled()))
 		}
 		if cur != nil && currentTLSStaging(cur, sp.Name) != sp.Proxy.TLSStaging {
 			reasons = append(reasons, fmt.Sprintf("tls_staging %t → %t", currentTLSStaging(cur, sp.Name), sp.Proxy.TLSStaging))
@@ -569,6 +582,8 @@ func samePlanProxy(a, b servicePlan) bool {
 	a.ReleaseCommand, b.ReleaseCommand = nil, nil
 	a.Check, b.Check = nil, nil
 	a.DependsOn, b.DependsOn = nil, nil
+	a.Proxy = proxyWithDefaults(a.Proxy)
+	b.Proxy = proxyWithDefaults(b.Proxy)
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return bytes.Equal(x, y)
@@ -600,6 +615,33 @@ func hostsLabel(hs []string) string {
 		return strings.Join(n, ",")
 	}
 	return "*"
+}
+
+func normPathPrefixes(ps []string) []string {
+	if len(ps) == 0 {
+		return []string{"/"}
+	}
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = "/" + strings.Trim(p, "/")
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func samePathPrefixes(a, b []string) bool {
+	return slices.Equal(normPathPrefixes(a), normPathPrefixes(b))
+}
+
+func pathsLabel(ps []string) string {
+	return strings.Join(normPathPrefixes(ps), ",")
+}
+
+func currentStripPathPrefix(cur *currentState, name string) bool {
+	if p := cur.plans[name].Proxy; p != nil {
+		return p.StripPathPrefixEnabled()
+	}
+	return true
 }
 
 func currentAllow(cur *currentState, name string) string {

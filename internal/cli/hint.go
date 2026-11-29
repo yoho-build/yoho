@@ -154,6 +154,10 @@ func (a *app) rolloutHint(ctx context.Context, err error, def string) string {
 	sort.Strings(names)
 	for _, n := range names {
 		if pr := base.Ext[n].Proxy; pr != nil && slices.Contains(pr.Hosts, c.Host) {
+			if c.Path != "/" && slices.Contains(pr.NormalizedPathPrefixes(), c.Path) {
+				return fmt.Sprintf("hostname %s at path %s comes from the base compose file (Service %s), and Destination overlays append to lists rather than replace them: in the %s overlay (e.g. compose.%s.yaml) write `hosts: !override [...]` or `path_prefixes: !override [...]` under services.%s.x-yoho.proxy, then deploy again",
+					c.Host, c.Path, n, a.destName, a.destName, n)
+			}
 			return fmt.Sprintf("hostname %s comes from the base compose file (Service %s), and Destination overlays append to lists rather than replace them: in the %s overlay (e.g. compose.%s.yaml) write `hosts: !override [...]` under services.%s.x-yoho.proxy, then deploy again",
 				c.Host, n, a.destName, a.destName, n)
 		}
