@@ -518,6 +518,7 @@ func TestServiceProxyPathPrefixes(t *testing.T) {
 		{`/v1"x`},
 		{"/v1?a=1"},
 		{"/v1#frag"},
+		{"/release%20notes"},
 		{"/v1/../v2"},
 		{"/v1/./v2"},
 		{"/."},

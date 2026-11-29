@@ -367,6 +367,14 @@ func (p ServiceProxy) NormalizedPathPrefixes() []string {
 	return out
 }
 
+// TLSEnabled is the tls setting, honoring the ssl alias.
+func (p ServiceProxy) TLSEnabled() bool {
+	if p.SSL != nil {
+		return *p.SSL
+	}
+	return p.TLS
+}
+
 // ServesRootPath reports whether this Service serves the root path "/".
 func (p ServiceProxy) ServesRootPath() bool {
 	return len(p.PathPrefixes) == 0 || slices.Contains(p.NormalizedPathPrefixes(), "/")
@@ -388,8 +396,10 @@ func (p ServiceProxy) ValidatePathPrefixes() error {
 				return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain whitespace or control characters", raw)
 			}
 		}
-		if strings.ContainsAny(raw, ",\"?#") {
-			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain commas, quotes, query strings, or fragments", raw)
+		// kamal-proxy matches prefixes literally against the decoded request
+		// path, so a "%" would be ambiguous between encoded and literal.
+		if strings.ContainsAny(raw, ",\"?#%") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain commas, quotes, '%%', query strings, or fragments", raw)
 		}
 		if strings.Contains(strings.TrimRight(raw, "/"), "//") {
 			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain empty path segments", raw)

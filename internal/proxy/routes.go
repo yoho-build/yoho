@@ -95,9 +95,88 @@ func ProjectRoutes(app, dest string, p *types.Project, ext map[string]config.Ser
 		if err != nil {
 			return nil, err
 		}
+		rt.TLS = pr.TLSEnabled()
 		routes = append(routes, rt)
 	}
-	return routes, CheckRouteConflicts(routes, nil)
+	if err := CheckRouteConflicts(routes, nil); err != nil {
+		return routes, err
+	}
+	return routes, CheckInheritedTLS(routes, nil)
+}
+
+// InheritedTLSHint is the fix for an InheritedTLSError.
+const InheritedTLSHint = "split the hostnames into separate Services (one per TLS setting of their root Service), or give every hostname's root Service the same tls setting"
+
+// InheritedTLSError: a path-prefix route spans hostnames whose root routes
+// disagree on TLS.
+type InheritedTLSError struct {
+	Route, First, Other string
+	FirstTLS            bool
+}
+
+func (e *InheritedTLSError) Error() string {
+	scheme := func(tls bool) string {
+		if tls {
+			return "TLS"
+		}
+		return "no TLS"
+	}
+	return fmt.Sprintf("Proxy route %s serves path prefixes on %s (root route: %s) and %s (root route: %s): kamal-proxy applies the first hostname's TLS setting to all of them, so %s would not be served as its root route is", e.Route, e.First, scheme(e.FirstTLS), e.Other, scheme(!e.FirstTLS), e.Other)
+}
+
+// CheckInheritedTLS mirrors kamal-proxy v0.10.3, where a route without the
+// root path "/" takes TLS from the root route of its first hostname. desired
+// routes must carry their own TLS setting; existing routes (from List) add the
+// root routes of other Apps, unless a desired route replaces them. A hostname
+// without a root route counts as no TLS.
+func CheckInheritedTLS(desired, existing []Route) error {
+	rootTLS := map[string]bool{}
+	replaced := map[string]bool{}
+	for _, rt := range desired {
+		replaced[rt.Service] = true
+	}
+	add := func(rt Route) {
+		if !routeServesRoot(rt) {
+			return
+		}
+		for _, h := range rt.Hosts {
+			if h != "" && h != "*" {
+				rootTLS[strings.ToLower(h)] = rt.TLS
+			}
+		}
+	}
+	for _, rt := range existing {
+		if !replaced[rt.Service] {
+			add(rt)
+		}
+	}
+	for _, rt := range desired {
+		add(rt)
+	}
+	for _, rt := range desired {
+		if routeServesRoot(rt) || len(rt.Hosts) < 2 {
+			continue
+		}
+		first := rootTLS[strings.ToLower(rt.Hosts[0])]
+		for _, h := range rt.Hosts[1:] {
+			if rootTLS[strings.ToLower(h)] != first {
+				return &InheritedTLSError{Route: rt.Service, First: rt.Hosts[0], Other: h, FirstTLS: first}
+			}
+		}
+	}
+	return nil
+}
+
+func routeServesRoot(rt Route) bool {
+	if len(rt.PathPrefixes) == 0 {
+		return true
+	}
+	for _, p := range rt.PathPrefixes {
+		if strings.Trim(p, "/") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 type routeBinding struct{ host, path string }

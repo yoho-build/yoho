@@ -795,18 +795,13 @@ func (r *tunnelRouter) precheck(ctx context.Context, h plan.NamedHost, host, che
 	res.route = rt.Service
 	res.path = checkPath
 	if res.path == "" {
-		res.path, err = currentPrecheckPath(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner), rt)
+		p, err := currentServiceProxy(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner))
 		if err != nil {
 			return res, err
 		}
-		// The Service was picked by hostname; the inferred path must reach it
-		// too, not another route on the same host.
-		served, err := proxyRouteForPath(routes, owner, host, res.path)
+		res.path, err = precheckPathFor(p, rt, routes, owner, host)
 		if err != nil {
-			return res, fmt.Errorf("%w: GET %s on %s: %w", errNeedCheckPath, res.path, host, err)
-		}
-		if served.Service != rt.Service {
-			return res, fmt.Errorf("%w: GET %s on %s reaches route %s, not %s", errNeedCheckPath, res.path, host, served.Service, rt.Service)
+			return res, err
 		}
 	}
 	res.network, res.ip, err = proxyAddrForConnector(ctx, h.Host, a.cfg.App, a.destName)
@@ -1054,19 +1049,14 @@ func currentServiceProxy(ctx context.Context, h remote.Host, app, dest, service 
 	return nil, nil
 }
 
-// currentPrecheckPath computes the HTTP path to probe through yoho-proxy for
-// service when --check-path is omitted. Non-root path-prefix routes prepend a
-// routed prefix unless strip_path_prefix is false and health_path already
-// matches one of the route's prefixes.
-func currentPrecheckPath(ctx context.Context, h remote.Host, app, dest, service string, rt proxy.Route) (string, error) {
-	p, err := currentServiceProxy(ctx, h, app, dest, service)
-	if err != nil {
-		return "", err
-	}
-	return precheckPathFor(p, rt)
-}
-
-func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) (string, error) {
+// precheckPathFor infers the path to probe through yoho-proxy for the
+// Service of route rt when --check-path is omitted: a request path that
+// kamal-proxy routes to rt (the Service was picked by hostname only) and that
+// reaches the Service as its health path once the winning, longest prefix is
+// stripped (strip_path_prefix, the default). Candidates are the health path
+// itself, then the health path under each of rt's prefixes in order. When
+// none qualifies, the operator must pass --check-path.
+func precheckPathFor(p *config.ServiceProxy, rt proxy.Route, routes []proxy.Route, owner, host string) (string, error) {
 	hp := "/up"
 	strip := true
 	if p != nil {
@@ -1078,19 +1068,44 @@ func precheckPathFor(p *config.ServiceProxy, rt proxy.Route) (string, error) {
 	if !strings.HasPrefix(hp, "/") {
 		hp = "/" + hp
 	}
-	if rootRoute(rt) {
-		return hp, nil
-	}
-	if !strip {
-		// The backend sees the request path unchanged, so only a health path
-		// under one of the route's prefixes reaches it.
-		if routePathMatchLen(rt, proxyMatchPath(hp)) > 0 {
-			return hp, nil
+	want := proxyMatchPath(hp)
+	cands := []string{hp}
+	for _, pre := range rt.PathPrefixes {
+		if pre = "/" + strings.Trim(pre, "/"); pre != "/" {
+			cands = append(cands, pre+hp)
 		}
-		return "", fmt.Errorf("%w: %s keeps its path prefixes (strip_path_prefix: false) and its health_path %s is under none of %s", errNeedCheckPath, rt.Service, hp, strings.Join(rt.PathPrefixes, ", "))
 	}
-	prefix := "/" + strings.Trim(rt.PathPrefixes[0], "/")
-	return strings.TrimRight(prefix, "/") + hp, nil
+	for _, c := range cands {
+		served, err := proxyRouteForPath(routes, owner, host, c)
+		if err != nil || served.Service != rt.Service {
+			continue
+		}
+		if backendPath(rt, c, strip) == want {
+			return c, nil
+		}
+	}
+	prefixes := strings.Join(rt.PathPrefixes, ", ")
+	if prefixes == "" {
+		prefixes = "/"
+	}
+	return "", fmt.Errorf("%w: no request path on %s reaches route %s with its health_path %s (path prefixes %s, strip_path_prefix %t)", errNeedCheckPath, host, rt.Service, hp, prefixes, strip)
+}
+
+// backendPath is the path the Service of rt sees for a request to reqPath:
+// kamal-proxy strips the longest matching prefix of rt when stripping is on.
+func backendPath(rt proxy.Route, reqPath string, strip bool) string {
+	m := proxyMatchPath(reqPath)
+	if !strip {
+		return m
+	}
+	n := routePathMatchLen(rt, m)
+	if n <= 1 { // the root prefix "/" strips nothing
+		return m
+	}
+	if rest := m[n:]; rest != "" {
+		return rest
+	}
+	return "/"
 }
 
 // networksScript prints, for yoho-proxy, the yoho-tunnel connectors and

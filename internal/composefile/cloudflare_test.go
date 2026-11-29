@@ -50,3 +50,27 @@ func loadProject(t *testing.T, src string) *Result {
 	}
 	return r
 }
+
+func TestCheckRefusesMixedInheritedTLS(t *testing.T) {
+	r := loadProject(t, `
+services:
+  web:
+    image: nginx
+    x-yoho:
+      proxy: {hosts: [secure.example.com], tls: true}
+  plain:
+    image: nginx
+    x-yoho:
+      proxy: {hosts: [plain.example.com]}
+  api:
+    image: nginx
+    x-yoho:
+      proxy: {hosts: [plain.example.com, secure.example.com], path_prefixes: [/v1]}
+`)
+	for _, f := range Check(r, "compose", nil) {
+		if f.Level == LevelError && strings.Contains(f.Message, "applies the first hostname's TLS") && strings.Contains(f.Message, "split the hostnames") {
+			return
+		}
+	}
+	t.Fatalf("no inherited-TLS error: %+v", Check(r, "compose", nil))
+}

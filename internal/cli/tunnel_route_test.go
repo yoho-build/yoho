@@ -723,18 +723,43 @@ func TestProxyRouteForPathPrefixes(t *testing.T) {
 	}
 
 	stripFalse := false
-	apiRoute := proxy.Route{Service: "shop-production-api", PathPrefixes: []string{"/v1", "/healthz"}}
-	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/up"}, apiRoute); err != nil || got != "/v1/up" {
+	apiRoute := proxy.Route{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1", "/healthz"}}
+	infer := func(p *config.ServiceProxy, rt proxy.Route, others ...proxy.Route) (string, error) {
+		return precheckPathFor(p, rt, append([]proxy.Route{rt}, others...), "shop-production-", "app.example.com")
+	}
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/up"}, apiRoute); err != nil || got != "/v1/up" {
 		t.Errorf("strip=true precheck path = %q %v, want /v1/up", got, err)
 	}
-	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/healthz", StripPathPrefix: &stripFalse}, apiRoute); err != nil || got != "/healthz" {
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/healthz", StripPathPrefix: &stripFalse}, apiRoute); err != nil || got != "/healthz" {
 		t.Errorf("strip=false matching health_path = %q %v, want /healthz", got, err)
 	}
 	// Without stripping, /v1/up would reach the backend as /v1/up: no guess.
-	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/up", StripPathPrefix: &stripFalse}, apiRoute); !errors.Is(err, errNeedCheckPath) {
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/up", StripPathPrefix: &stripFalse}, apiRoute); !errors.Is(err, errNeedCheckPath) {
 		t.Errorf("strip=false non-matching health_path = %q %v, want errNeedCheckPath", got, err)
 	} else if !strings.Contains(precheckHint(err), "--check-path") {
 		t.Errorf("hint = %q", precheckHint(err))
+	}
+	// /api/up is its own, longer binding: kamal-proxy strips all of it and
+	// forwards /, so /api/up does not test /up; /api/up/up does.
+	shadow := proxy.Route{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/api", "/api/up"}}
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/up"}, shadow); err != nil || got != "/api/up/up" {
+		t.Errorf("shadowed /api/up = %q %v, want /api/up/up", got, err)
+	}
+	// Every candidate goes elsewhere: ask for --check-path.
+	only := proxy.Route{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/api"}}
+	theirs := proxy.Route{Service: "blog-production-up", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/api/up"}}
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/up"}, only, theirs); !errors.Is(err, errNeedCheckPath) {
+		t.Errorf("all candidates elsewhere = %q %v, want errNeedCheckPath", got, err)
+	}
+	// Another App's longer binding wins the candidate: skip it.
+	blog := proxy.Route{Service: "blog-production-up", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1/up"}}
+	if got, err := infer(&config.ServiceProxy{HealthPath: "/up"}, apiRoute, blog); err != nil || got != "/healthz/up" {
+		t.Errorf("other App on /v1/up = %q %v, want /healthz/up", got, err)
+	}
+	// A root route probes its health path as is.
+	web := proxy.Route{Service: "shop-production-web", Hosts: []string{"app.example.com"}}
+	if got, err := infer(nil, web); err != nil || got != "/up" {
+		t.Errorf("root = %q %v, want /up", got, err)
 	}
 }
 

@@ -22,6 +22,7 @@ func planRoutes(app, dest string, p stackPlan) ([]proxy.Route, error) {
 		if err != nil {
 			return nil, err
 		}
+		rt.TLS = sp.Proxy.TLSEnabled()
 		desired = append(desired, rt)
 	}
 	return desired, proxy.CheckRouteConflicts(desired, nil)
@@ -95,6 +96,9 @@ func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route)
 		}
 		if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
 			return fmt.Errorf("Server %s: %w", s.Name, err)
+		}
+		if err := proxy.CheckInheritedTLS(desired, routes); err != nil {
+			return fmt.Errorf("Server %s: %w\nhint: %s", s.Name, err, proxy.InheritedTLSHint)
 		}
 	}
 	return nil
