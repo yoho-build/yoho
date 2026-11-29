@@ -92,8 +92,16 @@ func checkOwnership(ctx context.Context, h remote.Host, app, dest string, plans 
 	if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
 		return err
 	}
-	if err := proxy.CheckInheritedTLS(desired, routes); err != nil {
-		return fmt.Errorf("Server %s: %w\nhint: %s", h.Name(), err, proxy.InheritedTLSHint)
+	keep := map[string]bool{}
+	for _, rt := range desired {
+		keep[rt.Service] = true
+	}
+	gone := map[string]bool{}
+	for _, rt := range StaleRoutes(routes, app, dest, keep) {
+		gone[rt.Service] = true
+	}
+	if err := proxy.CheckInheritedTLS(desired, routes, gone); err != nil {
+		return fmt.Errorf("Server %s: %w", h.Name(), err)
 	}
 	return nil
 }

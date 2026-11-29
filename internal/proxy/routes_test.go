@@ -159,29 +159,73 @@ func TestCheckInheritedTLS(t *testing.T) {
 	plainRoot := Route{Service: "shop-production-plain", Hosts: []string{"plain.example.com"}}
 	api := Route{Service: "shop-production-api", Hosts: []string{"plain.example.com", "secure.example.com"}, PathPrefixes: []string{"/v1"}}
 	var e *InheritedTLSError
-	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, nil); !errors.As(err, &e) || e.Route != api.Service || e.Other != "secure.example.com" {
+	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, nil, nil); !errors.As(err, &e) || e.Route != api.Service || e.Other != "secure.example.com" {
 		t.Fatalf("mixed TLS in one App: %v", err)
 	}
-	// A hostname without a root route counts as no TLS.
-	if err := CheckInheritedTLS([]Route{secure, api}, nil); !errors.As(err, &e) {
+	// On the Server, a hostname without a root route counts as no TLS.
+	if err := CheckInheritedTLS([]Route{secure, api}, nil, nil); !errors.As(err, &e) {
 		t.Fatalf("missing root route: %v", err)
 	}
 	// Another App's live root route takes part.
 	otherApp := Route{Service: "blog-production-web", Hosts: []string{"plain.example.com"}, TLS: true}
-	if err := CheckInheritedTLS([]Route{secure, api}, []Route{otherApp}); err != nil {
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{otherApp}, nil); err != nil {
 		t.Fatalf("both roots TLS: %v", err)
 	}
 	// A desired route replaces its own live version.
 	stale := Route{Service: "shop-production-plain", Hosts: []string{"plain.example.com"}, TLS: true}
-	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, []Route{stale}); !errors.As(err, &e) {
+	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, []Route{stale}, nil); !errors.As(err, &e) {
 		t.Fatalf("replaced live route: %v", err)
+	}
+	// A route the deploy removes no longer counts.
+	oldRoot := Route{Service: "shop-production-old", Hosts: []string{"plain.example.com"}, TLS: true}
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{oldRoot}, nil); err != nil {
+		t.Fatalf("kept old root: %v", err)
+	}
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{oldRoot}, map[string]bool{"shop-production-old": true}); !errors.As(err, &e) {
+		t.Fatalf("removed old root still counted: %v", err)
 	}
 	// One hostname, or a route serving /, is fine.
 	single := Route{Service: "shop-production-api", Hosts: []string{"secure.example.com"}, PathPrefixes: []string{"/v1"}}
 	root := Route{Service: "shop-production-api", Hosts: []string{"plain.example.com", "secure.example.com"}, PathPrefixes: []string{"/", "/v1"}}
 	for _, rt := range []Route{single, root} {
-		if err := CheckInheritedTLS([]Route{secure, plainRoot, rt}, nil); err != nil {
+		if err := CheckInheritedTLS([]Route{secure, plainRoot, rt}, nil, nil); err != nil {
 			t.Errorf("%v: %v", rt, err)
 		}
+	}
+}
+
+func TestCheckInheritedTLSOtherAppsPathRoutes(t *testing.T) {
+	a := Route{Service: "blog-production-a", Hosts: []string{"a.example.com"}, TLS: true}
+	b := Route{Service: "blog-production-b", Hosts: []string{"b.example.com"}, TLS: true}
+	v1 := Route{Service: "blog-production-v1", Hosts: []string{"a.example.com", "b.example.com"}, PathPrefixes: []string{"/v1"}}
+	live := []Route{a, b, v1}
+	// Taking over a.example.com's root without TLS breaks blog's /v1.
+	mine := Route{Service: "shop-production-web", Hosts: []string{"a.example.com"}}
+	var e *InheritedTLSError
+	if err := CheckInheritedTLS([]Route{mine}, live, nil); !errors.As(err, &e) || e.Route != v1.Service || e.By != mine.Service {
+		t.Fatalf("other App's path route: %v", err)
+	}
+	mine.TLS = true
+	if err := CheckInheritedTLS([]Route{mine}, live, nil); err != nil {
+		t.Fatalf("same TLS: %v", err)
+	}
+	// Already mixed before this deploy: not refused.
+	b.TLS = false
+	if err := CheckInheritedTLS([]Route{mine}, []Route{a, b, v1}, nil); err != nil {
+		t.Fatalf("pre-existing mix: %v", err)
+	}
+}
+
+func TestCheckInheritedTLSOffline(t *testing.T) {
+	secure := Route{Service: "shop-production-web", Hosts: []string{"secure.example.com"}, TLS: true}
+	api := Route{Service: "shop-production-api", Hosts: []string{"other.example.com", "secure.example.com"}, PathPrefixes: []string{"/v1"}}
+	// other.example.com's root may be another App's: unknown offline.
+	if err := CheckInheritedTLSOffline([]Route{secure, api}); err != nil {
+		t.Fatalf("unknown root judged offline: %v", err)
+	}
+	plainRoot := Route{Service: "shop-production-plain", Hosts: []string{"other.example.com"}}
+	var e *InheritedTLSError
+	if err := CheckInheritedTLSOffline([]Route{secure, plainRoot, api}); !errors.As(err, &e) {
+		t.Fatalf("known mix: %v", err)
 	}
 }

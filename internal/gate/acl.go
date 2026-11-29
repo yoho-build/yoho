@@ -232,6 +232,10 @@ type Settings struct {
 	RetainReleases int                `json:"retain_releases,omitempty"`
 	// Routes: Proxy hostnames the App may use ("" is the catch-all route).
 	Routes []string `json:"routes"`
+	// RoutePaths: per Routes entry, the path prefixes the App may route
+	// there. An entry without one (and every entry of a settings.json
+	// written before path prefixes) allows only "/".
+	RoutePaths map[string][]string `json:"route_paths,omitempty"`
 	// Server name in the operator's Yoho file, recorded in Releases.
 	Server string `json:"server"`
 	// Limits bound what a scoped deploy may ask of the Server. `yoho access

@@ -101,17 +101,19 @@ func ProjectRoutes(app, dest string, p *types.Project, ext map[string]config.Ser
 	if err := CheckRouteConflicts(routes, nil); err != nil {
 		return routes, err
 	}
-	return routes, CheckInheritedTLS(routes, nil)
+	return routes, CheckInheritedTLSOffline(routes)
 }
 
 // InheritedTLSHint is the fix for an InheritedTLSError.
-const InheritedTLSHint = "split the hostnames into separate Services (one per TLS setting of their root Service), or give every hostname's root Service the same tls setting"
+const InheritedTLSHint = "nothing was changed: split the hostnames of the path-prefix Service into separate Services (one per TLS setting of their root Service), or give every hostname's root Service the same tls setting"
 
 // InheritedTLSError: a path-prefix route spans hostnames whose root routes
-// disagree on TLS.
+// disagree on TLS. By is set when Route belongs to another App and the
+// deploy's route By changes a root route under it.
 type InheritedTLSError struct {
 	Route, First, Other string
 	FirstTLS            bool
+	By                  string
 }
 
 func (e *InheritedTLSError) Error() string {
@@ -121,50 +123,118 @@ func (e *InheritedTLSError) Error() string {
 		}
 		return "no TLS"
 	}
-	return fmt.Sprintf("Proxy route %s serves path prefixes on %s (root route: %s) and %s (root route: %s): kamal-proxy applies the first hostname's TLS setting to all of them, so %s would not be served as its root route is", e.Route, e.First, scheme(e.FirstTLS), e.Other, scheme(!e.FirstTLS), e.Other)
+	msg := fmt.Sprintf("Proxy route %s serves path prefixes on %s (root route: %s) and %s (root route: %s): kamal-proxy applies the first hostname's TLS setting to all of them, so %s would not be served as its root route is", e.Route, e.First, scheme(e.FirstTLS), e.Other, scheme(!e.FirstTLS), e.Other)
+	if e.By != "" {
+		msg = "deploying Proxy route " + e.By + " changes a root route's TLS: " + msg
+	}
+	return msg
+}
+
+// rootTLSMap is hostname (lowercased) -> TLS of its root route; later routes win.
+func rootTLSMap(routes []Route) map[string]bool {
+	m := map[string]bool{}
+	for _, rt := range routes {
+		if !routeServesRoot(rt) {
+			continue
+		}
+		for _, h := range rt.Hosts {
+			if h != "" && h != "*" {
+				m[strings.ToLower(h)] = rt.TLS
+			}
+		}
+	}
+	return m
+}
+
+// mixedTLS returns a hostname of path-prefix route rt whose root TLS differs
+// from its first hostname's. strict counts a hostname without a root route as
+// no TLS; otherwise such a hostname is unknown and skipped.
+func mixedTLS(rt Route, m map[string]bool, strict bool) (string, bool, bool) {
+	if routeServesRoot(rt) || len(rt.Hosts) < 2 {
+		return "", false, false
+	}
+	first, ok := m[strings.ToLower(rt.Hosts[0])]
+	if !ok && !strict {
+		return "", false, false
+	}
+	for _, h := range rt.Hosts[1:] {
+		v, ok := m[strings.ToLower(h)]
+		if !ok && !strict {
+			continue
+		}
+		if v != first {
+			return h, first, true
+		}
+	}
+	return "", false, false
+}
+
+// CheckInheritedTLSOffline is CheckInheritedTLS without the Server's routes:
+// it judges only hostnames whose root route is among desired (one App's
+// routes) and leaves the others to the live check.
+func CheckInheritedTLSOffline(desired []Route) error {
+	m := rootTLSMap(desired)
+	for _, rt := range desired {
+		if h, first, bad := mixedTLS(rt, m, false); bad {
+			return &InheritedTLSError{Route: rt.Service, First: rt.Hosts[0], Other: h, FirstTLS: first}
+		}
+	}
+	return nil
 }
 
 // CheckInheritedTLS mirrors kamal-proxy v0.10.3, where a route without the
 // root path "/" takes TLS from the root route of its first hostname. desired
-// routes must carry their own TLS setting; existing routes (from List) add the
-// root routes of other Apps, unless a desired route replaces them. A hostname
-// without a root route counts as no TLS.
-func CheckInheritedTLS(desired, existing []Route) error {
-	rootTLS := map[string]bool{}
+// routes must carry their own TLS setting; existing are the Server's routes
+// (List). gone names existing routes the deploy removes; desired routes
+// replace their own live versions too. A hostname without a root route counts
+// as no TLS. Another App's path-prefix route is refused only when this deploy
+// turns it from consistent to mixed.
+func CheckInheritedTLS(desired, existing []Route, gone map[string]bool) error {
 	replaced := map[string]bool{}
 	for _, rt := range desired {
 		replaced[rt.Service] = true
 	}
-	add := func(rt Route) {
-		if !routeServesRoot(rt) {
-			return
-		}
-		for _, h := range rt.Hosts {
-			if h != "" && h != "*" {
-				rootTLS[strings.ToLower(h)] = rt.TLS
-			}
-		}
-	}
+	var kept []Route
 	for _, rt := range existing {
-		if !replaced[rt.Service] {
-			add(rt)
+		if !replaced[rt.Service] && !gone[rt.Service] {
+			kept = append(kept, rt)
 		}
 	}
+	after := rootTLSMap(append(slices.Clone(kept), desired...))
 	for _, rt := range desired {
-		add(rt)
-	}
-	for _, rt := range desired {
-		if routeServesRoot(rt) || len(rt.Hosts) < 2 {
-			continue
+		if h, first, bad := mixedTLS(rt, after, true); bad {
+			return &InheritedTLSError{Route: rt.Service, First: rt.Hosts[0], Other: h, FirstTLS: first}
 		}
-		first := rootTLS[strings.ToLower(rt.Hosts[0])]
-		for _, h := range rt.Hosts[1:] {
-			if rootTLS[strings.ToLower(h)] != first {
-				return &InheritedTLSError{Route: rt.Service, First: rt.Hosts[0], Other: h, FirstTLS: first}
+	}
+	before := rootTLSMap(existing)
+	for _, rt := range kept {
+		if _, _, bad := mixedTLS(rt, before, true); bad {
+			continue // already mixed: not this deploy's doing
+		}
+		if h, first, bad := mixedTLS(rt, after, true); bad {
+			by := ""
+			for _, d := range desired {
+				if routeServesRoot(d) && (hasHostFold(d, rt.Hosts[0]) || hasHostFold(d, h)) {
+					by = d.Service
+					break
+				}
 			}
+			if by == "" {
+				by = "removal of a root route"
+			}
+			return &InheritedTLSError{Route: rt.Service, First: rt.Hosts[0], Other: h, FirstTLS: first, By: by}
 		}
 	}
 	return nil
+}
+
+func hasHostFold(rt Route, host string) bool {
+	for _, h := range rt.Hosts {
+		if strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func routeServesRoot(rt Route) bool {

@@ -97,8 +97,9 @@ func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route)
 		if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
 			return fmt.Errorf("Server %s: %w", s.Name, err)
 		}
-		if err := proxy.CheckInheritedTLS(desired, routes); err != nil {
-			return fmt.Errorf("Server %s: %w\nhint: %s", s.Name, err, proxy.InheritedTLSHint)
+		// Swarm keeps routes the Release drops, so only desired routes replace.
+		if err := proxy.CheckInheritedTLS(desired, routes, nil); err != nil {
+			return fmt.Errorf("Server %s: %w", s.Name, err)
 		}
 	}
 	return nil

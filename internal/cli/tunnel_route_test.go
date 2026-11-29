@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -797,5 +798,39 @@ func TestProxyRouteForPathMatchesTheCleanedDecodedPath(t *testing.T) {
 		if rt, err := proxyRouteForPath(routes, "shop-production-", "app.example.com", checkPath); err != nil || rt.Service != want {
 			t.Errorf("%s: %v %v, want %s", checkPath, rt.Service, err, want)
 		}
+	}
+}
+
+// Every Server is checked on the path inferred on the first one.
+func TestTunnelRoutePrecheckReusesTheInferredPath(t *testing.T) {
+	f := newRouteFixture(t, routeIngress)
+	h2 := &routeHost{Local: &remote.Local{}, networks: routeNetworks, origin: f.h.origin,
+		routes: `{"shop-production-web":{"hosts":["app.example.com"],"path_prefixes":["/healthz","/x"],"targets":["c1:3000"],"state":"running"}}`}
+	r := f.router(t, tunnelRouteOptions{hostname: "app.example.com", to: "proxy"})
+	r.hosts = append(r.hosts, plan.NamedHost{Name: "s2", Host: h2})
+	if err := r.run(context.Background()); err != nil {
+		t.Fatalf("%v\n%s", err, f.out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, req := range f.seen {
+		if req.URL.Path != "/healthz" {
+			t.Errorf("probed %s, want /healthz on every Server", req.URL.Path)
+		}
+	}
+}
+
+func TestPrecheckPathRefusesAnUncleanHealthPath(t *testing.T) {
+	stripFalse := false
+	rt := proxy.Route{Service: "shop-production-api", Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}}
+	if got, err := precheckPathFor(&config.ServiceProxy{HealthPath: "/v1//up", StripPathPrefix: &stripFalse}, rt, []proxy.Route{rt}, "shop-production-", "app.example.com"); !errors.Is(err, errNeedCheckPath) {
+		t.Fatalf("got %q %v, want errNeedCheckPath", got, err)
+	}
+}
+
+func TestHintForInheritedTLS(t *testing.T) {
+	err := fmt.Errorf("Server s1: %w", &proxy.InheritedTLSError{Route: "shop-production-api", First: "a.example.com", Other: "b.example.com", FirstTLS: true})
+	if h := hintFor(err, "def"); h != proxy.InheritedTLSHint || !strings.Contains(h, "nothing was changed") || strings.Contains(err.Error(), "hint:") {
+		t.Fatalf("hint %q for %v", h, err)
 	}
 }

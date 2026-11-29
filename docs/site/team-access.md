@@ -32,7 +32,7 @@ A compose file can mount `/var/run/docker.sock` or `/`, or ask for `privileged`,
 - `shm_size`, a tmpfs size, a `ulimit`, `pids_limit`, memory or CPU limit, or a replica count above the operator's limits, more containers in total than `limits.max_containers`, an unlimited (`-1`) ulimit or pids limit, `memswap_limit`, `cpu_quota`, `cpu_period`, `cpu_rt_*` or `storage_opt`
 - a `pull_policy` other than `missing`, `if_not_present` or `never`
 - no Services at all (that would stop the whole App), unless the operator sets `limits.allow_empty`
-- a Proxy hostname that the operator did not allow
+- a Proxy hostname that the operator did not allow, or an `x-yoho.proxy.path_prefixes` entry on it that is not exactly one the operator's compose routes there (a hostname without path prefixes allows only `/`; a deeper prefix under an allowed one is refused too, because the Proxy sends a request to the longest matching prefix and could take paths from another App)
 
 The Gate also checks the Server before it deploys. It refuses a name that another App Destination shares: `shop/prod-web` and `shop-prod/web` are both the compose project `yoho-shop-prod-web`, and `shop/prod` with a Service `web-api` builds the same image as `shop-prod/web` with a Service `api`. It refuses an existing volume or network of that name that is not this App's plain local one, an image tag that another App's build holds, and a local image (by name or ID) that was not pulled from its registry, such as another App's build.
 
@@ -56,7 +56,7 @@ The Member never sends or sees secret values through Yoho. Before Members deploy
 yoho access secrets push -d production
 ```
 
-This writes a secrets generation and names it in `<root>/apps/<app>/<destination>/access-secrets`. Every scoped deploy reads that generation, whatever later deploys wrote, and retention keeps it. The push also writes the settings that scoped deploys use instead of the Member's Yoho file: the Proxy configuration, the Registry (without its password), `retain_releases`, and the Proxy hostnames the App may claim (the `x-yoho.proxy.hosts` of today's compose files, including the catch-all when a Service has `custom_domains` or no hosts). Run `yoho access secrets push` again after you rotate a secret, add a secret to a Service, add a hostname, or enable `custom_domains`.
+This writes a secrets generation and names it in `<root>/apps/<app>/<destination>/access-secrets`. Every scoped deploy reads that generation, whatever later deploys wrote, and retention keeps it. The push also writes the settings that scoped deploys use instead of the Member's Yoho file: the Proxy configuration, the Registry (without its password), `retain_releases`, and the Proxy hostnames the App may claim (the `x-yoho.proxy.hosts` of today's compose files, including the catch-all when a Service has `custom_domains` or no hosts) with the path prefixes each one routes (`route_paths`; settings pushed by an older Yoho have none, so they allow only `/`). Run `yoho access secrets push` again after you rotate a secret, add a secret to a Service, add a hostname or path prefix, or enable `custom_domains`.
 
 Keeping the values on the Server keeps them off Member laptops and CI logs. It does not keep them from the App's code: a Member who can deploy can ship code that reads its secrets (`/run/secrets/…` or the environment) and sends them anywhere. Grant `deploy` only to people and CI jobs you would trust with that App's secrets. The secrets of other Apps stay out of reach.
 

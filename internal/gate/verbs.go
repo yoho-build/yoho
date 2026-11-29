@@ -531,7 +531,7 @@ var composeRollback = func(ctx context.Context, d *plan.Deploy, version string) 
 // vet loads a Member's resolved compose project and checks it against the
 // policy for version (Built: the Services built for it).
 func (c *call) vet(ctx context.Context, s *Settings, compose []byte, version string, built []string) (*composefile.Result, Policy, error) {
-	pol := Policy{Project: c.project(), Built: map[string]string{}, Routes: s.Routes, Reserved: reservedPrefixes(s), Limits: s.Limits}
+	pol := Policy{Project: c.project(), Built: map[string]string{}, Routes: s.Routes, RoutePaths: s.RoutePaths, Reserved: reservedPrefixes(s), Limits: s.Limits}
 	if err := CheckRaw(compose); err != nil {
 		return nil, pol, refused(err)
 	}

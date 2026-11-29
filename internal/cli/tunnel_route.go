@@ -401,7 +401,7 @@ func (r *tunnelRouter) run(ctx context.Context) error {
 		for _, h := range r.hosts {
 			start := time.Now()
 			step := a.ui.Step(h.Name, "Check %s through the Proxy", checkHost)
-			res, err := r.precheck(ctx, h, checkHost, o.checkPath)
+			res, err := r.precheck(ctx, h, checkHost, checkPath)
 			if err != nil {
 				err = fmt.Errorf("%w\nhint: %s", err, precheckHint(err))
 				return r.fail(step, fmt.Errorf("nothing was changed: %w", err))
@@ -1069,6 +1069,15 @@ func precheckPathFor(p *config.ServiceProxy, rt proxy.Route, routes []proxy.Rout
 		hp = "/" + hp
 	}
 	want := proxyMatchPath(hp)
+	// The Proxy forwards the raw path; Yoho's own health check uses the
+	// cleaned one. When they differ, no inferred path is trustworthy.
+	raw := hp
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if raw != want {
+		return "", fmt.Errorf("%w: health_path %s of %s is not a clean path (the Proxy would forward %s, the health check requests %s)", errNeedCheckPath, hp, rt.Service, raw, want)
+	}
 	cands := []string{hp}
 	for _, pre := range rt.PathPrefixes {
 		if pre = "/" + strings.Trim(pre, "/"); pre != "/" {

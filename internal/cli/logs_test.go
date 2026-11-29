@@ -529,6 +529,22 @@ func TestRolloutHintOverride(t *testing.T) {
 	if h := a.rolloutHint(context.Background(), conflict("shop-production-web", "shop.example.com"), "def"); !strings.Contains(h, "!override") || !strings.Contains(h, "compose.staging.yaml") || !strings.Contains(h, "services.web.x-yoho.proxy") {
 		t.Errorf("cross-Destination: %s", h)
 	}
+	// Host and path must both match a base Service: the first Service by
+	// name (api) shares the hostname but serves only /v1.
+	pathBase := "services:\n  api:\n    image: nginx\n    x-yoho:\n      proxy:\n        hosts: [shop.example.com]\n        path_prefixes: [/v1]\n        port: 80\n" + strings.TrimPrefix(base, "services:\n")
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(pathBase), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if h := a.rolloutHint(context.Background(), conflict("shop-production-web", "shop.example.com"), "def"); !strings.Contains(h, "services.web.x-yoho.proxy") || strings.Contains(h, "path_prefixes") {
+		t.Errorf("root conflict picked the /v1 Service: %s", h)
+	}
+	v1 := fmt.Errorf("deploy: %w", &proxy.RouteConflictError{Desired: "shop-staging-api", Existing: "shop-production-api", Host: "shop.example.com", Path: "/v1"})
+	if h := a.rolloutHint(context.Background(), v1, "def"); !strings.Contains(h, "path_prefixes: !override") || !strings.Contains(h, "services.api.x-yoho.proxy") {
+		t.Errorf("/v1 conflict: %s", h)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, err := range []error{
 		conflict("shop-staging-old", "shop.example.com"),     // this Destination's own route
 		conflict("other-production-web", "shop.example.com"), // another App

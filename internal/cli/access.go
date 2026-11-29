@@ -544,7 +544,7 @@ func (a *app) pushAccessSecrets(ctx context.Context) error {
 	}
 	step.Done(gen)
 
-	settings := gate.Settings{Proxy: a.proxyConfig(), RetainReleases: a.cfg.RetainReleases, Routes: gate.Routes(r.Ext), Server: h.Name}
+	settings := gate.Settings{Proxy: a.proxyConfig(), RetainReleases: a.cfg.RetainReleases, Routes: gate.Routes(r.Ext), RoutePaths: gate.RoutePaths(r.Ext), Server: h.Name}
 	if settings.Routes == nil {
 		settings.Routes = []string{}
 	}
@@ -578,18 +578,21 @@ func (a *app) pushAccessSecrets(ctx context.Context) error {
 		step.Fail(err, "")
 		return &silentError{err}
 	}
-	step.Done("routes: " + strings.Join(displayRoutes(settings.Routes), ", "))
+	step.Done("routes: " + strings.Join(displayRoutes(settings.Routes, settings.RoutePaths), ", "))
 	u.Finished(nil, "Scoped deploys of "+a.cfg.App+"/"+a.destName+" now use secrets generation "+gen)
 	return nil
 }
 
-func displayRoutes(r []string) []string {
+func displayRoutes(r []string, paths map[string][]string) []string {
 	if len(r) == 0 {
 		return []string{"none"}
 	}
 	out := make([]string, len(r))
 	for i, h := range r {
 		out[i] = gate.RouteLabel(h)
+		if ps := paths[h]; len(ps) > 0 {
+			out[i] += " (" + strings.Join(ps, " ") + ")"
+		}
 	}
 	return out
 }
