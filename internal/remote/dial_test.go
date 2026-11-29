@@ -271,7 +271,7 @@ func TestSSHForwardRemote(t *testing.T) {
 	cancel()
 	cancels := 0
 	for _, c := range calls {
-		if strings.Contains(strings.Join(c, " "), "-O cancel -R 127.0.0.1:41234:127.0.0.1:54321") {
+		if strings.Contains(strings.Join(c, " "), "-O cancel -R 127.0.0.1:0:127.0.0.1:54321") {
 			cancels++
 		}
 	}

@@ -157,8 +157,9 @@ func (s *SSH) ForwardRemote(ctx context.Context, localAddr string) (int, func(),
 		once.Do(func() {
 			cctx, done := context.WithTimeout(context.Background(), 5*time.Second)
 			defer done()
-			cancelSpec := fmt.Sprintf("127.0.0.1:%d:%s", port, localAddr)
-			cargv := append(s.SSHArgs(), "-O", "cancel", "-R", cancelSpec, "--", s.Destination())
+			// The mux master matches the original request (listen port 0),
+			// not the allocated port.
+			cargv := append(s.SSHArgs(), "-O", "cancel", "-R", spec, "--", s.Destination())
 			_ = s.opts.Exec(cctx, cargv, nil, io.Discard, io.Discard)
 		})
 	}

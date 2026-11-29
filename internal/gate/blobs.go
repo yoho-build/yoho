@@ -285,7 +285,7 @@ func (c *call) ownedBlobs(ctx context.Context, s *Settings) (map[string]int64, e
 	// Also include retained Releases' built image IDs (in case an image was
 	// untagged but still retained on disk), checking ownership labels.
 	if rels, rerr := deploy.ListReleases(ctx, c.host, c.req.App, c.req.Destination); rerr == nil {
-		wantOwner := c.req.App + "/" + c.req.Destination
+		wantOwner := ownerLabels(c.req.App, c.req.Destination)
 		for _, r := range rels {
 			for _, svc := range r.Built {
 				id := r.ImageIDs[svc]
@@ -293,7 +293,7 @@ func (c *call) ownedBlobs(ctx context.Context, s *Settings) (map[string]int64, e
 					continue
 				}
 				exists, owner, ierr := c.imageInfo(ctx, id)
-				if ierr == nil && exists && (owner == "" || owner == wantOwner) {
+				if ierr == nil && exists && owner == wantOwner {
 					idSet[id] = true
 				}
 			}
@@ -317,6 +317,9 @@ func (c *call) ownedBlobs(ctx context.Context, s *Settings) (map[string]int64, e
 			return
 		}
 		if doc.Config != nil {
+			if !ownedConfig(ctx, store, presentInStore, doc.Config.Digest, c.req.App, c.req.Destination) {
+				return
+			}
 			for _, l := range doc.Layers {
 				if transport.ValidSHA256Digest(l.Digest) && l.Size > 0 && presentInStore[l.Digest] {
 					owned[l.Digest] = l.Size
@@ -337,6 +340,35 @@ func (c *call) ownedBlobs(ctx context.Context, s *Settings) (map[string]int64, e
 		walk(id, 0)
 	}
 	return owned, nil
+}
+
+// configLabels returns the yoho.app and yoho.destination labels of an image
+// config blob.
+func configLabels(b []byte) (app, dest string, err error) {
+	var cfg struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return "", "", err
+	}
+	return cfg.Config.Labels[deploy.LabelApp], cfg.Config.Labels[deploy.LabelDestination], nil
+}
+
+// ownedConfig reports whether the image config at digest carries exactly this
+// App Destination's labels. An index can hold variants with different configs,
+// so every manifest is checked, not just the image the label filter matched.
+func ownedConfig(ctx context.Context, store BlobStore, present map[string]bool, digest, app, dest string) bool {
+	if !transport.ValidSHA256Digest(digest) || !present[digest] {
+		return false
+	}
+	b, err := store.ReadBlob(ctx, digest, maxPartialMetaBytes)
+	if err != nil {
+		return false
+	}
+	a, d, err := configLabels(b)
+	return err == nil && a == app && d == dest
 }
 
 // loadPartialArchive receives a gzipped partial OCI Image Layout tar containing
@@ -407,6 +439,7 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 	}
 
 	var layoutBytes, indexBytes []byte
+	var declared int64             // logical blob bytes; sparse entries skip limitReader
 	uploaded := map[string]int64{} // "sha256:<hex>" -> verified size
 	seen := map[string]bool{}
 	entries := 0
@@ -478,6 +511,9 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 			if !transport.ValidSHA256Digest(digest) {
 				return invalid(fmt.Sprintf("image archive: invalid blob path %q", name))
 			}
+			if declared += hdr.Size; hdr.Size < 0 || (l.MaxUploadBytes > 0 && declared > l.MaxUploadBytes) {
+				return tooLarge(l.MaxUploadBytes)
+			}
 			bf, err := os.OpenFile(filepath.Join(blobDir, hexDigest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				return err
@@ -506,6 +542,13 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 
 	if len(layoutBytes) == 0 || len(indexBytes) == 0 {
 		return invalid("image archive: partial OCI layout requires oci-layout and index.json")
+	}
+	// Validate the normalized index Docker loads, not the uploaded bytes: a
+	// re-serialized index can resolve duplicate or differently cased keys to
+	// other entries.
+	indexBytes, err = transport.RewriteIndexNames(indexBytes)
+	if err != nil {
+		return invalid(err.Error())
 	}
 	tags, err := metadataTags("index.json", indexBytes)
 	if err != nil {
@@ -559,6 +602,7 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 		}
 	}
 	reused := map[string]int64{}
+	walked := map[string]bool{}
 
 	var walkDesc func(desc ociDesc, depth int) error
 	walkDesc = func(desc ociDesc, depth int) error {
@@ -568,18 +612,29 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 		if !transport.ValidSHA256Digest(desc.Digest) {
 			return invalid(fmt.Sprintf("image archive: invalid descriptor digest %q", desc.Digest))
 		}
+		if sz, ok := uploaded[desc.Digest]; ok && desc.Size > 0 && sz != desc.Size {
+			return invalid(fmt.Sprintf("image archive: metadata blob %s size mismatch", desc.Digest))
+		}
+		// Same digest, same bytes: walking a repeated reference again only
+		// multiplies work across nested indexes.
+		if walked[desc.Digest] {
+			return nil
+		}
+		walked[desc.Digest] = true
 		b, err := readUploadedMeta(desc.Digest)
 		if err != nil {
 			return err
-		}
-		if desc.Size > 0 && int64(len(b)) != desc.Size {
-			return invalid(fmt.Sprintf("image archive: metadata blob %s size mismatch", desc.Digest))
 		}
 		markRef(desc.Digest)
 
 		var doc ociDoc
 		if err := json.Unmarshal(b, &doc); err != nil {
 			return invalid("image archive parse " + desc.Digest + ": " + err.Error())
+		}
+		// Docker picks manifest or index by mediaType, the Gate by shape: a
+		// blob that is both could load children the Gate never checked.
+		if len(doc.Manifests) > 0 && (doc.Config != nil || len(doc.Layers) > 0) {
+			return invalid("image archive: blob " + desc.Digest + " is both an image manifest and an index")
 		}
 		if doc.Config != nil {
 			if !transport.ValidSHA256Digest(doc.Config.Digest) {
@@ -594,18 +649,14 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 			}
 			// Check ownership labels on uploaded image configs: refuse configs
 			// claiming another App Destination.
-			var cfgDoc struct {
-				Config struct {
-					Labels map[string]string `json:"Labels"`
-				} `json:"config"`
-			}
-			if err := json.Unmarshal(cfgBytes, &cfgDoc); err != nil {
+			appLbl, destLbl, err := configLabels(cfgBytes)
+			if err != nil {
 				return invalid("image archive parse config " + doc.Config.Digest + ": " + err.Error())
 			}
-			if appLbl := cfgDoc.Config.Labels[deploy.LabelApp]; appLbl != "" && appLbl != c.req.App {
+			if appLbl != "" && appLbl != c.req.App {
 				return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelApp, appLbl, c.req.App), "")
 			}
-			if destLbl := cfgDoc.Config.Labels[deploy.LabelDestination]; destLbl != "" && destLbl != c.req.Destination {
+			if destLbl != "" && destLbl != c.req.Destination {
 				return denied(fmt.Sprintf("image config claims %s=%s (expected %s)", deploy.LabelDestination, destLbl, c.req.Destination), "")
 			}
 			markRef(doc.Config.Digest)
@@ -677,11 +728,6 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 	}
 	c.audit["reused_blobs"] = len(reused)
 
-	normIndex, err := transport.RewriteIndexNames(indexBytes)
-	if err != nil {
-		return invalid(err.Error())
-	}
-
 	fmt.Fprintf(c.fw, "loading %d image(s) (%d reused layer(s))\n", len(tags), len(reused))
 	lctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -705,7 +751,7 @@ func (c *call) loadPartialArchive(ctx context.Context, s *Settings, allowed map[
 			if err := writeBuf("oci-layout", layoutBytes); err != nil {
 				return err
 			}
-			if err := writeBuf("index.json", normIndex); err != nil {
+			if err := writeBuf("index.json", indexBytes); err != nil {
 				return err
 			}
 			for _, digest := range refOrder {

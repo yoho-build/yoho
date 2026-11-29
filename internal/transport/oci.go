@@ -30,7 +30,6 @@ type OCIBlobLoc struct {
 // OCIImage describes one resolved image inside an OCI layout archive.
 type OCIImage struct {
 	Ref               string
-	IndexDescriptor   ociDescriptor
 	ManifestDigest    string
 	ManifestMediaType string
 	ManifestBytes     []byte
@@ -196,7 +195,6 @@ func IndexOCIArchive(r io.ReadSeeker, platform string, refs []string) (*OCIArchi
 		}
 		arc.Images[norm] = OCIImage{
 			Ref:               norm,
-			IndexDescriptor:   d,
 			ManifestDigest:    mDesc.Digest,
 			ManifestMediaType: mt,
 			ManifestBytes:     mBytes,
@@ -259,19 +257,56 @@ func resolveManifestBytes(blob func(string) ([]byte, error), d ociDescriptor, pl
 }
 
 // WritePartialOCIArchive writes a canonical-path OCI Image Layout tar (no ./
-// prefix, normalized index.json, no manifest.json/repositories) containing all
-// metadata blobs and every layer blob not in present. Layer bytes are streamed
-// directly from src via io.SectionReader without buffering in memory.
+// prefix, no manifest.json/repositories) whose index.json points each image
+// name straight at its resolved platform manifest, with that manifest, its
+// config, and every layer blob not in present. Other platforms and
+// attestations of a nested index stay out: `docker save --platform` can list
+// them without their blobs, and the Gate requires every referenced blob.
+// Layer bytes are streamed from src via io.SectionReader.
 func WritePartialOCIArchive(w io.Writer, src io.ReaderAt, arc *OCIArchive, present []string, gzipped bool) error {
 	presentSet := make(map[string]bool, len(present))
 	for _, d := range present {
 		presentSet[d] = true
 	}
-	layerSet := make(map[string]bool, len(arc.LayerDigests))
-	for _, d := range arc.LayerDigests {
-		layerSet[d] = true
+	type desc struct {
+		MediaType   string            `json:"mediaType"`
+		Digest      string            `json:"digest"`
+		Size        int64             `json:"size"`
+		Annotations map[string]string `json:"annotations"`
 	}
-	indexBytes, err := RewriteIndexNames(arc.IndexBytes)
+	var manifests []desc
+	var blobOrder []string
+	seen := map[string]bool{}
+	addBlob := func(d string) {
+		if !seen[d] {
+			seen[d] = true
+			blobOrder = append(blobOrder, d)
+		}
+	}
+	for _, ref := range arc.ImageOrder {
+		im, ok := arc.Images[normalizeRef(ref)]
+		if !ok {
+			return fmt.Errorf("image archive does not contain %s", ref)
+		}
+		manifests = append(manifests, desc{
+			MediaType:   im.ManifestMediaType,
+			Digest:      im.ManifestDigest,
+			Size:        int64(len(im.ManifestBytes)),
+			Annotations: map[string]string{containerdNameKey: qualifyRef(ref)},
+		})
+		addBlob(im.ManifestDigest)
+		addBlob(im.ConfigDigest)
+		for _, l := range im.Layers {
+			if !presentSet[l.Digest] {
+				addBlob(l.Digest)
+			}
+		}
+	}
+	indexBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.index.v1+json",
+		"manifests":     manifests,
+	})
 	if err != nil {
 		return err
 	}
@@ -300,13 +335,11 @@ func WritePartialOCIArchive(w io.Writer, src io.ReaderAt, arc *OCIArchive, prese
 	if err := writeFile("index.json", indexBytes); err != nil {
 		return err
 	}
-	for _, digest := range arc.BlobOrder {
-		// Only omit layer blobs known to exist on the Server; always include
-		// manifests, nested indexes, configs, and attestations.
-		if layerSet[digest] && presentSet[digest] {
-			continue
+	for _, digest := range blobOrder {
+		loc, ok := arc.Blobs[digest]
+		if !ok {
+			return fmt.Errorf("image archive is missing blob %s", digest)
 		}
-		loc := arc.Blobs[digest]
 		hex := strings.TrimPrefix(digest, "sha256:")
 		if err := tw.WriteHeader(&tar.Header{
 			Name:     "blobs/sha256/" + hex,

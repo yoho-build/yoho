@@ -15,6 +15,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/transport"
@@ -430,5 +431,314 @@ func TestGateLoadPartialArchiveAndSecurityMatrix(t *testing.T) {
 	}, nil, nil, nil)
 	if !errors.As(err, &ge) || ge.Code != "invalid" {
 		t.Fatalf("Archive && PartialArchive must fail invalid, got %v", err)
+	}
+}
+
+// tarBlock is one raw ustar header block (for entries archive/tar won't write).
+func tarBlock(name string, typeflag byte, size int64) []byte {
+	b := make([]byte, 512)
+	copy(b[0:100], name)
+	copy(b[100:108], "0000644\x00")
+	copy(b[108:116], "0000000\x00")
+	copy(b[116:124], "0000000\x00")
+	copy(b[124:136], fmt.Sprintf("%011o\x00", size))
+	copy(b[136:148], "00000000000\x00")
+	b[156] = typeflag
+	copy(b[257:265], "ustar\x0000")
+	for i := 148; i < 156; i++ {
+		b[i] = ' '
+	}
+	var sum int64
+	for _, c := range b {
+		sum += int64(c)
+	}
+	copy(b[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return b
+}
+
+func pad512(b []byte) []byte {
+	if r := len(b) % 512; r != 0 {
+		b = append(b, make([]byte, 512-r)...)
+	}
+	return b
+}
+
+func paxRecord(k, v string) string {
+	rec := " " + k + "=" + v + "\n"
+	n := len(rec)
+	for {
+		s := fmt.Sprintf("%d%s", n, rec)
+		if len(s) == n {
+			return s
+		}
+		n = len(s)
+	}
+}
+
+func partialHarness(t *testing.T, store *fakeBlobStore, ownedImage string, allowedRef string) (func([]byte, Limits) error, *[]byte) {
+	t.Helper()
+	loaded := new([]byte)
+	h := &captureHost{
+		fakeHost: &fakeHost{reply: func(script string) (string, error) {
+			if strings.Contains(script, "docker images --no-trunc") && ownedImage != "" {
+				return "yoho/shop-production-web:v1|" + ownedImage + "\n", nil
+			}
+			return "", nil
+		}},
+		onRun: func(cmd remote.Cmd) error {
+			if cmd.Script == transport.LoadScript && cmd.Stdin != nil {
+				b, err := io.ReadAll(cmd.Stdin)
+				*loaded = b
+				return err
+			}
+			return nil
+		},
+	}
+	allowed := map[string]bool{NormalizeRef(allowedRef): true}
+	return func(payload []byte, lim Limits) error {
+		var out bytes.Buffer
+		c := &call{
+			o:       Options{Member: "alice", BlobStore: store},
+			req:     &remote.GateRequest{App: "shop", Destination: "production", Verb: VerbDeploy},
+			host:    h,
+			fw:      remote.NewFrameWriter(&out),
+			payload: bufio.NewReader(framePayload(payload)),
+			audit:   map[string]any{},
+		}
+		return c.loadPartialArchive(context.Background(), &Settings{Limits: lim}, allowed)
+	}, loaded
+}
+
+func rawPartialTar(t *testing.T, index []byte, blobs map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	write := func(name string, b []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(b)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`))
+	write("index.json", index)
+	for d, b := range blobs {
+		write("blobs/sha256/"+strings.TrimPrefix(d, "sha256:"), b)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// A duplicate, differently cased "manifests" key must not let Docker load a
+// tag the Gate never checked.
+func TestGatePartialArchiveValidatesLoadedIndex(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	layer := []byte("layer")
+	man, cfg, layers, blobs := makeOCIImageBlobs("shop", "production", [][]byte{layer})
+	ref := "yoho/shop-production-web:v2"
+	desc := func(name string) map[string]any {
+		return map[string]any{
+			"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": man, "size": len(blobs[man]),
+			"annotations": map[string]string{"io.containerd.image.name": name, "org.opencontainers.image.ref.name": name},
+		}
+	}
+	evil, _ := json.Marshal([]any{desc("other/evil:latest")})
+	good, _ := json.Marshal([]any{desc(ref)})
+	index := []byte(`{"schemaVersion":2,"manifests":` + string(evil) + `,"Manifests":` + string(good) + `}`)
+	run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
+	err := run(rawPartialTar(t, index, map[string][]byte{man: blobs[man], cfg: blobs[cfg], layers[0]: layer}), Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30})
+	var ge *remote.GateError
+	if !errors.As(err, &ge) || ge.Code != "denied" {
+		t.Fatalf("ambiguous index must be denied, got %v", err)
+	}
+}
+
+// A PAX sparse entry expands to logical bytes that never pass the stream
+// limit; the Gate must refuse it before writing them.
+func TestGatePartialArchiveRefusesSparseOversize(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	ref := "yoho/shop-production-web:v2"
+	name := "blobs/sha256/" + strings.Repeat("a", 64)
+	const realSize = 8 << 20
+	pax := paxRecord("GNU.sparse.major", "1") + paxRecord("GNU.sparse.minor", "0") +
+		paxRecord("GNU.sparse.name", name) + paxRecord("GNU.sparse.realsize", fmt.Sprint(realSize))
+	sparseMap := pad512([]byte(fmt.Sprintf("1\n%d\n1\n", realSize-1)))
+	data := append(sparseMap, 'x')
+
+	var raw []byte
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range []struct {
+		n string
+		b []byte
+	}{{"oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`)}, {"index.json", []byte(`{"schemaVersion":2,"manifests":[]}`)}} {
+		tw.WriteHeader(&tar.Header{Name: e.n, Mode: 0o644, Size: int64(len(e.b)), Typeflag: tar.TypeReg})
+		tw.Write(e.b)
+	}
+	tw.Flush()
+	raw = append(raw, buf.Bytes()...)
+	raw = append(raw, tarBlock("PaxHeaders/x", 'x', int64(len(pax)))...)
+	raw = append(raw, pad512([]byte(pax))...)
+	raw = append(raw, tarBlock("GNUSparseFile.0/x", '0', int64(len(data)))...)
+	raw = append(raw, pad512(data)...)
+	raw = append(raw, make([]byte, 1024)...)
+
+	run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
+	err := run(raw, Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30})
+	var ge *remote.GateError
+	if !errors.As(err, &ge) || ge.Code != "denied" {
+		t.Fatalf("sparse entry beyond the limit must be refused as too large, got %v", err)
+	}
+}
+
+// Repeated references across nested indexes must not multiply work.
+func TestGatePartialArchiveWalksRepeatedDescriptorsOnce(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	layer := []byte("layer")
+	man, cfg, layers, blobs := makeOCIImageBlobs("shop", "production", [][]byte{layer})
+	upload := map[string][]byte{man: blobs[man], cfg: blobs[cfg], layers[0]: layer}
+	child := map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": man, "size": len(blobs[man])}
+	const fan = 200
+	for range 3 {
+		ms := make([]any, fan)
+		for i := range ms {
+			ms[i] = child
+		}
+		b, _ := json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": ms})
+		d := digestOf(b)
+		upload[d] = b
+		child = map[string]any{"mediaType": "application/vnd.oci.image.index.v1+json", "digest": d, "size": len(b)}
+	}
+	ref := "yoho/shop-production-web:v2"
+	child["annotations"] = map[string]string{"io.containerd.image.name": ref, "org.opencontainers.image.ref.name": ref}
+	index, _ := json.Marshal(map[string]any{"schemaVersion": 2, "manifests": []any{child}})
+	run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(rawPartialTar(t, index, upload), Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("descriptor walk did not finish: repeated references are re-walked")
+	}
+}
+
+// An owned index can hold a variant whose config belongs to another App
+// Destination; its layers must not be offered.
+func TestGateBlobsChecksEveryManifestOwner(t *testing.T) {
+	setup(t, "members:\n  alice: {verbs: [deploy]}\n")
+	writeSettings(t, Settings{})
+	shopMan, _, shopLayers, shopBlobs := makeOCIImageBlobs("shop", "production", [][]byte{[]byte("shop")})
+	otherMan, _, otherLayers, otherBlobs := makeOCIImageBlobs("other", "production", [][]byte{[]byte("other")})
+	store := &fakeBlobStore{available: true, blobs: map[string][]byte{}}
+	for d, b := range shopBlobs {
+		store.blobs[d] = b
+	}
+	for d, b := range otherBlobs {
+		store.blobs[d] = b
+	}
+	idx, _ := json.Marshal(map[string]any{"schemaVersion": 2, "manifests": []any{
+		map[string]any{"digest": shopMan, "size": len(shopBlobs[shopMan]), "platform": map[string]string{"os": "linux"}},
+		map[string]any{"digest": otherMan, "size": len(otherBlobs[otherMan]), "platform": map[string]string{"os": "linux"}},
+	}})
+	idxDig := digestOf(idx)
+	store.blobs[idxDig] = idx
+	h := &fakeHost{reply: func(script string) (string, error) {
+		if strings.Contains(script, "docker images --no-trunc") {
+			return "yoho/shop-production-web:v1|" + idxDig + "\n", nil
+		}
+		return "", nil
+	}}
+	var br BlobsResult
+	if err := clientWithStore(t, "alice", h, store).Call(context.Background(), VerbBlobs, BlobsArgs{
+		Digests: []string{shopLayers[0], otherLayers[0]},
+	}, nil, nil, &br); err != nil {
+		t.Fatal(err)
+	}
+	if len(br.Present) != 1 || br.Present[0] != shopLayers[0] {
+		t.Fatalf("got %v, want only %s", br.Present, shopLayers[0])
+	}
+}
+
+// A blob shaped as both manifest and index must be refused: Docker would
+// follow its "manifests" while the Gate checked only its layers.
+func TestGatePartialArchiveRefusesPolyglotManifest(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	layer := []byte("layer")
+	man, cfg, layers, blobs := makeOCIImageBlobs("shop", "production", [][]byte{layer})
+	evilMan, _, _, evilBlobs := makeOCIImageBlobs("shop", "production", [][]byte{[]byte("not uploaded")})
+	poly, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"config":        map[string]any{"digest": cfg, "size": len(blobs[cfg])},
+		"layers":        []any{map[string]any{"digest": layers[0], "size": len(layer)}, map[string]any{"digest": evilMan, "size": len(evilBlobs[evilMan])}},
+		"manifests":     []any{map[string]any{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": evilMan, "size": len(evilBlobs[evilMan])}},
+	})
+	polyDig := digestOf(poly)
+	ref := "yoho/shop-production-web:v2"
+	index, _ := json.Marshal(map[string]any{"schemaVersion": 2, "manifests": []any{map[string]any{
+		"mediaType": "application/vnd.oci.image.index.v1+json", "digest": polyDig, "size": len(poly),
+		"annotations": map[string]string{"io.containerd.image.name": ref},
+	}}})
+	_ = man
+	run, _ := partialHarness(t, &fakeBlobStore{available: true, blobs: map[string][]byte{}}, "", ref)
+	err := run(rawPartialTar(t, index, map[string][]byte{polyDig: poly, cfg: blobs[cfg], layers[0]: layer, evilMan: evilBlobs[evilMan]}), Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30})
+	var ge *remote.GateError
+	if !errors.As(err, &ge) || ge.Code != "invalid" {
+		t.Fatalf("polyglot manifest/index must be invalid, got %v", err)
+	}
+}
+
+// `docker save --platform` keeps a nested index that lists other platforms
+// and attestations without their blobs; the partial archive the CLI writes
+// from such an export must still load through the Gate.
+func TestGatePartialArchiveFromPlatformFilteredExport(t *testing.T) {
+	setup(t, "")
+	writeSettings(t, Settings{})
+	base := bytes.Repeat([]byte("B"), 4096)
+	delta := []byte("delta")
+	oldMan, _, _, oldBlobs := makeOCIImageBlobs("shop", "production", [][]byte{base})
+	man, cfg, layers, blobs := makeOCIImageBlobs("shop", "production", [][]byte{base, delta})
+	const mt = "application/vnd.oci.image.manifest.v1+json"
+	nested, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+		"manifests": []any{
+			map[string]any{"mediaType": mt, "digest": man, "size": len(blobs[man]), "platform": map[string]string{"os": "linux", "architecture": "amd64"}},
+			map[string]any{"mediaType": mt, "digest": digestOf([]byte("arm64 manifest")), "size": 14, "platform": map[string]string{"os": "linux", "architecture": "arm64"}},
+			map[string]any{"mediaType": mt, "digest": digestOf([]byte("attestation")), "size": 11, "platform": map[string]string{"os": "unknown", "architecture": "unknown"}},
+		},
+	})
+	nestedDig := digestOf(nested)
+	ref := "yoho/shop-production-web:v2"
+	index, _ := json.Marshal(map[string]any{"schemaVersion": 2, "manifests": []any{map[string]any{
+		"mediaType": "application/vnd.oci.image.index.v1+json", "digest": nestedDig, "size": len(nested),
+		"annotations": map[string]string{"io.containerd.image.name": "docker.io/" + ref, "org.opencontainers.image.ref.name": "v2"},
+	}}})
+	export := rawPartialTar(t, index, map[string][]byte{nestedDig: nested, man: blobs[man], cfg: blobs[cfg], layers[0]: base, layers[1]: delta})
+	arc, err := transport.IndexOCIArchive(bytes.NewReader(export), "linux/amd64", []string{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partial bytes.Buffer
+	if err := transport.WritePartialOCIArchive(&partial, bytes.NewReader(export), arc, []string{layers[0]}, true); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeBlobStore{available: true, blobs: oldBlobs}
+	run, loaded := partialHarness(t, store, oldMan, ref)
+	if err := run(partial.Bytes(), Limits{MaxUploadBytes: 1 << 20, UploadTimeoutSeconds: 30}); err != nil {
+		t.Fatalf("partial archive from a platform-filtered export must load: %v", err)
+	}
+	if !bytes.Contains(*loaded, base) || !bytes.Contains(*loaded, delta) {
+		t.Fatal("reconstructed archive is missing the reused or uploaded layer")
 	}
 }
