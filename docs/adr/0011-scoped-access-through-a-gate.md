@@ -1,6 +1,6 @@
 # Scoped access through a Gate
 
-Amended by [ADR 0022](0022-tailnet-gate.md): a Gate installed with `--network tailscale` is reachable only over Tailscale SSH, and a Member's tailnet identity replaces the key (§3, §7, §8).
+Amended by [ADR 0022](0022-tailnet-gate.md): a Gate installed with `--network tailscale` is served by OpenSSH only to tailnet peers, and a Member's tailnet identity replaces the key (§3, §7, §8).
 
 ## Context
 

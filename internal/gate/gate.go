@@ -49,10 +49,13 @@ type Options struct {
 	// Network is the Gate's network from gate.json: NetworkPublic ("" too)
 	// or NetworkTailscale (ADR 0022).
 	Network string
-	// Via is ViaTailscale when the Gate shell started this run for a
-	// Tailscale SSH login: Member comes from the tailnet identity of the
-	// peer instead of a forced command.
+	// Via is ViaTailscale when sshd's tailnet ForceCommand started this
+	// run: Member comes from the tailnet identity of the peer instead of a
+	// forced command naming it.
 	Via string
+	// LocalAddrs lists the Server's tailnet addresses (default
+	// TailscaleIPs); the connection must have arrived on one of them.
+	LocalAddrs LocalAddrsFunc
 	// Whois resolves a tailnet address (default TailscaleWhois), bounded
 	// by WhoisTimeout (default DefaultWhoisTimeout).
 	Whois        WhoisFunc
@@ -200,17 +203,17 @@ func Serve(ctx context.Context, o Options) int {
 }
 
 // checkNetwork refuses a run that came in the wrong way for the Gate's
-// network: a forced command on a tailnet Gate (OpenSSH should already
-// refuse the Gate user there), or the Gate shell on a public one. A rollout
+// network: a key's forced command on a tailnet Gate (sshd's Match should
+// already prevent it), or the tailnet ForceCommand on a public one. A rollout
 // worker is started by the Gate itself.
 func checkNetwork(o Options) error {
 	switch {
 	case o.Via != "" && o.Via != ViaTailscale:
 		return invalid(fmt.Sprintf("unknown --via %q", o.Via))
 	case o.Via == ViaTailscale && o.Network != NetworkTailscale:
-		return denied("this Gate does not accept Tailscale SSH logins", "the operator runs `yoho access install --network tailscale`")
+		return denied("this Gate is not a tailnet Gate", "the operator runs `yoho access install --network tailscale`")
 	case o.Via == "" && o.Network == NetworkTailscale && !o.RolloutWorker:
-		return denied("this Gate accepts Members only over Tailscale SSH", "connect to the Server's tailnet name as the Gate user (set gate_network: tailscale)")
+		return denied("this Gate accepts Members only from the tailnet", "connect to the Server's tailnet name as the Gate user (set gate_network: tailscale)")
 	}
 	return nil
 }

@@ -108,14 +108,16 @@ type Destination struct {
 	// Unix user of the Gate on the Server for access: scoped. Default yoho-gate.
 	GateUser string `json:"gate_user,omitempty" jsonschema:"pattern=^[a-z_][a-z0-9_-]{0,31}$"`
 	// How Members reach the Gate. public: OpenSSH with a restricted key per
-	// Member (yoho access key add). tailscale: only over Tailscale SSH, and
-	// the Member's tailnet login or tag is the credential (ADR 0022). Also
-	// the default of `yoho access install --network`; unset, install picks
-	// tailscale when the Server is logged in to a tailnet, else public.
+	// Member (yoho access key add). tailscale: OpenSSH serves the Gate user
+	// only to tailnet peers, and the Member's tailnet login or tag is the
+	// credential (ADR 0022). Also the default of `yoho access install
+	// --network`; unset, install keeps the network of an existing Gate, and a
+	// first install picks tailscale when the Server is logged in to a tailnet.
 	GateNetwork string `json:"gate_network,omitempty" jsonschema:"enum=public,enum=tailscale"`
 	// Host (or host:port) Members connect to as the Gate user. Default: the
-	// Server's ssh host; with gate_network: tailscale use the Server's tailnet
-	// name or 100.x address (Tailscale SSH listens on port 22 only).
+	// Server's ssh target; with gate_network: tailscale use the Server's
+	// tailnet name or 100.x address, since only tailnet peers reaching a
+	// tailnet address get the Gate.
 	GateAddress string `json:"gate_address,omitempty" jsonschema:"example=web-1.tail1234.ts.net"`
 	// How the CLI reaches the Destination's Server when it has no direct
 	// SSH address, e.g. through a Cloudflare Tunnel. Applies to the operator

@@ -18,15 +18,15 @@ import (
 )
 
 // Gate networks (ADR 0022). public: Members reach the Gate over OpenSSH
-// with a restricted key (ADR 0011). tailscale: only over Tailscale SSH, and
-// the Member's tailnet identity is the credential.
+// with a restricted key (ADR 0011). tailscale: OpenSSH serves the Gate user
+// only to tailnet peers, and the Member's tailnet identity is the credential.
 const (
 	NetworkPublic    = "public"
 	NetworkTailscale = "tailscale"
 )
 
-// ViaTailscale is `yoho gate --via tailscale`, run by the Gate shell when
-// Tailscale SSH logs a Member in as the Gate user.
+// ViaTailscale is `yoho gate --via tailscale`, the ForceCommand sshd runs
+// for the Gate user when a tailnet peer connects to a tailnet address.
 const ViaTailscale = "tailscale"
 
 // DefaultWhoisTimeout bounds `tailscale whois`.
@@ -76,19 +76,58 @@ func TailnetAddr(a netip.Addr) bool {
 	return false
 }
 
-// PeerAddr is the client address of the SSH session: the first field of
-// SSH_CONNECTION, or of SSH_CLIENT. Tailscale SSH sets both, like sshd.
-func PeerAddr(getenv func(string) string) (netip.Addr, error) {
-	for _, k := range []string{"SSH_CONNECTION", "SSH_CLIENT"} {
-		if f := strings.Fields(getenv(k)); len(f) > 0 {
-			a, err := netip.ParseAddr(f[0])
-			if err != nil {
-				return netip.Addr{}, fmt.Errorf("%s has no valid client address (%q)", k, f[0])
-			}
-			return a.Unmap(), nil
-		}
+// ConnAddrs reads the peer and local address of the SSH session from
+// SSH_CONNECTION ("peer port local port"), which sshd sets.
+func ConnAddrs(getenv func(string) string) (peer, local netip.Addr, err error) {
+	f := strings.Fields(getenv("SSH_CONNECTION"))
+	if len(f) == 0 {
+		return peer, local, errors.New("no client address (SSH_CONNECTION is not set)")
 	}
-	return netip.Addr{}, errors.New("no client address (SSH_CONNECTION is not set)")
+	if len(f) != 4 {
+		return peer, local, fmt.Errorf("SSH_CONNECTION %q is not \"peer port local port\"", getenv("SSH_CONNECTION"))
+	}
+	if peer, err = netip.ParseAddr(f[0]); err != nil {
+		return peer, local, fmt.Errorf("SSH_CONNECTION has no valid client address (%q)", f[0])
+	}
+	if local, err = netip.ParseAddr(f[2]); err != nil {
+		return peer, local, fmt.Errorf("SSH_CONNECTION has no valid local address (%q)", f[2])
+	}
+	return peer.Unmap(), local.Unmap(), nil
+}
+
+// LocalAddrsFunc lists the Server's own tailnet addresses.
+type LocalAddrsFunc func(ctx context.Context) ([]netip.Addr, error)
+
+// TailscaleIPs runs `tailscale ip` (no shell): the Server's tailnet
+// addresses, one per line.
+func TailscaleIPs(ctx context.Context) ([]netip.Addr, error) {
+	bin, err := exec.LookPath("tailscale")
+	if err != nil {
+		return nil, errors.New("the tailscale CLI is not installed on the Server")
+	}
+	out, err := exec.CommandContext(ctx, bin, "ip").Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errors.New("tailscale ip timed out")
+		}
+		return nil, fmt.Errorf("tailscale ip: %v", err)
+	}
+	return parseIPs(string(out))
+}
+
+func parseIPs(s string) ([]netip.Addr, error) {
+	var res []netip.Addr
+	for _, l := range strings.Fields(s) {
+		a, err := netip.ParseAddr(l)
+		if err != nil {
+			return nil, fmt.Errorf("tailscale ip: %q is not an address", l)
+		}
+		res = append(res, a.Unmap())
+	}
+	if len(res) == 0 {
+		return nil, errors.New("tailscale ip: the Server has no tailnet address")
+	}
+	return res, nil
 }
 
 // ParseWhois reads `tailscale whois --json`.
@@ -196,22 +235,19 @@ func (m *Members) MatchTailscale(id *TailscaleIdentity) (string, error) {
 		"the operator gives each Member a selector no other Member shares (`yoho access ls`)")
 }
 
-// identifyTailscale resolves the Member of a Tailscale SSH connection: the
-// peer address must be a tailnet address, tailscaled must know it, and
+// identifyTailscale resolves the Member of a tailnet connection: the peer
+// must be a tailnet address, the connection must have arrived on one of
+// the Server's own tailnet addresses, tailscaled must know the peer, and
 // exactly one Member of the App Destination must match. Anything else
 // fails closed.
 func identifyTailscale(ctx context.Context, o Options, req *remote.GateRequest) (*TailscaleIdentity, string, error) {
-	addr, err := PeerAddr(o.Getenv)
+	const hint = "this Gate accepts Members only from the tailnet: connect to the Server's tailnet name or 100.x address"
+	addr, local, err := ConnAddrs(o.Getenv)
 	if err != nil {
-		return nil, "", denied(err.Error(), "this Gate accepts Members only over Tailscale SSH")
+		return nil, "", denied(err.Error(), hint)
 	}
 	if !TailnetAddr(addr) {
-		return nil, "", denied("connection from "+addr.String()+" did not come from the tailnet",
-			"this Gate accepts Members only over Tailscale SSH: connect to the Server's tailnet name or 100.x address")
-	}
-	whois := o.Whois
-	if whois == nil {
-		whois = TailscaleWhois
+		return nil, "", denied("connection from "+addr.String()+" did not come from the tailnet", hint)
 	}
 	timeout := o.WhoisTimeout
 	if timeout <= 0 {
@@ -219,6 +255,22 @@ func identifyTailscale(ctx context.Context, o Options, req *remote.GateRequest) 
 	}
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	localAddrs := o.LocalAddrs
+	if localAddrs == nil {
+		localAddrs = TailscaleIPs
+	}
+	own, err := localAddrs(wctx)
+	if err != nil {
+		return nil, "", denied("cannot read the Server's tailnet addresses: "+err.Error(),
+			"the operator checks tailscaled on the Server (`tailscale ip`); the Gate refuses everyone while it cannot")
+	}
+	if !slices.Contains(own, local) {
+		return nil, "", denied("connection to "+local.String()+" did not arrive on the Server's tailnet address", hint)
+	}
+	whois := o.Whois
+	if whois == nil {
+		whois = TailscaleWhois
+	}
 	id, err := whois(wctx, addr)
 	if err != nil {
 		return nil, "", denied("cannot identify "+addr.String()+": "+err.Error(),

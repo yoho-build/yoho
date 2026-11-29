@@ -38,21 +38,26 @@ func TestTailnetAddr(t *testing.T) {
 	}
 }
 
-func TestPeerAddr(t *testing.T) {
+func TestConnAddrs(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	a, err := PeerAddr(env(map[string]string{"SSH_CONNECTION": "100.64.1.2 51234 100.64.0.1 22"}))
-	if err != nil || a.String() != "100.64.1.2" {
-		t.Fatalf("got %v %v", a, err)
+	p, l, err := ConnAddrs(env(map[string]string{"SSH_CONNECTION": "100.64.1.2 51234 100.64.0.1 22"}))
+	if err != nil || p.String() != "100.64.1.2" || l.String() != "100.64.0.1" {
+		t.Fatalf("got %v %v %v", p, l, err)
 	}
-	a, err = PeerAddr(env(map[string]string{"SSH_CLIENT": "fd7a:115c:a1e0::9 51234 22"}))
-	if err != nil || a.String() != "fd7a:115c:a1e0::9" {
-		t.Fatalf("SSH_CLIENT: got %v %v", a, err)
+	p, l, err = ConnAddrs(env(map[string]string{"SSH_CONNECTION": "::ffff:100.64.1.2 51234 fd7a:115c:a1e0::7 22"}))
+	if err != nil || p.String() != "100.64.1.2" || l.String() != "fd7a:115c:a1e0::7" {
+		t.Fatalf("mapped: got %v %v %v", p, l, err)
 	}
-	if _, err := PeerAddr(env(nil)); err == nil {
-		t.Fatal("no env: want error")
+	for _, bad := range []map[string]string{nil, {"SSH_CLIENT": "100.64.1.2 1 22"}, {"SSH_CONNECTION": "not-an-ip 1 2 3"}, {"SSH_CONNECTION": "100.64.1.2 1 x 22"}, {"SSH_CONNECTION": "100.64.1.2 1"}} {
+		if _, _, err := ConnAddrs(env(bad)); err == nil {
+			t.Errorf("%v: want error", bad)
+		}
 	}
-	if _, err := PeerAddr(env(map[string]string{"SSH_CONNECTION": "not-an-ip 1 2 3"})); err == nil {
-		t.Fatal("bad address: want error")
+	if a, err := parseIPs("100.64.0.1\nfd7a:115c:a1e0::1\n"); err != nil || len(a) != 2 {
+		t.Fatalf("parseIPs %v %v", a, err)
+	}
+	if _, err := parseIPs(""); err == nil {
+		t.Fatal("parseIPs empty")
 	}
 }
 
@@ -214,7 +219,10 @@ func TestServeTailscale(t *testing.T) {
 		}
 		return nil, errors.New("no match for IP")
 	}
-	base := Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois}
+	ownAddrs := func(context.Context) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}, nil
+	}
+	base := Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, LocalAddrs: ownAddrs}
 
 	// A tailnet user selected by login.
 	o := base
@@ -278,6 +286,37 @@ func TestServeTailscale(t *testing.T) {
 		t.Fatalf("refused identity not audited: %+v", e)
 	}
 
+	// A tailnet peer whose connection did not arrive on the Server's own
+	// tailnet address (e.g. a CGNAT neighbour on the public interface).
+	o = base
+	o.Getenv = func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return "100.64.1.1 51234 203.0.113.10 22"
+		}
+		return ""
+	}
+	before := whoisCalls
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "did not arrive on the Server's tailnet address") || whoisCalls != before {
+		t.Fatalf("local guard: %d %+v", code, f.Error)
+	}
+	// Another tailnet address that is not this Server's.
+	o.Getenv = func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return "100.64.1.1 51234 100.64.0.99 22"
+		}
+		return ""
+	}
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "did not arrive") {
+		t.Fatalf("other tailnet local: %d %+v", code, f.Error)
+	}
+	// tailscaled cannot list the Server's addresses: fail closed.
+	o = base
+	o.Getenv = tsEnv("100.64.1.1")
+	o.LocalAddrs = func(context.Context) ([]netip.Addr, error) { return nil, errors.New("tailscaled down") }
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "cannot read the Server's tailnet addresses") {
+		t.Fatalf("local addrs failure: %d %+v", code, f.Error)
+	}
+
 	// No client address at all.
 	o = base
 	o.Getenv = func(string) string { return "" }
@@ -289,6 +328,9 @@ func TestServeTailscale(t *testing.T) {
 func TestServeTailscaleWhoisTimeout(t *testing.T) {
 	setup(t, tsMembers)
 	o := Options{Network: NetworkTailscale, Via: ViaTailscale, Getenv: tsEnv("100.64.1.1"), WhoisTimeout: 20 * time.Millisecond,
+		LocalAddrs: func(context.Context) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil
+		},
 		Whois: func(ctx context.Context, _ netip.Addr) (*TailscaleIdentity, error) {
 			<-ctx.Done()
 			return nil, errors.New("tailscale whois timed out")
@@ -305,14 +347,14 @@ func TestServeNetworkMismatch(t *testing.T) {
 	whois := func(context.Context, netip.Addr) (*TailscaleIdentity, error) {
 		return &TailscaleIdentity{Login: "alice@example.com"}, nil
 	}
-	// The Gate shell on a public Gate.
+	// The tailnet ForceCommand on a public Gate.
 	code, f := serveTailscale(t, Options{Network: NetworkPublic, Via: ViaTailscale, Whois: whois, Getenv: tsEnv("100.64.1.1")}, VerbHello)
-	if code != ExitDenied || !strings.Contains(f.Error.Message, "does not accept Tailscale SSH") {
+	if code != ExitDenied || !strings.Contains(f.Error.Message, "is not a tailnet Gate") {
 		t.Fatalf("public: %d %+v", code, f.Error)
 	}
 	// A forced-command key on a tailnet Gate.
 	code, f = serveTailscale(t, Options{Network: NetworkTailscale, Member: "alice", Key: "SHA256:k", Getenv: tsEnv("203.0.113.9")}, VerbHello)
-	if code != ExitDenied || !strings.Contains(f.Error.Message, "only over Tailscale SSH") {
+	if code != ExitDenied || !strings.Contains(f.Error.Message, "only from the tailnet") {
 		t.Fatalf("key on tailnet: %d %+v", code, f.Error)
 	}
 	// An unknown --via.
@@ -339,6 +381,9 @@ func TestServeTailscaleTraversal(t *testing.T) {
 	var out bytes.Buffer
 	in := `{"protocol":1,"app":"../../etc","destination":"production","verb":"hello"}` + "\n"
 	code := Serve(context.Background(), Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, Getenv: tsEnv("100.64.1.1"),
+		LocalAddrs: func(context.Context) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil
+		},
 		In: strings.NewReader(in), Out: &out, HostFor: func(string) (remote.Host, error) { return &fakeHost{}, nil }})
 	if code == 0 || !strings.Contains(out.String(), "invalid App name") {
 		t.Fatalf("code %d out %s", code, out.String())

@@ -83,7 +83,7 @@ A teammate or CI job given scoped access to one App Destination: fixed verbs thr
 _Avoid_: User, collaborator, deployer
 
 **Gate**:
-`yoho gate`, run by sshd from a Member key's forced command, or on a tailnet Gate by the Gate user's login shell over Tailscale SSH (ADR 0022); it reads one request, checks the Member's verbs and the deploy policy, runs it, audits it and exits.
+`yoho gate`, run by sshd from a Member key's forced command, or on a tailnet Gate by sshd's ForceCommand for tailnet peers (ADR 0022); it reads one request, checks the Member's verbs and the deploy policy, runs it, audits it and exits.
 _Avoid_: Daemon, agent, API server, proxy
 
 **Access Token**:

@@ -27,16 +27,19 @@ const GateConfigPath = "/etc/yoho/gate.json"
 type GateConfig struct {
 	// Root is the Yoho root the Gate serves (default release.DefaultRoot).
 	Root string `json:"root,omitempty"`
-	// Network: public (default, OpenSSH keys) or tailscale (Tailscale SSH
-	// only, the tailnet identity is the credential; ADR 0022).
+	// Network: public (default, OpenSSH keys) or tailscale (OpenSSH only
+	// from the tailnet, the tailnet identity is the credential; ADR 0022).
 	Network string `json:"network,omitempty"`
+	// Port is the sshd port of a tailnet Gate when it is not 22 (Tailscale
+	// SSH answers tailnet port 22).
+	Port int `json:"port,omitempty"`
 }
 
 // gateCmd is the Server side of scoped access (ADR 0011). sshd runs it from
 // the forced command of a Member's key in /home/yoho-gate/.ssh/authorized_keys,
 // through sudo, so it is root; it reads one request on stdin and exits.
 // SSH_ORIGINAL_COMMAND is ignored: the request names the verb. On a tailnet
-// Gate (ADR 0022) the Gate shell runs it as `gate --via tailscale` instead.
+// Gate (ADR 0022) sshd's ForceCommand runs it as `gate --via tailscale`.
 func gateCmd(_ *globals) *cobra.Command {
 	var member, key, root, rollout, via, tsIdentity string
 	c := &cobra.Command{
@@ -87,7 +90,7 @@ func gateCmd(_ *globals) *cobra.Command {
 	c.Flags().StringVar(&key, "key", "", "Fingerprint of the key, for the audit log")
 	c.Flags().StringVar(&rollout, "rollout", "", "app/destination of a detached deploy or rollback")
 	c.Flags().MarkHidden("rollout")
-	c.Flags().StringVar(&via, "via", "", "tailscale: identify the Member from the Tailscale SSH peer (run by the Gate shell)")
+	c.Flags().StringVar(&via, "via", "", "tailscale: identify the Member from the tailnet peer (sshd's ForceCommand on a tailnet Gate)")
 	c.Flags().StringVar(&tsIdentity, "tailscale-identity", "", "Tailscale identity of a detached rollout's Member (JSON)")
 	c.Flags().MarkHidden("tailscale-identity")
 	// Older forced commands passed --root; the root now comes only from

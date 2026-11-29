@@ -1,39 +1,42 @@
 # Team access over Tailscale
 
-If your team already uses [Tailscale](https://tailscale.com) (or [headscale](https://headscale.net)), the Gate can be reachable only inside the tailnet, and a Member's tailnet identity becomes the credential. There is no public SSH for `yoho-gate`, no per-Member SSH key and no Access Token. Everything else in [Sharing one App with a team](team-access.md) still applies: the same verbs, the same deploy policy, the same `members.yml` grants. See [ADR 0022](https://github.com/yoho-build/yoho/blob/main/docs/adr/0022-tailnet-gate.md) for the design.
+If your team already uses [Tailscale](https://tailscale.com) (or [headscale](https://headscale.net)), the Gate can be reachable only inside the tailnet, and a Member's tailnet identity becomes the credential. There is no public SSH for `yoho-gate`, no per-Member key to manage and no Access Token. Everything else in [Sharing one App with a team](team-access.md) still applies: the same verbs, the same deploy policy, the same `members.yml` grants. See [ADR 0022](https://github.com/yoho-build/yoho/blob/main/docs/adr/0022-tailnet-gate.md) for the design.
 
 ## How it works
 
-- Members log in as `yoho-gate` over **Tailscale SSH**. Its login shell is `/usr/local/lib/yoho/gate-shell`, a root-owned script that ignores whatever command the client sends and runs only `sudo -n /usr/local/bin/yoho gate --via tailscale`.
-- The Gate reads the client address from `SSH_CONNECTION`, checks it is a tailnet address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), and asks tailscaled who it is (`tailscale whois`). It refuses when tailscaled cannot answer.
+- OpenSSH serves `yoho-gate` only when a tailnet peer connects to one of the Server's tailnet addresses. Then a `Match` block in `/etc/ssh/sshd_config.d/yoho-gate.conf` forces the Gate (`sudo -n /usr/local/bin/yoho gate --via tailscale`). It turns off TTYs, TCP, socket, X11 and agent forwarding, tunnels and user rc files. From any other address, sshd denies `yoho-gate`. Operator SSH is not affected.
+- sshd accepts any SSH key the Member offers, through a root-owned `AuthorizedKeysCommand` (`/usr/local/lib/yoho/gate-keys`) that echoes the key back restricted to the Gate. No key is stored or shared; the key only completes the SSH handshake.
+- The Gate reads `SSH_CONNECTION` and checks two things: the client is a tailnet address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), and the connection arrived on the Server's own tailnet address (`tailscale ip`). Then it asks tailscaled who the client is (`tailscale whois`). It refuses when tailscaled cannot answer.
 - The identity selects one Member: a person by their tailnet login (`--tailscale alice@example.com`), a tagged node such as a CI runner by its tag (`--tailscale-tag tag:yoho-ci`). No match, or more than one, is refused.
-- OpenSSH refuses `yoho-gate` (`DenyUsers yoho-gate` in `/etc/ssh/sshd_config.d/yoho-gate.conf`), so the tailnet is the only way in. Operator SSH is not affected.
 - `audit.log` records the Tailscale login, node name, node ID and tags of every request.
 
 ## Operator: set up once
 
-1. Put the Server on the tailnet with Tailscale SSH enabled and a tag:
+1. Put the Server on the tailnet with a tag, **without** Tailscale SSH. Tailscale SSH (`--ssh`) would take port 22 on the tailnet address, so OpenSSH would never see Members:
 
    ```sh
    # on the Server
-   tailscale up --ssh --advertise-tags=tag:yoho-server
+   tailscale up --advertise-tags=tag:yoho-server
+   tailscale set --ssh=false      # if Tailscale SSH was on
    ```
 
-2. Add an ssh rule to the tailnet policy file. `dst` must be a tag; `users` must be the Gate user; `src` lists the people and CI tags that may use the Gate:
+   If you need Tailscale SSH for other users, have sshd also listen on another port (`Port 22` and `Port 2222` in `sshd_config`) and pass `--gate-port 2222` below. Members then set `gate_address: HOST:2222`.
+
+2. Let Members reach the Server's SSH port in the tailnet policy file. This is a plain network grant, not an `ssh` rule:
 
    ```json
    "tagOwners": {
      "tag:yoho-server": ["autogroup:admin"],
      "tag:yoho-ci":     ["autogroup:admin"]
    },
-   "ssh": [
-     {"action": "accept", "src": ["alice@example.com", "bob@example.com", "tag:yoho-ci"], "dst": ["tag:yoho-server"], "users": ["yoho-gate"]}
+   "grants": [
+     {"src": ["alice@example.com", "bob@example.com", "tag:yoho-ci"], "dst": ["tag:yoho-server"], "ip": ["tcp:22"]}
    ]
    ```
 
-   Members also need network access to the Server's port 22 in `acls` (or `grants`). Never list `SSH_CONNECTION` or `SSH_CLIENT` in an ssh rule's `acceptEnv`: the Gate trusts those variables to name the client.
+   With the older `acls` syntax: `{"action": "accept", "src": [...], "dst": ["tag:yoho-server:22"]}`.
 
-3. Install the Gate. When `tailscale status` on the Server shows a logged-in node, `tailscale` is the default; `--network tailscale` makes it explicit and fails if the Server is not on a tailnet:
+3. Install the Gate:
 
    ```sh
    yoho access install --network tailscale -d production
@@ -41,12 +44,18 @@ If your team already uses [Tailscale](https://tailscale.com) (or [headscale](htt
    yoho access add alice --verbs all --tailscale alice@example.com -d production
    yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
    yoho access ls -d production       # MEMBER  VERBS  TAILSCALE  KEYS
-   yoho doctor -d production          # checks tailscaled, the Gate shell and OpenSSH
+   yoho doctor -d production          # tailscaled, Tailscale SSH, the keys command, sshd
    ```
 
-   `access install --network tailscale` installs the Gate shell, makes it the login shell of `yoho-gate`, writes the sshd drop-in (checked with `sshd -t` and `sshd -T`) and reloads sshd, and writes `"network": "tailscale"` to `/etc/yoho/gate.json`. It prints the ssh rule above with the Server's tag. If sshd does not read `/etc/ssh/sshd_config.d/` the install stops: add `Include /etc/ssh/sshd_config.d/*.conf` at the top of `/etc/ssh/sshd_config` and run it again.
+   `access install --network tailscale` needs OpenSSH 8.2 or newer, with `Include /etc/ssh/sshd_config.d/*.conf` at the top of `/etc/ssh/sshd_config` (the default on current Debian and Ubuntu). It does four things:
+   - installs the keys command;
+   - writes the drop-in and checks it with `sshd -t` and `sshd -T` for a tailnet peer, a public peer, a non-tailnet local address and another user;
+   - reloads sshd;
+   - writes `"network": "tailscale"` to `/etc/yoho/gate.json`.
 
-   You can also set `gate_network: tailscale` on the Destination; it is then the default for `access install`. To go back, run `yoho access install --network public`: it restores `/bin/sh`, removes the drop-in, and restricted keys work again.
+   If the effective configuration is not exactly right, the install stops and restores the previous drop-in. For example, a global `DenyUsers yoho-gate`, or an `AcceptEnv` that lets clients set `SSH_CONNECTION`.
+
+   **Defaults.** On a first install (no `/etc/yoho/gate.json`), `tailscale` is the default when the Server is logged in to a tailnet and Tailscale SSH is off. After that, `access install` keeps the recorded network until you pass `--network` or set `gate_network` on the Destination. Switching warns about Members left without a credential: Members without a Tailscale selector when you switch to `tailscale`, Members without a key when you switch back to `public`. `--network public` removes the drop-in, and restricted keys work again.
 
 Login names are what Tailscale shows in the admin console or `tailscale whois` (`alice@example.com`, `octocat@github`). A selector is kept when you run `access add` again without it; pass `--tailscale ''` to clear it.
 
@@ -60,21 +69,21 @@ destinations:
     servers: [main]
     access: scoped
     gate_network: tailscale
-    gate_address: web-1.tail1234.ts.net   # default: the host of servers.main.ssh
+    gate_address: web-1.tail1234.ts.net   # the Server's tailnet name (default: servers.main.ssh)
 ```
 
-Be on the tailnet (`tailscale status`) and use the usual commands. The CLI runs `ssh yoho-gate@web-1.tail1234.ts.net` (port 22; Tailscale SSH does not use the Server's ssh port), with no key:
+Be on the tailnet (`tailscale status`) and use the usual commands. The CLI runs `ssh yoho-gate@web-1.tail1234.ts.net`. Any SSH key works, and no one has to add it. The CLI uses your agent or default key (`~/.ssh/id_ed25519`, …). If you have none, it makes `~/.config/yoho/tailnet-gate_ed25519` (on macOS, `~/Library/Application Support/yoho/`) on first use:
 
 ```sh
 yoho deploy -d production
 yoho app logs web -f -d production
 ```
 
-From the public internet, or with a key through OpenSSH, the Gate is refused. Removing you from the ssh rule, or your device from the tailnet, revokes access on the next connection.
+From outside the tailnet, or to the Server's public address, sshd refuses `yoho-gate`. Removing you from the grant, or your device from the tailnet, revokes access on the next connection.
 
 ## Deploy from GitHub Actions
 
-CI joins the tailnet as an ephemeral node tagged `tag:yoho-ci` and deploys through the Gate. No SSH key or Access Token is stored, only a Tailscale OAuth client.
+CI joins the tailnet as an ephemeral node tagged `tag:yoho-ci` and deploys through the Gate. No SSH key or Access Token is stored, only a Tailscale OAuth client. The runner's throwaway SSH key is made on the fly.
 
 1. In the Tailscale admin console, create an OAuth client with the `auth_keys` write scope limited to `tag:yoho-ci`. Store its ID and secret as `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET` in the repository's secrets.
 2. Add the Member: `yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production`.
@@ -110,8 +119,7 @@ The runner's node is ephemeral and disappears when the job ends. The audit log s
 
 ## What to know
 
-- **Port forwarding and SFTP.** Tailscale SSH lets a logged-in user open local port forwards and SFTP sessions; the Gate shell cannot turn those off. A Member can therefore reach services bound to the Server's loopback (`127.0.0.1`) and read files the `yoho-gate` user can read. Keep databases and admin endpoints authenticated, or use the public Gate, whose keys are `restrict`ed.
-- **Port 22 on the tailnet address.** With `tailscale up --ssh`, tailscaled answers port 22 on the Server's tailnet address for every user. If the operator reaches the Server by its tailnet address too, the ssh rule must also allow the operator's deploy user; operator SSH by the public address or another port still goes to OpenSSH.
 - **tailscaled down.** The Gate refuses everyone while it cannot ask tailscaled. Operator SSH is unaffected. `yoho doctor` reports it.
+- **Tailscale SSH.** Keep it off, or give the Gate another sshd port (`--gate-port`). `yoho doctor` reports when Tailscale SSH takes the Gate port.
 - **headscale.** Works the same way: it uses the same `tailscale` CLI and LocalAPI on the Server.
 - **WireGuard mesh.** The [mesh](mesh.md) connects Servers for Roles. It carries no Member traffic and is unrelated to a tailnet Gate.
