@@ -53,9 +53,9 @@ type Options struct {
 	// run: Member comes from the tailnet identity of the peer instead of a
 	// forced command naming it.
 	Via string
-	// LocalAddrs lists the Server's tailnet addresses (default
-	// TailscaleIPs); the connection must have arrived on one of them.
-	LocalAddrs LocalAddrsFunc
+	// Self describes the Server's own tailnet node (default
+	// TailscaleSelf): its addresses, node ID and whether Tailscale SSH is on.
+	Self SelfFunc
 	// Whois resolves a tailnet address (default TailscaleWhois), bounded
 	// by WhoisTimeout (default DefaultWhoisTimeout).
 	Whois        WhoisFunc
@@ -86,6 +86,21 @@ type call struct {
 	audit    map[string]any
 	cancel   context.CancelFunc
 	watching bool
+	// members is the one snapshot of members.yml a request uses, for
+	// identity and verbs alike.
+	members *Members
+}
+
+// loadMembers returns the request's members.yml snapshot, reading it once.
+func (c *call) loadMembers() (*Members, error) {
+	if c.members == nil {
+		m, err := loadMembers(c.req.App, c.req.Destination)
+		if err != nil {
+			return nil, err
+		}
+		c.members = m
+	}
+	return c.members, nil
 }
 
 type handler func(ctx context.Context, c *call) (any, error)
@@ -151,16 +166,21 @@ func Serve(ctx context.Context, o Options) int {
 		entry.Client = f[0]
 	}
 	result, err := any(nil), checkNetwork(o)
-	if err == nil && o.Via == ViaTailscale {
-		var id *TailscaleIdentity
-		id, o.Member, err = identifyTailscale(ctx, o, req)
-		o.Tailscale = id
-		entry.Member = o.Member
+	var snapshot *Members
+	if err == nil && o.Network == NetworkTailscale {
+		var node *ServerNode
+		node, err = tailnetGuard(ctx, o)
+		if err == nil && o.Via == ViaTailscale {
+			var id *TailscaleIdentity
+			id, o.Member, snapshot, err = identifyTailscale(ctx, o, node, req)
+			o.Tailscale = id
+			entry.Member = o.Member
+		}
 	}
 	if o.Tailscale != nil {
 		entry.Via, entry.Tailscale = ViaTailscale, o.Tailscale
 	}
-	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel}
+	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel, members: snapshot}
 	if err == nil {
 		result, err = c.serve(ctx)
 	}
@@ -230,7 +250,7 @@ func (c *call) serve(ctx context.Context) (any, error) {
 	if !ok {
 		return nil, invalid(fmt.Sprintf("unknown verb %q", req.Verb))
 	}
-	members, err := loadMembers(req.App, req.Destination)
+	members, err := c.loadMembers()
 	if err != nil {
 		return nil, fmt.Errorf("access: %w", err)
 	}

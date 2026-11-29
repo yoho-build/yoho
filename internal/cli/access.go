@@ -105,6 +105,28 @@ func readMembers(ctx context.Context, h remote.Host, app, dest string) (*gate.Me
 	return gate.ParseMembers(b)
 }
 
+// addMember applies `yoho access add`: a new Member gets verbs; an
+// existing one keeps its verbs unless verbsSet (so adding a selector never
+// changes what the Member may do). A non-nil selector replaces the
+// Member's ("" clears it). The result is stored in m.
+func addMember(m *gate.Members, name string, verbs []string, verbsSet bool, tailscale, tag *string) (gate.Member, error) {
+	mem, existing := m.Members[name]
+	if !existing || verbsSet {
+		mem.Verbs = verbs
+	}
+	if tailscale != nil {
+		mem.Tailscale = *tailscale
+	}
+	if tag != nil {
+		mem.TailscaleTag = *tag
+	}
+	if err := selectorConflict(m, name, mem); err != nil {
+		return mem, err
+	}
+	m.Members[name] = mem
+	return mem, nil
+}
+
 // writeAccessFile writes a root-owned file in the access directory (0700).
 func writeAccessFile(ctx context.Context, h remote.Host, p string, data []byte) error {
 	if err := beginOperation(ctx); err != nil {
@@ -124,7 +146,8 @@ func accessAddCmd(g *globals) *cobra.Command {
 		Short: "Grant a Member verbs on this App Destination",
 		Long: "Grant a Member verbs on this App Destination. Verbs: " + strings.Join(gate.GrantableVerbs, ", ") +
 			`; "all" is every verb, "read" the read-only ones (releases, ps, logs, stats, dash).
-Running it again replaces the Member's verbs.
+Running it again with --verbs replaces the Member's verbs; without --verbs
+an existing Member keeps its verbs (a new Member gets --verbs' default, all).
 
 On a tailnet Gate (yoho access install --network tailscale) the Member's
 Tailscale identity is the credential: --tailscale LOGIN selects a person by
@@ -170,18 +193,18 @@ command runs again without them; pass an empty value to clear one.`,
 			if err != nil {
 				return a.fail(err)
 			}
-			mem := m.Members[member]
-			mem.Verbs = vs
+			var ts, tag *string
 			if cmd.Flags().Changed("tailscale") {
-				mem.Tailscale = tsLogin
+				ts = &tsLogin
 			}
 			if cmd.Flags().Changed("tailscale-tag") {
-				mem.TailscaleTag = tsTag
+				tag = &tsTag
 			}
-			if err := selectorConflict(m, member, mem); err != nil {
+			mem, err := addMember(m, member, vs, cmd.Flags().Changed("verbs"), ts, tag)
+			if err != nil {
 				return a.fail(err)
 			}
-			m.Members[member] = mem
+			vs = mem.Verbs
 			b, err := m.Marshal()
 			if err != nil {
 				return a.fail(err)
@@ -676,7 +699,6 @@ func accessAuditCmd(g *globals) *cobra.Command {
 
 func accessInstallCmd(g *globals) *cobra.Command {
 	var binary, network string
-	var gatePort int
 	c := &cobra.Command{
 		Use:   "install",
 		Short: "Set up the Gate on the Server: yoho-gate user, sudoers rule, root-owned yoho binary",
@@ -691,9 +713,10 @@ func accessInstallCmd(g *globals) *cobra.Command {
     serves and its network
 
 --network picks how Members reach the Gate. Default: gate_network, else
-the network already recorded in ` + GateConfigPath + `; on a first install,
-tailscale when ` + "`tailscale status`" + ` on the Server shows a logged-in node
-and Tailscale SSH does not take port 22, else public.
+the network of the existing Gate (` + GateConfigPath + `; a Gate installed
+before that file existed counts as public); on a first install, tailscale
+when ` + "`tailscale status`" + ` on the Server shows a logged-in node and
+Tailscale SSH is confirmed off, else public.
 
   public      OpenSSH with a restricted key per Member (yoho access key add)
   tailscale   OpenSSH serves the Gate user only to tailnet peers on tailnet
@@ -702,8 +725,9 @@ and Tailscale SSH does not take port 22, else public.
               AuthorizedKeysCommand, ` + gateKeysPath + `, that accepts
               any key), and denies it from anywhere else. The Member's
               tailnet login or tag is the credential (yoho access add
-              --tailscale / --tailscale-tag). The tailnet policy needs a grant
-              to tcp:22 on the Server; see docs/site/access-tailscale.md.
+              --tailscale / --tailscale-tag). Tailscale SSH must be off. The
+              tailnet policy needs a grant to tcp:22 on the Server; see
+              docs/site/access-tailscale.md.
 
 Switching an existing Gate's network warns about Members left without a
 usable credential.
@@ -714,16 +738,15 @@ Needs root or passwordless sudo.`,
 			if err != nil {
 				return err
 			}
-			return a.installGate(cmd.Context(), binary, network, gatePort)
+			return a.installGate(cmd.Context(), binary, network)
 		},
 	}
 	c.Flags().StringVar(&binary, "binary", "", "Linux yoho binary to install (default: this version)")
 	c.Flags().StringVar(&network, "network", "", "How Members reach the Gate: public or tailscale (default: gate_network, else the recorded network, else detected)")
-	c.Flags().IntVar(&gatePort, "gate-port", 0, "tailscale: the sshd port Members use, when Tailscale SSH takes port 22 (sshd must already listen on it)")
 	return c
 }
 
-func (a *app) installGate(ctx context.Context, binary, networkFlag string, gatePort int) error {
+func (a *app) installGate(ctx context.Context, binary, networkFlag string) error {
 	u := a.ui
 	user := a.gateUser()
 	h, err := a.accessHost(ctx)
@@ -733,26 +756,17 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, gateP
 	defer h.Close()
 
 	step := u.Step(h.Name(), "Gate network")
-	if gatePort < 0 || gatePort > 65535 {
-		err := fmt.Errorf("--gate-port %d is not a port", gatePort)
-		step.Fail(err, "")
-		return &silentError{err}
-	}
-	recorded, err := readGateConfig(ctx, h)
+	recorded, err := readGateConfig(ctx, h, user)
 	if err != nil {
 		step.Fail(err, "fix or remove it, then run `yoho access install` again")
 		return &silentError{err}
-	}
-	port := gatePort
-	if port == 0 && recorded != nil {
-		port = recorded.Port
 	}
 	ts, err := tailscaleStatus(ctx, h, true)
 	if err != nil {
 		step.Fail(err, "")
 		return &silentError{err}
 	}
-	choice, err := pickGateNetwork(networkFlag, a.dest.GateNetwork, recorded, ts, port)
+	choice, err := pickGateNetwork(networkFlag, a.dest.GateNetwork, recorded, ts)
 	network, why := choice.Network, choice.Why
 	if err != nil {
 		var he *hintError
@@ -767,9 +781,6 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, gateP
 		step.Done(fmt.Sprintf("tailscale (%s; node %s)", why, ts.Address()))
 	} else {
 		step.Done(fmt.Sprintf("public (%s)", why))
-	}
-	if network != gate.NetworkTailscale || port == 22 {
-		port = 0
 	}
 	if choice.Switch {
 		a.warnStranded(ctx, h, network)
@@ -845,14 +856,14 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, gateP
 	}
 	step.Done()
 	if network == gate.NetworkTailscale {
-		if err := a.installTailnetSSHD(ctx, h, user, port); err != nil {
+		if err := a.installTailnetSSHD(ctx, h, user); err != nil {
 			return err
 		}
 	} else if err := a.allowGateSSHD(ctx, h); err != nil {
-		u.Warn("could not remove %s: %v", gateSSHDConfig, err)
+		return err
 	}
 	step = u.Step(h.Name(), "Gate config %s", GateConfigPath)
-	conf, err := json.Marshal(GateConfig{Root: a.root(), Network: network, Port: port})
+	conf, err := json.Marshal(GateConfig{Root: a.root(), Network: network})
 	if err != nil {
 		return err
 	}
@@ -865,7 +876,7 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string, gateP
 	}
 	step.Done(a.root() + ", network " + network)
 	if network == gate.NetworkTailscale {
-		u.Finished(nil, tailnetInstallMessage(h.Name(), ts, port))
+		u.Finished(nil, tailnetInstallMessage(h.Name(), ts))
 		return nil
 	}
 	u.Finished(nil, "Gate installed on "+h.Name()+"\n  next: `yoho access secrets push`, `yoho access add MEMBER`, `yoho access key add MEMBER KEY.pub`")

@@ -53,12 +53,6 @@ func TestConnAddrs(t *testing.T) {
 			t.Errorf("%v: want error", bad)
 		}
 	}
-	if a, err := parseIPs("100.64.0.1\nfd7a:115c:a1e0::1\n"); err != nil || len(a) != 2 {
-		t.Fatalf("parseIPs %v %v", a, err)
-	}
-	if _, err := parseIPs(""); err == nil {
-		t.Fatal("parseIPs empty")
-	}
 }
 
 func TestParseWhois(t *testing.T) {
@@ -87,7 +81,12 @@ func TestSelectorValidation(t *testing.T) {
 			t.Errorf("%s: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "alice", "alice @example.com", "-x@y z", "a@b;id"} {
+	for _, ok := range []string{"alice", "alice@", "Alice.B"} {
+		if err := ValidTailscaleLogin(ok); err != nil {
+			t.Errorf("headscale %s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "alice @example.com", "-x@y z", "a@b;id", "o'brien@x", `a"b`, "a\nb", "@example.com"} {
 		if ValidTailscaleLogin(bad) == nil {
 			t.Errorf("%q: want error", bad)
 		}
@@ -98,7 +97,7 @@ func TestSelectorValidation(t *testing.T) {
 	if _, err := ParseMembers([]byte("members:\n  ci: {verbs: [deploy], tailscale_tag: ci}\n")); err == nil {
 		t.Fatal("ParseMembers accepted a bad tag")
 	}
-	if _, err := ParseMembers([]byte("members:\n  alice: {verbs: [deploy], tailscale: alice}\n")); err == nil {
+	if _, err := ParseMembers([]byte("members:\n  alice: {verbs: [deploy], tailscale: \"a b\"}\n")); err == nil {
 		t.Fatal("ParseMembers accepted a bad login")
 	}
 }
@@ -219,10 +218,7 @@ func TestServeTailscale(t *testing.T) {
 		}
 		return nil, errors.New("no match for IP")
 	}
-	ownAddrs := func(context.Context) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}, nil
-	}
-	base := Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, LocalAddrs: ownAddrs}
+	base := Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, Self: okSelf}
 
 	// A tailnet user selected by login.
 	o := base
@@ -309,12 +305,51 @@ func TestServeTailscale(t *testing.T) {
 	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "did not arrive") {
 		t.Fatalf("other tailnet local: %d %+v", code, f.Error)
 	}
-	// tailscaled cannot list the Server's addresses: fail closed.
+	// tailscaled cannot describe the Server: fail closed.
 	o = base
 	o.Getenv = tsEnv("100.64.1.1")
-	o.LocalAddrs = func(context.Context) ([]netip.Addr, error) { return nil, errors.New("tailscaled down") }
-	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "cannot read the Server's tailnet addresses") {
-		t.Fatalf("local addrs failure: %d %+v", code, f.Error)
+	o.Self = func(context.Context) (*ServerNode, error) { return nil, errors.New("tailscaled down") }
+	before = whoisCalls
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "cannot read the Server's tailnet node") || whoisCalls != before {
+		t.Fatalf("self failure: %d %+v", code, f.Error)
+	}
+	// Tailscale SSH on, or unknown: the Gate refuses to serve at all.
+	for name, node := range map[string]*ServerNode{
+		"on":      {IPs: okNode().IPs, NodeID: "nSelf", RunSSH: true, RunSSHKnown: true},
+		"unknown": {IPs: okNode().IPs, NodeID: "nSelf"},
+	} {
+		o.Self = func(context.Context) (*ServerNode, error) { return node, nil }
+		if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "Tailscale SSH") || !strings.Contains(f.Error.Hint, "tailscale set --ssh=false") {
+			t.Fatalf("RunSSH %s: %d %+v", name, code, f.Error)
+		}
+	}
+	// A local user connecting to the Server's own tailnet address.
+	o = base
+	o.Getenv = func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return "100.64.0.1 51234 100.64.0.1 22"
+		}
+		return ""
+	}
+	before = whoisCalls
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "came from the Server itself") || whoisCalls != before {
+		t.Fatalf("self connection: %d %+v", code, f.Error)
+	}
+	o.Getenv = func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return "fd7a:115c:a1e0::1 51234 100.64.0.1 22"
+		}
+		return ""
+	}
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "came from the Server itself") {
+		t.Fatalf("self connection v6: %d %+v", code, f.Error)
+	}
+	// whois names the Server's own node (an address the status missed).
+	o = base
+	o.Getenv = tsEnv("100.64.1.5")
+	identities["100.64.1.5"] = &TailscaleIdentity{Login: "alice@example.com", Node: "srv", NodeID: "nSelf"}
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "the Server's own node") {
+		t.Fatalf("self node: %d %+v", code, f.Error)
 	}
 
 	// No client address at all.
@@ -328,9 +363,7 @@ func TestServeTailscale(t *testing.T) {
 func TestServeTailscaleWhoisTimeout(t *testing.T) {
 	setup(t, tsMembers)
 	o := Options{Network: NetworkTailscale, Via: ViaTailscale, Getenv: tsEnv("100.64.1.1"), WhoisTimeout: 20 * time.Millisecond,
-		LocalAddrs: func(context.Context) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil
-		},
+		Self: okSelf,
 		Whois: func(ctx context.Context, _ netip.Addr) (*TailscaleIdentity, error) {
 			<-ctx.Done()
 			return nil, errors.New("tailscale whois timed out")
@@ -363,13 +396,72 @@ func TestServeNetworkMismatch(t *testing.T) {
 		t.Fatalf("unknown via: %d %+v", code, f.Error)
 	}
 	// The rollout worker of a tailnet Member keeps its identity in audit.
-	o := Options{Network: NetworkTailscale, Member: "alice", RolloutWorker: true, Getenv: tsEnv("100.64.1.1"),
+	o := Options{Network: NetworkTailscale, Member: "alice", RolloutWorker: true, Getenv: tsEnv("100.64.1.1"), Self: okSelf,
 		Tailscale: &TailscaleIdentity{Login: "alice@example.com", NodeID: "nA"}}
 	if code, f = serveTailscale(t, o, VerbHello); code != 0 {
 		t.Fatalf("worker: %d %+v", code, f.Error)
 	}
 	if e := lastAudit(t); e.Via != "tailscale" || e.Tailscale.NodeID != "nA" {
 		t.Fatalf("worker audit %+v", e)
+	}
+	// A rollout worker also refuses while Tailscale SSH is on.
+	o.Self = func(context.Context) (*ServerNode, error) {
+		return &ServerNode{IPs: okNode().IPs, RunSSH: true, RunSSHKnown: true}, nil
+	}
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied {
+		t.Fatalf("worker with Tailscale SSH: %d %+v", code, f.Error)
+	}
+}
+
+func okNode() *ServerNode {
+	return &ServerNode{IPs: []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}, NodeID: "nSelf", RunSSHKnown: true}
+}
+
+func okSelf(context.Context) (*ServerNode, error) { return okNode(), nil }
+
+func TestParseServerNode(t *testing.T) {
+	status := []byte(`{"BackendState":"Running","Self":{"ID":"nSelf","TailscaleIPs":["100.64.0.1","fd7a:115c:a1e0::1"]}}`)
+	n, err := ParseServerNode(status, []byte(`{"ControlURL":"x","RunSSH":false}`))
+	if err != nil || n.NodeID != "nSelf" || len(n.IPs) != 2 || n.RunSSH || !n.RunSSHKnown {
+		t.Fatalf("%+v %v", n, err)
+	}
+	if n, _ := ParseServerNode(status, []byte(`{"RunSSH":true}`)); !n.RunSSH || !n.RunSSHKnown {
+		t.Fatalf("on: %+v", n)
+	}
+	for _, prefs := range []string{"", "Access denied: prefs read access denied", `{"ControlURL":"x"}`} {
+		if n, err := ParseServerNode(status, []byte(prefs)); err != nil || n.RunSSHKnown {
+			t.Errorf("prefs %q: %+v %v", prefs, n, err)
+		}
+	}
+	for _, bad := range []string{"nope", `{"BackendState":"Stopped"}`, `{"BackendState":"Running","Self":{"TailscaleIPs":[]}}`, `{"BackendState":"Running","Self":{"TailscaleIPs":["x"]}}`} {
+		if _, err := ParseServerNode([]byte(bad), nil); err == nil {
+			t.Errorf("%s: want error", bad)
+		}
+	}
+}
+
+// TestServeTailscaleOneSnapshot: identity and verbs come from the same
+// members.yml read, even if the file changes during the request.
+func TestServeTailscaleOneSnapshot(t *testing.T) {
+	setup(t, tsMembers)
+	os.MkdirAll(release.AppDir("shop", "production"), 0o700)
+	o := Options{Network: NetworkTailscale, Via: ViaTailscale, Self: okSelf, Getenv: tsEnv("100.64.1.1"),
+		Whois: func(context.Context, netip.Addr) (*TailscaleIdentity, error) {
+			return &TailscaleIdentity{Login: "alice@example.com", NodeID: "nA"}, nil
+		},
+		HostFor: func(string) (remote.Host, error) {
+			// The operator rewrites members.yml mid-request.
+			os.WriteFile(MembersPath("shop", "production"), []byte("members:\n  mallory: {verbs: [ps], tailscale: alice@example.com}\n"), 0o600)
+			return &fakeHost{}, nil
+		}}
+	code, f := serveTailscale(t, o, VerbHello)
+	if code != 0 {
+		t.Fatalf("%d %+v", code, f.Error)
+	}
+	var hello HelloResult
+	json.Unmarshal(f.Result, &hello)
+	if hello.Member != "alice" || strings.Join(hello.Verbs, ",") != "deploy,logs,releases,ps" {
+		t.Fatalf("hello mixed snapshots: %+v", hello)
 	}
 }
 
@@ -381,10 +473,8 @@ func TestServeTailscaleTraversal(t *testing.T) {
 	var out bytes.Buffer
 	in := `{"protocol":1,"app":"../../etc","destination":"production","verb":"hello"}` + "\n"
 	code := Serve(context.Background(), Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, Getenv: tsEnv("100.64.1.1"),
-		LocalAddrs: func(context.Context) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil
-		},
-		In: strings.NewReader(in), Out: &out, HostFor: func(string) (remote.Host, error) { return &fakeHost{}, nil }})
+		Self: okSelf,
+		In:   strings.NewReader(in), Out: &out, HostFor: func(string) (remote.Host, error) { return &fakeHost{}, nil }})
 	if code == 0 || !strings.Contains(out.String(), "invalid App name") {
 		t.Fatalf("code %d out %s", code, out.String())
 	}

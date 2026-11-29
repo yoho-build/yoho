@@ -111,9 +111,8 @@ func (a *app) openGate() (*remote.Gate, string, error) {
 		// Tunnel. It accepts any key (the tailnet identity is the
 		// credential), but ssh must offer one: make one when there is none.
 		o.CloudflareHostname = ""
-		home, _ := os.UserHomeDir()
-		cfg, _ := os.UserConfigDir()
-		key, err := tailnetIdentity(home, cfg, os.Getenv("SSH_AUTH_SOCK") != "", sshKeygen)
+		cfg, cerr := os.UserConfigDir()
+		key, err := tailnetIdentity(cfg, cerr, agentHasKeys(), sshKeygen)
 		if err != nil {
 			return nil, "", err
 		}

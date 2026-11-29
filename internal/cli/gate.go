@@ -30,9 +30,6 @@ type GateConfig struct {
 	// Network: public (default, OpenSSH keys) or tailscale (OpenSSH only
 	// from the tailnet, the tailnet identity is the credential; ADR 0022).
 	Network string `json:"network,omitempty"`
-	// Port is the sshd port of a tailnet Gate when it is not 22 (Tailscale
-	// SSH answers tailnet port 22).
-	Port int `json:"port,omitempty"`
 }
 
 // gateCmd is the Server side of scoped access (ADR 0011). sshd runs it from

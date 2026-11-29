@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/yoho-build/yoho/internal/gate"
@@ -14,19 +13,21 @@ import (
 )
 
 // gateDoctorScript reads what doctor needs to judge the Gate, in sections
-// that start with "@@name". Read-only. The sshd sections need root.
-func gateDoctorScript(user string, port int) string {
+// that start with "@@name". Read-only. tailscale's prefs and the sshd
+// sections need root.
+func gateDoctorScript(user string) string {
 	k := remote.Quote(gateKeysPath)
 	return "set -u\nPATH=\"$PATH:/usr/sbin:/sbin\"\n" +
 		"f=" + remote.Quote(GateConfigPath) + "\n" +
 		"if [ ! -f \"$f\" ]; then echo '@@absent'; exit 0; fi\n" +
 		"echo '@@gate.json'; cat \"$f\"; echo\n" +
-		"echo '@@keys'; if [ -f " + k + " ]; then stat -c '%u %a' " + k + "; stat -c '%u %a' \"$(dirname " + k + ")\"; sha256sum " + k + " | cut -d' ' -f1; fi\n" +
+		"echo '@@keys'; if [ -f " + k + " ]; then sha256sum " + k + " | cut -d' ' -f1; fi\n" +
+		"echo '@@ancestors'\n" + ancestorsScript(gateKeysPath) +
 		tailscaleProbeScript +
 		"echo '@@sshd'\n" +
 		"if ! command -v sshd >/dev/null 2>&1; then echo absent\n" +
 		"elif [ \"$(id -u)\" != 0 ]; then echo noroot\n" +
-		"else echo ok\n" + sshdEffectiveScript(user, port) + "fi\n"
+		"else echo ok\n" + sshdEffectiveScript(user) + "fi\n"
 }
 
 // doctorSections splits output into sections that start with "@@name".
@@ -55,15 +56,7 @@ func doctorSections(out string) map[string]string {
 
 func checkDoctorGate(ctx context.Context, a *app, h plan.NamedHost) []doctorFinding {
 	user := a.gateUser()
-	// The port is in gate.json; read it first so sshd is checked on it.
-	port := 0
-	if b, err := h.Host.ReadFile(ctx, GateConfigPath, h.Server.Sudo); err == nil {
-		var c GateConfig
-		if json.Unmarshal(b, &c) == nil {
-			port = c.Port
-		}
-	}
-	out, err := h.Host.Output(ctx, remote.Cmd{Script: gateDoctorScript(user, port), Sudo: h.Server.Sudo})
+	out, err := h.Host.Output(ctx, remote.Cmd{Script: gateDoctorScript(user), Sudo: h.Server.Sudo})
 	if err != nil {
 		return []doctorFinding{{Check: "gate", Severity: severityWarning, Subject: h.Name, Message: "Gate check failed: " + err.Error(), Hint: "check " + GateConfigPath + " on the Server"}}
 	}
@@ -71,9 +64,10 @@ func checkDoctorGate(ctx context.Context, a *app, h plan.NamedHost) []doctorFind
 }
 
 // gateDoctorFindings judges a Gate from gateDoctorScript output. A tailnet
-// Gate needs tailscaled logged in, Tailscale SSH off the Gate port, the
-// AuthorizedKeysCommand root-owned and this version's, and sshd serving
-// the Gate user only from the tailnet with forwarding off.
+// Gate needs tailscaled logged in, Tailscale SSH confirmed off, the
+// AuthorizedKeysCommand (and every directory above it) root-owned and this
+// version's, and sshd serving the Gate user only from the tailnet, with
+// forwarding off, listening on the tailnet.
 func gateDoctorFindings(server, user, out string) []doctorFinding {
 	secs := doctorSections(out)
 	if _, ok := secs["gate.json"]; !ok {
@@ -93,10 +87,6 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	default:
 		return []doctorFinding{f(severityError, fmt.Sprintf("%s: unknown network %q", GateConfigPath, conf.Network), "run `yoho access install --network tailscale` or `--network public`")}
 	}
-	port := conf.Port
-	if port == 0 {
-		port = 22
-	}
 	reinstall := "run `yoho access install --network tailscale`"
 	var res []doctorFinding
 	ts, err := parseTailscaleStatus([]byte(secs["status"]), []byte(secs["prefs"]))
@@ -110,19 +100,24 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	default:
 		res = append(res, f(severityInfo, "tailnet Gate: tailscale is logged in as "+ts.Address(), ""))
 	}
-	if ts != nil && ts.RunSSH && port == 22 {
-		res = append(res, f(severityError, "tailnet Gate: Tailscale SSH is on, so tailscaled answers tailnet port 22 and OpenSSH never sees Members",
-			"turn it off with `tailscale set --ssh=false`, or have sshd also listen on another port and run `yoho access install --network tailscale --gate-port PORT`"))
-	}
-	ks := strings.Fields(secs["keys"])
-	want := fmt.Sprintf("%x", sha256.Sum256([]byte(gateKeysScript(user, gateTailnetCommand()))))
 	switch {
-	case len(ks) < 5:
+	case ts == nil:
+	case !ts.RunSSHKnown:
+		res = append(res, f(severityError, "tailnet Gate: cannot confirm that Tailscale SSH is off, so the Gate refuses every Member", "run doctor with root (servers.<name>.sudo: true); "+tailscaleSSHHint))
+	case ts.RunSSH:
+		res = append(res, f(severityError, "tailnet Gate: Tailscale SSH is on: it answers tailnet port 22 for the Gate user with a shell, so the Gate refuses every Member", tailscaleSSHHint))
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(gateKeysScript(user, gateTailnetCommand()))))
+	switch ks := strings.TrimSpace(secs["keys"]); {
+	case ks == "":
 		res = append(res, f(severityError, "tailnet Gate: "+gateKeysPath+" is missing", reinstall))
-	case ks[0] != "0" || !modeSafe(ks[1]) || ks[2] != "0" || !modeSafe(ks[3]):
-		res = append(res, f(severityError, fmt.Sprintf("tailnet Gate: %s and its directory must be owned by root and not writable by group or others (uid %s mode %s, directory uid %s mode %s); sshd refuses it otherwise", gateKeysPath, ks[0], ks[1], ks[2], ks[3]), reinstall))
-	case ks[4] != want:
+	case ks != want:
 		res = append(res, f(severityWarning, "tailnet Gate: "+gateKeysPath+" differs from this yoho version's", reinstall))
+	}
+	if ks := strings.TrimSpace(secs["keys"]); ks != "" {
+		for _, b := range judgeAncestors(secs["ancestors"]) {
+			res = append(res, f(severityError, "tailnet Gate: "+b+"; sshd ignores the AuthorizedKeysCommand", "fix the ownership and mode, or "+reinstall))
+		}
 	}
 	switch strings.TrimSpace(secs["sshd"]) {
 	case "absent":
@@ -130,7 +125,7 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	case "noroot":
 		res = append(res, f(severityWarning, "tailnet Gate: cannot check sshd's effective configuration without root", "give the deploy user sudo (servers.<name>.sudo: true) or run doctor as root"))
 	default:
-		if bad := judgeSSHD(user, conf.Port, secs); len(bad) > 0 {
+		if bad := judgeSSHD(user, secs); len(bad) > 0 {
 			for _, b := range bad {
 				res = append(res, f(severityError, "tailnet Gate: "+b, reinstall+"; sshd must read "+gateSSHDConfig))
 			}
@@ -143,7 +138,7 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 		addr = "SERVER"
 	}
 	res = append(res, f(severityInfo, "tailnet Gate: doctor cannot read the tailnet policy",
-		"the policy needs a grant from your Members to tcp:"+strconv.Itoa(port)+" on the Server; test it with `ssh "+user+"@"+addr+"` from a Member's device"))
+		"the policy needs a grant from your Members to tcp:22 on the Server; test it with `ssh "+user+"@"+addr+"` from a Member's device"))
 	return res
 }
 

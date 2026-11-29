@@ -95,39 +95,101 @@ func ConnAddrs(getenv func(string) string) (peer, local netip.Addr, err error) {
 	return peer.Unmap(), local.Unmap(), nil
 }
 
-// LocalAddrsFunc lists the Server's own tailnet addresses.
-type LocalAddrsFunc func(ctx context.Context) ([]netip.Addr, error)
+// ServerNode is the Server's own tailnet node.
+type ServerNode struct {
+	IPs    []netip.Addr
+	NodeID string
+	// RunSSH: Tailscale SSH is on. It then answers tailnet port 22 itself,
+	// skipping sshd's ForceCommand, so a tailnet Gate refuses to serve.
+	// RunSSHKnown is false when tailscaled's prefs could not be read.
+	RunSSH      bool
+	RunSSHKnown bool
+}
 
-// TailscaleIPs runs `tailscale ip` (no shell): the Server's tailnet
-// addresses, one per line.
-func TailscaleIPs(ctx context.Context) ([]netip.Addr, error) {
+// SelfFunc describes the Server's own tailnet node.
+type SelfFunc func(ctx context.Context) (*ServerNode, error)
+
+// ParseServerNode reads `tailscale status --json --peers=false` and
+// `tailscale debug prefs` (empty or unreadable prefs: RunSSH unknown).
+func ParseServerNode(status, prefs []byte) (*ServerNode, error) {
+	var st struct {
+		BackendState string
+		Self         *struct {
+			ID           string
+			TailscaleIPs []string
+		}
+	}
+	if err := json.Unmarshal(status, &st); err != nil {
+		return nil, fmt.Errorf("tailscale status: %w", err)
+	}
+	if st.BackendState != "Running" || st.Self == nil {
+		return nil, fmt.Errorf("tailscale is %s, not logged in", strings.ToLower(st.BackendState))
+	}
+	n := &ServerNode{NodeID: st.Self.ID}
+	for _, s := range st.Self.TailscaleIPs {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("tailscale status: %q is not an address", s)
+		}
+		n.IPs = append(n.IPs, a.Unmap())
+	}
+	if len(n.IPs) == 0 {
+		return nil, errors.New("tailscale status: the Server has no tailnet address")
+	}
+	var p struct{ RunSSH *bool }
+	if json.Unmarshal(prefs, &p) == nil && p.RunSSH != nil {
+		n.RunSSH, n.RunSSHKnown = *p.RunSSH, true
+	}
+	return n, nil
+}
+
+// TailscaleSelf runs `tailscale status --json --peers=false` and `tailscale
+// debug prefs` (no shell).
+func TailscaleSelf(ctx context.Context) (*ServerNode, error) {
 	bin, err := exec.LookPath("tailscale")
 	if err != nil {
 		return nil, errors.New("the tailscale CLI is not installed on the Server")
 	}
-	out, err := exec.CommandContext(ctx, bin, "ip").Output()
+	status, err := exec.CommandContext(ctx, bin, "status", "--json", "--peers=false").Output()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, errors.New("tailscale ip timed out")
+			return nil, errors.New("tailscale status timed out")
 		}
-		return nil, fmt.Errorf("tailscale ip: %v", err)
+		return nil, fmt.Errorf("tailscale status: %v", err)
 	}
-	return parseIPs(string(out))
+	prefs, _ := exec.CommandContext(ctx, bin, "debug", "prefs").Output()
+	return ParseServerNode(status, prefs)
 }
 
-func parseIPs(s string) ([]netip.Addr, error) {
-	var res []netip.Addr
-	for _, l := range strings.Fields(s) {
-		a, err := netip.ParseAddr(l)
-		if err != nil {
-			return nil, fmt.Errorf("tailscale ip: %q is not an address", l)
+// tailnetGuard refuses to serve a tailnet Gate unless tailscaled is up and
+// Tailscale SSH is confirmed off: with it on, tailscaled answers port 22
+// for the Gate user with a shell, and that shell could run the Gate with a
+// forged SSH_CONNECTION.
+func tailnetGuard(ctx context.Context, o Options) (*ServerNode, error) {
+	self := o.Self
+	if self == nil {
+		self = TailscaleSelf
+	}
+	timeout := o.WhoisTimeout
+	if timeout <= 0 {
+		timeout = DefaultWhoisTimeout
+	}
+	sctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	node, err := self(sctx)
+	if err != nil {
+		return nil, denied("cannot read the Server's tailnet node: "+err.Error(),
+			"the operator checks tailscaled on the Server (`tailscale status`); the Gate refuses everyone while it cannot")
+	}
+	if !node.RunSSHKnown || node.RunSSH {
+		why := "Tailscale SSH is on"
+		if !node.RunSSHKnown {
+			why = "cannot confirm that Tailscale SSH is off"
 		}
-		res = append(res, a.Unmap())
+		return nil, denied(why+", so this tailnet Gate refuses to serve",
+			"the operator runs `tailscale set --ssh=false` on the Server")
 	}
-	if len(res) == 0 {
-		return nil, errors.New("tailscale ip: the Server has no tailnet address")
-	}
-	return res, nil
+	return node, nil
 }
 
 // ParseWhois reads `tailscale whois --json`.
@@ -182,14 +244,16 @@ func TailscaleWhois(ctx context.Context, addr netip.Addr) (*TailscaleIdentity, e
 }
 
 var (
-	tailscaleLoginRe = regexp.MustCompile(`^[A-Za-z0-9._%+'-]+@[A-Za-z0-9._-]+$`)
+	// A login: a user name, optionally @domain; headscale logins may have
+	// no domain (alice, alice@). No spaces, quotes or control characters.
+	tailscaleLoginRe = regexp.MustCompile(`^[A-Za-z0-9._%+-]+(@[A-Za-z0-9._-]*)?$`)
 	tailscaleTagRe   = regexp.MustCompile(`^tag:[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
 )
 
 // ValidTailscaleLogin checks a members.yml `tailscale` selector.
 func ValidTailscaleLogin(s string) error {
 	if len(s) > 256 || !tailscaleLoginRe.MatchString(s) {
-		return fmt.Errorf("invalid Tailscale login %q (e.g. alice@example.com or alice@github)", s)
+		return fmt.Errorf("invalid Tailscale login %q (e.g. alice@example.com, alice@github or a headscale user name)", s)
 	}
 	return nil
 }
@@ -236,18 +300,29 @@ func (m *Members) MatchTailscale(id *TailscaleIdentity) (string, error) {
 }
 
 // identifyTailscale resolves the Member of a tailnet connection: the peer
-// must be a tailnet address, the connection must have arrived on one of
-// the Server's own tailnet addresses, tailscaled must know the peer, and
-// exactly one Member of the App Destination must match. Anything else
-// fails closed.
-func identifyTailscale(ctx context.Context, o Options, req *remote.GateRequest) (*TailscaleIdentity, string, error) {
+// must be a tailnet address other than the Server's own, the connection
+// must have arrived on one of the Server's tailnet addresses, tailscaled
+// must know the peer as a node other than the Server, and exactly one
+// Member of the App Destination must match. Anything else fails closed. It
+// returns the members.yml snapshot it matched against.
+func identifyTailscale(ctx context.Context, o Options, node *ServerNode, req *remote.GateRequest) (*TailscaleIdentity, string, *Members, error) {
 	const hint = "this Gate accepts Members only from the tailnet: connect to the Server's tailnet name or 100.x address"
 	addr, local, err := ConnAddrs(o.Getenv)
 	if err != nil {
-		return nil, "", denied(err.Error(), hint)
+		return nil, "", nil, denied(err.Error(), hint)
 	}
 	if !TailnetAddr(addr) {
-		return nil, "", denied("connection from "+addr.String()+" did not come from the tailnet", hint)
+		return nil, "", nil, denied("connection from "+addr.String()+" did not come from the tailnet", hint)
+	}
+	if slices.Contains(node.IPs, addr) {
+		return nil, "", nil, denied("connection from "+addr.String()+" came from the Server itself", "connect from your own device on the tailnet")
+	}
+	if !slices.Contains(node.IPs, local) {
+		return nil, "", nil, denied("connection to "+local.String()+" did not arrive on the Server's tailnet address", hint)
+	}
+	whois := o.Whois
+	if whois == nil {
+		whois = TailscaleWhois
 	}
 	timeout := o.WhoisTimeout
 	if timeout <= 0 {
@@ -255,37 +330,24 @@ func identifyTailscale(ctx context.Context, o Options, req *remote.GateRequest) 
 	}
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	localAddrs := o.LocalAddrs
-	if localAddrs == nil {
-		localAddrs = TailscaleIPs
-	}
-	own, err := localAddrs(wctx)
-	if err != nil {
-		return nil, "", denied("cannot read the Server's tailnet addresses: "+err.Error(),
-			"the operator checks tailscaled on the Server (`tailscale ip`); the Gate refuses everyone while it cannot")
-	}
-	if !slices.Contains(own, local) {
-		return nil, "", denied("connection to "+local.String()+" did not arrive on the Server's tailnet address", hint)
-	}
-	whois := o.Whois
-	if whois == nil {
-		whois = TailscaleWhois
-	}
 	id, err := whois(wctx, addr)
 	if err != nil {
-		return nil, "", denied("cannot identify "+addr.String()+": "+err.Error(),
+		return nil, "", nil, denied("cannot identify "+addr.String()+": "+err.Error(),
 			"the operator checks tailscaled on the Server (`tailscale status`); the Gate refuses everyone while it cannot ask tailscaled")
 	}
 	if id == nil {
-		return nil, "", denied("cannot identify "+addr.String(), "the operator checks tailscaled on the Server (`tailscale status`)")
+		return nil, "", nil, denied("cannot identify "+addr.String(), "the operator checks tailscaled on the Server (`tailscale status`)")
+	}
+	if node.NodeID != "" && id.NodeID == node.NodeID {
+		return id, "", nil, denied("connection from "+addr.String()+" came from the Server's own node", "connect from your own device on the tailnet")
 	}
 	if err := ValidAppDest(req.App, req.Destination); err != nil {
-		return id, "", invalid(err.Error())
+		return id, "", nil, invalid(err.Error())
 	}
 	members, err := loadMembers(req.App, req.Destination)
 	if err != nil {
-		return id, "", fmt.Errorf("access: %w", err)
+		return id, "", nil, fmt.Errorf("access: %w", err)
 	}
 	member, err := members.MatchTailscale(id)
-	return id, member, err
+	return id, member, members, err
 }

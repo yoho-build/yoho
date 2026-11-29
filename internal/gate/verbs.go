@@ -81,7 +81,7 @@ type HelloResult struct {
 }
 
 func hello(ctx context.Context, c *call) (any, error) {
-	members, err := loadMembers(c.req.App, c.req.Destination)
+	members, err := c.loadMembers()
 	if err != nil {
 		return nil, err
 	}
