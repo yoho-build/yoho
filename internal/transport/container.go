@@ -95,29 +95,118 @@ func ContainerLoadScript(ids map[string]ArchiveIDs, refs []string) string {
 	return s
 }
 
-// loadContainer saves imgs from container's store to a private temp file
-// (container cannot write the archive to stdout) and streams it, with a
-// docker-archive manifest.json added, into `docker load` on h.
-func (p *pusher) loadContainer(ctx context.Context, h remote.Host, imgs []string) (int64, error) {
+// saveContainerTar exports imgs from Apple container's store once into a
+// private 0600 temp tar file (container cannot write the archive to stdout).
+func (p *pusher) saveContainerTar(ctx context.Context, imgs []string) (*os.File, func(), error) {
 	dir, err := os.MkdirTemp("", "yoho-images-") // 0700
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
-	defer os.RemoveAll(dir)
+	cleanup := func() { os.RemoveAll(dir) }
 	archive := filepath.Join(dir, "images.tar")
 	var stderr bytes.Buffer
 	// container prints saved refs on stdout; discard.
 	if err := p.o.Exec(ctx, Command{Argv: ContainerSaveArgv(p.o.Platform, archive, imgs), Stdout: io.Discard, Stderr: &stderr}); err != nil {
-		return 0, fmt.Errorf("container image save: %w %s", err, strings.TrimSpace(stderr.String()))
+		cleanup()
+		return nil, nil, fmt.Errorf("container image save: %w %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if err := os.Chmod(archive, 0o600); err != nil {
-		return 0, err
+		cleanup()
+		return nil, nil, err
 	}
 	f, err := os.Open(archive)
 	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return f, func() {
+		f.Close()
+		cleanup()
+	}, nil
+}
+
+// pushContainer ships Apple container images: in auto mode it tries layer-aware
+// docker pull over an SSH reverse tunnel to an ephemeral local OCI registry,
+// falling back to streaming the already-exported tar into `docker load`.
+func (p *pusher) pushContainer(ctx context.Context, h remote.Host, imgs []string) (string, int64, error) {
+	f, cleanup, err := p.saveContainerTar(ctx, imgs)
+	if err != nil {
+		return MethodLoad, 0, err
+	}
+	defer cleanup()
+
+	if p.o.Mode != MethodLoad {
+		n, perr := p.pullContainer(ctx, h, f, imgs)
+		if perr == nil {
+			p.report(h, Decision{Mode: MethodLayers, Reason: "Apple container layer-aware pull over SSH tunnel"})
+			return MethodLayers, n, nil
+		}
+		var u *unavailableError
+		if errors.As(perr, &u) {
+			p.report(h, u.decision)
+		} else {
+			p.report(h, Fallback("container-pull"))
+		}
+	}
+	n, err := p.streamContainerTar(ctx, h, f, imgs)
+	return MethodLoad, n, err
+}
+
+// pullContainer serves the indexed OCI layout over a loopback HTTP registry
+// forwarded to h via SSH reverse port forwarding so Docker on h skips any
+// layer digest already present in its store.
+func (p *pusher) pullContainer(ctx context.Context, h remote.Host, f *os.File, imgs []string) (int64, error) {
+	rf, ok := h.(remote.ReverseForwarder)
+	if !ok {
+		return 0, &unavailableError{Fallback("container")}
+	}
+	arc, err := IndexOCIArchive(f, p.o.Platform, imgs)
+	if err != nil {
+		return 0, &unavailableError{Fallback("container")}
+	}
+	reg, err := startOCIRegistry(f, arc, imgs)
+	if err != nil {
+		return 0, &unavailableError{Fallback("container-forward")}
+	}
+	defer reg.Close()
+
+	remotePort, cancelFwd, err := rf.ForwardRemote(ctx, reg.Addr())
+	if err != nil {
+		return 0, &unavailableError{Fallback("container-forward")}
+	}
+	defer cancelFwd()
+
+	pullRefs := make([]string, len(imgs))
+	var b strings.Builder
+	b.WriteString("set -eu\ncleanup() {\n")
+	for i := range imgs {
+		pullRefs[i] = reg.PullRef(remotePort, i)
+		b.WriteString("  docker image rm -f ")
+		b.WriteString(remote.Quote(pullRefs[i]))
+		b.WriteString(" >/dev/null 2>&1 || true\n")
+	}
+	b.WriteString("}\ntrap cleanup EXIT\n")
+	for i, img := range imgs {
+		b.WriteString("docker pull -q ")
+		b.WriteString(remote.Quote(pullRefs[i]))
+		b.WriteString(" >/dev/null\ndocker tag ")
+		b.WriteString(remote.Quote(pullRefs[i]))
+		b.WriteString(" ")
+		b.WriteString(remote.Quote(img))
+		b.WriteByte('\n')
+	}
+	if err := h.Run(ctx, remote.Cmd{Script: b.String(), Stdout: p.out, Stderr: p.out}); err != nil {
+		return reg.BytesSent(), &unavailableError{Fallback("container-pull")}
+	}
+	return reg.BytesSent(), nil
+}
+
+// streamContainerTar streams an already-exported container OCI tar (with a
+// docker-archive manifest.json appended) into `docker load` on h.
+func (p *pusher) streamContainerTar(ctx context.Context, h remote.Host, f *os.File, imgs []string) (int64, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	defer f.Close()
 	ids, extra, err := DockerArchiveManifest(f, p.o.Platform, imgs)
 	if err != nil {
 		return 0, err

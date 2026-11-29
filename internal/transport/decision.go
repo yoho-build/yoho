@@ -40,11 +40,29 @@ func Fallback(reason string) Decision {
 		d.Reason = "docker load failed"
 		d.Hint = "check Server disk space and Docker access; using the configured registry"
 	case "container":
-		d.Reason = "Apple container uses a full archive: docker load cannot safely reuse omitted OCI blobs"
-		d.Hint = "use builder.engine: docker with docker pussh for layer-diff transfers"
+		d.Reason = "Apple container layer pull unavailable: host does not support SSH reverse forwarding"
+		d.Hint = "connect over SSH with AllowTcpForwarding yes for layer-aware transfers, or use transport.mode: load"
+	case "container-forward":
+		d.Reason = "Apple container layer pull unavailable: SSH reverse forwarding failed"
+		d.Hint = "enable AllowTcpForwarding yes in sshd_config on the Server, or use transport.mode: load"
+	case "container-pull":
+		d.Reason = "Apple container layer pull failed; fell back to full archive"
+		d.Hint = "check Server Docker access to 127.0.0.1 (HTTP_PROXY/NO_PROXY) or use transport.mode: load"
 	case "gate":
-		d.Reason = "Gate uses a full archive: its validated docker load protocol requires every blob"
-		d.Hint = "configure transport.mode: registry to reuse layers through the registry"
+		d.Reason = "Gate uses a full archive: layer-aware upload unavailable"
+		d.Hint = "update the Gate (`yoho access install`) with containerd image store enabled, or configure transport.mode: registry"
+	case "gate-store":
+		d.Reason = "Gate layer upload unavailable: Server lacks containerd image store"
+		d.Hint = "ask the operator to run yoho setup --containerd-image-store (restarts Docker), or configure transport.mode: registry"
+	case "gate-ctr":
+		d.Reason = "Gate layer upload unavailable: containerd CLI (ctr) not accessible on Server"
+		d.Hint = "check containerd.io on the Server, or configure transport.mode: registry"
+	case "gate-old":
+		d.Reason = "Gate layer upload unavailable: Server's Gate predates layer uploads"
+		d.Hint = "ask the operator to update the Gate with yoho access install"
+	case "gate-oci":
+		d.Reason = "Gate layer upload unavailable: local docker save did not produce an OCI layout"
+		d.Hint = "upgrade local Docker to 25+ for layer-aware Gate uploads"
 	default:
 		panic("unknown transport fallback: " + reason)
 	}
@@ -97,7 +115,7 @@ func (p *pusher) report(h remote.Host, d Decision) {
 }
 
 // Preview reports the transport expected before building. Auto may still fall
-// back if pussh fails at transfer time. It never exports or ships an image.
+// back if pussh or layer pull fails at transfer time. It never exports or ships an image.
 func Preview(ctx context.Context, o PushOptions) (map[string]Decision, error) {
 	if err := validateMode(o.Mode, o.Engine); err != nil {
 		return nil, err
@@ -110,7 +128,13 @@ func Preview(ctx context.Context, o PushOptions) (map[string]Decision, error) {
 	for _, h := range o.Hosts {
 		d := Decision{Mode: o.Mode, Reason: "explicit transport", Hint: ""}
 		if o.Engine == EngineContainer {
-			d = Fallback("container")
+			if o.Mode == MethodLoad {
+				d = Decision{Mode: MethodLoad, Reason: "explicit transport"}
+			} else if _, ok := h.(remote.ReverseForwarder); ok {
+				d = Decision{Mode: MethodLayers, Reason: "Apple container layer-aware pull over SSH tunnel"}
+			} else {
+				d = Fallback("container")
+			}
 		} else if o.Mode == "" || o.Mode == "auto" {
 			d = p.pusshDecision(ctx, h)
 		}

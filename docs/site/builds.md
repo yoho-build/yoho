@@ -111,7 +111,7 @@ builder:
   engine: container
   platforms: [linux/amd64] # optional: detected from the Server by default
 transport:
-  mode: load
+  mode: auto # layer-aware pull over SSH tunnel; use load for full archive
 ```
 
 For manual setup, install Rosetta with `softwareupdate --install-rosetta --agree-to-license` and start the service with `container system start`, or use `yoho builder setup` above. Rosetta translates AMD64 Linux user-space binaries, not the kernel. Native dependencies may require compatibility testing; use a remote AMD64 Builder if they cannot run under Rosetta.
@@ -156,7 +156,7 @@ Give the job the same PATH and noninteractive provider access as your normal dep
 
 ## Transport
 
-Apple container images use `load` transport (also selected by `auto`): Yoho runs `container image save --platform <Server platform>`, adds Docker-compatible archive metadata, and streams the archive over SSH to `docker load` on the Server. This needs neither a local Docker daemon nor a registry. Explicit `pussh` or `registry` transport is not supported for Apple container images; use `builder.engine: docker` for those modes.
+Apple container images use layer-aware pull over an SSH reverse tunnel (`layers`) by default under `transport.mode: auto`: Yoho exports the OCI layout once via `container image save --platform <Server platform>`, serves it from an ephemeral loopback OCI Distribution v2 HTTP server on your machine, opens a dynamic SSH reverse forward (`ssh -O forward -R 127.0.0.1:0:...`) over the existing ControlMaster, and runs `docker pull` on the Server. Docker skips every layer digest already present on the Server (working on both containerd and classic `overlay2` stores, as a non-root deploy user, with no local Docker daemon or registry). If SSH reverse forwarding or loopback pull fails — or when `transport.mode: load` is set explicitly — Yoho falls back automatically to streaming the already-exported archive into `docker load`. Explicit `pussh` or `registry` transport is not supported for Apple container images; use `builder.engine: docker` for those modes.
 
 Remote builds with `builder.direct` ship from the Builder; see [Remote builds](#remote-builds). Everything else ships from your machine.
 
@@ -169,9 +169,9 @@ For Docker-built images, `transport.mode: auto` tries, in order:
 Image tag is the Version (git SHA, or `_uncommitted_<8 hex>` from a hash of the uncommitted content, with a warning). Use `yoho deploy --version V` to override, `--skip-build` to reuse built images.
 
 
-Auto fallbacks print a one-line reason and hint even without `-v`. With `--json`, the same decision is a `transport` event containing `host`, `mode`, `reason` and `hint`. For example, a missing Server containerd image store selects `load` and suggests `yoho setup --containerd-image-store` (restarts Docker). Other reasons include a missing local pussh plugin, no SSH target, failed Docker inspection, a failed pussh transfer, or a failed load followed by registry fallback. Plans show the expected path; transfer failures can change it during apply/deploy. Remote Builder direct selection is finalized after its checks.
+Auto fallbacks print a one-line reason and hint even without `-v`. With `--json`, the same decision is a `transport` event containing `host`, `mode`, `reason` and `hint`. For example, a missing Server containerd image store selects `load` and suggests `yoho setup --containerd-image-store` (restarts Docker). Other reasons include a missing local pussh plugin, no SSH target, failed Docker inspection, a failed pussh transfer, failed SSH reverse forwarding on Apple container, an older Gate, or a failed load followed by registry fallback. Plans show the expected path; transfer failures can change it during apply/deploy. Remote Builder direct selection is finalized after its checks.
 
-Apple container and Gate archive imports retain every blob. RootFS layer digests are uncompressed diff IDs, not proof that the corresponding OCI compressed blobs exist in the Server's content store. Plain `docker load` has no negotiated partial-layout capability; the Gate also validates complete uploads before loading. Yoho therefore keeps the full archive and reports that reason instead of omitting blobs speculatively. Gate builds require Docker. For layer reuse, use Docker pussh on the operator path or a registry on the Gate path. Unchanged whole images are skipped on both paths. Direct Builders still stream full gzip/zstd archives.
+For Gate (`access: scoped`) deploys under `transport.mode: auto`, Yoho uses layer-aware uploads (`layers`) whenever the Server runs Docker's containerd image store with an updated Gate (`yoho access install`): the client exports the OCI layout locally, asks the Gate's `blobs` verb which layer digests are already present in **this App Destination's** owned images (never exposing or reusing blobs from other Apps), and streams only the metadata plus missing layers with `partial_archive: true`. The Gate verifies every uploaded blob's SHA-256 and reconstructs the complete OCI layout into `docker load` under the per-App upload lock. Older Gates, non-containerd Servers, legacy Docker ≤ 24 clients, and `transport.mode: load` fall back automatically to a full archive; `transport.mode: registry` remains available as well. Unchanged whole images are skipped on all paths. Direct Builders still stream full gzip/zstd archives.
 
 ## Transport benchmark
 
@@ -202,6 +202,6 @@ Results to be filled by the orchestrator after running the benchmark; no Docker/
 | Docker pussh | pending | pending | pending | pending | layer diff |
 | save/load gzip | pending | pending | pending | pending | full archive baseline |
 | save/load zstd | pending | pending | pending | pending | full archive baseline |
-| Apple container | pending | pending | pending | pending | full archive; safe partial load unavailable |
+| Apple container | pending | pending | pending | pending | layer-aware pull over SSH tunnel (`auto`) |
 | direct Builder | pending | pending | pending | pending | record gzip/zstd |
-| Gate | pending | pending | pending | pending | full validated archive |
+| Gate | pending | pending | pending | pending | layer-aware App-scoped upload (`auto`) |

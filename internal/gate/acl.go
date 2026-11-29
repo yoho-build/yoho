@@ -38,6 +38,9 @@ const (
 	VerbRollback = "rollback"
 	// verbImages is the image check before a deploy; it needs deploy.
 	verbImages = "images"
+	// VerbBlobs is the layer-digest check before a partial image upload; it
+	// needs deploy, so existing grants keep working.
+	VerbBlobs = "blobs"
 	// VerbPlan shows what a deploy would change (read-only); it needs
 	// deploy, so existing grants keep working.
 	VerbPlan = "plan"
@@ -51,7 +54,7 @@ var ReadVerbs = []string{VerbReleases, VerbPS, VerbLogs, VerbStats, VerbDash}
 
 // grant is the verb a request needs.
 func grant(verb string) string {
-	if verb == verbImages || verb == VerbPlan {
+	if verb == verbImages || verb == VerbBlobs || verb == VerbPlan {
 		return VerbDeploy
 	}
 	return verb

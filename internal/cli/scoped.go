@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -199,7 +202,7 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 	a.ui.Warn("SSH session dropped; waiting for the rollout on the Server")
 	switch x := args.(type) {
 	case gate.DeployArgs:
-		x.Attach, x.Archive = true, false
+		x.Attach, x.Archive, x.PartialArchive = true, false, false
 		args = x
 	case gate.RollbackArgs:
 		x.Attach = true
@@ -303,7 +306,7 @@ func (a *app) scopedDeploy(ctx context.Context, ver string, skipBuild bool) (err
 	}
 
 	if len(a.scopedImages(r.Project, ver)) > 0 {
-		if _, err := a.scopedTransport(); err != nil {
+		if _, err := a.scopedTransport(nil); err != nil {
 			return err
 		}
 	}
@@ -332,15 +335,20 @@ func (a *app) scopedDeploy(ctx context.Context, ver string, skipBuild bool) (err
 	}
 
 	args := gate.DeployArgs{Version: ver, Performer: performer()}
-	var payload io.Reader
+	var ship scopedShipment
 	if len(built) > 0 {
-		if payload, args.Pull, err = a.scopedShip(ctx, g, built, hello.Platform); err != nil {
+		if ship, err = a.scopedShip(ctx, g, hello, built, hello.Platform); err != nil {
 			return err
 		}
-		args.Archive = payload != nil
-		if c, ok := payload.(io.Closer); ok {
-			defer c.Close() // stops docker save if the Gate refused early
+		if ship.Cleanup != nil {
+			defer ship.Cleanup()
 		}
+		if ship.Payload != nil {
+			defer ship.Payload.Close() // stops save/writer if the Gate refused early
+		}
+		args.Pull = ship.Pull
+		args.Archive = ship.Payload != nil && !ship.Partial
+		args.PartialArchive = ship.Payload != nil && ship.Partial
 	}
 	if args.Built, args.Compose, err = scopedResolve(r.Project, images); err != nil {
 		return err
@@ -351,8 +359,24 @@ func (a *app) scopedDeploy(ctx context.Context, ver string, skipBuild bool) (err
 	}
 	step := u.Step(g.Name(), "Deploy %s through the Gate", shortVersion(ver))
 	var rel release.Release
-	if err := a.gateCallOrAttach(ctx, g, hello, gate.VerbDeploy, args, payload, step.Output(), &rel); err != nil {
-		var ge *remote.GateError
+	err = a.gateCallOrAttach(ctx, g, hello, gate.VerbDeploy, args, ship.Payload, step.Output(), &rel)
+	var ge *remote.GateError
+	if err != nil && errors.As(err, &ge) && ge.Code == "missing-blobs" && ship.Partial && ship.FullFallback != nil {
+		if ship.Payload != nil {
+			ship.Payload.Close()
+		}
+		u.Warn("cached layer vanished on the Server; retrying with full image archive")
+		fb, ferr := ship.FullFallback()
+		if ferr == nil {
+			defer fb.Close()
+			args.Archive = true
+			args.PartialArchive = false
+			err = a.gateCallOrAttach(ctx, g, hello, gate.VerbDeploy, args, fb, step.Output(), &rel)
+		} else {
+			err = ferr
+		}
+	}
+	if err != nil {
 		hint := "see `yoho app ps` and `yoho releases`"
 		if errors.As(err, &ge) && ge.Hint != "" {
 			hint = ge.Hint
@@ -448,9 +472,10 @@ func (a *app) scopedPlan(ctx context.Context, ver string) (changes []plan.Change
 	if err != nil {
 		return nil, err
 	}
-	decision, err := a.scopedTransport()
-	if len(built) > 0 && err != nil {
-		return nil, err
+	if len(built) > 0 {
+		if _, err := a.scopedTransport(nil); err != nil {
+			return nil, err
+		}
 	}
 	g, h, err := a.hello(ctx, gate.VerbDeploy)
 	if err != nil {
@@ -475,6 +500,7 @@ func (a *app) scopedPlan(ctx context.Context, ver string) (changes []plan.Change
 		return nil, &silentError{&validationError{err}}
 	}
 	if len(built) > 0 {
+		decision, _ := a.scopedTransport(h)
 		a.transportDecision(g.Name(), decision)
 	}
 	step.Done()
@@ -539,59 +565,178 @@ func (a *app) scopedBuild(ctx context.Context, r *composefile.Result, ver, serve
 }
 
 // scopedTransport resolves the Gate's supported image transfer modes.
-func (a *app) scopedTransport() (transport.Decision, error) {
+func (a *app) scopedTransport(h *gate.HelloResult) (transport.Decision, error) {
 	switch a.cfg.Transport.Mode {
 	case transport.MethodPussh:
 		return transport.Decision{}, errors.New("transport.mode pussh is not available through the Gate; set transport.mode: auto, load, or registry")
 	case transport.MethodRegistry:
 		return transport.Decision{Mode: transport.MethodRegistry, Reason: "explicit transport"}, nil
+	case transport.MethodLoad:
+		return transport.Decision{Mode: transport.MethodLoad, Reason: "explicit transport"}, nil
 	default:
-		return transport.Fallback("gate"), nil
+		if h == nil {
+			return transport.Fallback("gate"), nil
+		}
+		if h.LayerUpload {
+			return transport.Decision{Mode: transport.MethodLayers, Reason: "Gate layer-aware upload available"}, nil
+		}
+		switch h.LayerUploadUnavailable {
+		case "store":
+			return transport.Fallback("gate-store"), nil
+		case "ctr":
+			return transport.Fallback("gate-ctr"), nil
+		default:
+			return transport.Fallback("gate-old"), nil
+		}
 	}
 }
 
-// scopedShip returns the image archive to stream with the deploy request
-// (nil when the Server has every image), or, with transport.mode registry,
-// pushes the images and returns them for the Gate to pull.
-func (a *app) scopedShip(ctx context.Context, g *remote.Gate, built []string, platform string) (io.Reader, []string, error) {
-	decision, err := a.scopedTransport()
+var (
+	scopedLocalFingerprints = transport.LocalFingerprints
+	scopedSaveArchiveToFile = transport.SaveArchiveToFile
+	scopedSaveArchive       = transport.SaveArchive
+)
+
+type scopedShipment struct {
+	Payload      io.ReadCloser
+	Partial      bool
+	Pull         []string
+	FullFallback func() (io.ReadCloser, error)
+	Cleanup      func()
+}
+
+func gzipFileStream(path string) (io.ReadCloser, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer f.Close()
+		gz, _ := gzip.NewWriterLevel(pw, gzip.BestSpeed)
+		_, err := io.Copy(gz, f)
+		if cerr := gz.Close(); err == nil {
+			err = cerr
+		}
+		pw.CloseWithError(err)
+	}()
+	return pr, nil
+}
+
+// scopedShip prepares the image payload to stream with the deploy request
+// (empty when the Server has every image), using layer-aware partial OCI
+// archives when supported by the Gate, or pushing to the Registry.
+func (a *app) scopedShip(ctx context.Context, g *remote.Gate, h *gate.HelloResult, built []string, platform string) (scopedShipment, error) {
+	decision, err := a.scopedTransport(h)
+	if err != nil {
+		return scopedShipment{}, err
 	}
 	step := a.ui.Step("", "Ship %d image(s)", len(built))
 	if a.cfg.Transport.Mode == transport.MethodRegistry {
 		if a.cfg.Registry == nil {
 			err := errors.New("transport.mode registry needs a registry")
 			step.Fail(err, "configure registry, or use transport.mode auto")
-			return nil, nil, &silentError{err}
+			return scopedShipment{}, &silentError{err}
 		}
 		a.transportDecision(g.Name(), decision)
 		if err := transport.PushRegistry(ctx, built, step.Output()); err != nil {
 			step.Fail(err, "log in to the registry with `docker login`")
-			return nil, nil, &silentError{err}
+			return scopedShipment{}, &silentError{err}
 		}
 		step.Done("pushed; the Server pulls them")
-		return nil, built, nil
+		return scopedShipment{Pull: built}, nil
 	}
-	fps, err := transport.LocalFingerprints(ctx, built, platform)
+	fps, err := scopedLocalFingerprints(ctx, built, platform)
 	if err != nil {
 		step.Fail(err, "")
-		return nil, nil, &silentError{err}
+		return scopedShipment{}, &silentError{err}
 	}
 	var missing []string
 	if err := g.Call(ctx, "images", gate.ImagesArgs{Images: fps}, nil, nil, &missing); err != nil {
 		step.Fail(err, "")
-		return nil, nil, &silentError{err}
+		return scopedShipment{}, &silentError{err}
 	}
 	if len(missing) == 0 {
 		step.Done("already on the Server")
-		return nil, nil, nil
+		return scopedShipment{}, nil
 	}
+	if a.cfg.Transport.Mode != transport.MethodLoad && h != nil && h.LayerUpload {
+		tmpDir, err := os.MkdirTemp("", "yoho-gate-ship-")
+		if err != nil {
+			step.Fail(err, "")
+			return scopedShipment{}, &silentError{err}
+		}
+		cleanup := func() { os.RemoveAll(tmpDir) }
+		tarPath := filepath.Join(tmpDir, "images.tar")
+		if err := scopedSaveArchiveToFile(ctx, missing, platform, tarPath); err != nil {
+			cleanup()
+			step.Fail(err, "")
+			return scopedShipment{}, &silentError{err}
+		}
+		f, err := os.Open(tarPath)
+		if err != nil {
+			cleanup()
+			step.Fail(err, "")
+			return scopedShipment{}, &silentError{err}
+		}
+		fullStream := func() (io.ReadCloser, error) { return gzipFileStream(tarPath) }
+		arc, idxErr := transport.IndexOCIArchive(f, platform, missing)
+		if idxErr != nil {
+			f.Close()
+			a.transportDecision(g.Name(), transport.Fallback("gate-oci"))
+			pr, ferr := fullStream()
+			if ferr != nil {
+				cleanup()
+				step.Fail(ferr, "")
+				return scopedShipment{}, &silentError{ferr}
+			}
+			step.Done(fmt.Sprintf("%d streamed with the deploy", len(missing)))
+			return scopedShipment{Payload: pr, Cleanup: cleanup}, nil
+		}
+		var blobsRes gate.BlobsResult
+		if berr := g.Call(ctx, gate.VerbBlobs, gate.BlobsArgs{Digests: arc.LayerDigests}, nil, nil, &blobsRes); berr != nil {
+			f.Close()
+			a.transportDecision(g.Name(), transport.Fallback("gate"))
+			pr, ferr := fullStream()
+			if ferr != nil {
+				cleanup()
+				step.Fail(ferr, "")
+				return scopedShipment{}, &silentError{ferr}
+			}
+			step.Done(fmt.Sprintf("%d streamed with the deploy", len(missing)))
+			return scopedShipment{Payload: pr, Cleanup: cleanup}, nil
+		}
+		if len(blobsRes.Present) == 0 {
+			f.Close()
+			a.transportDecision(g.Name(), transport.Decision{Mode: transport.MethodLayers, Reason: "Gate layer-aware upload (no cached layers yet; full archive)"})
+			pr, ferr := fullStream()
+			if ferr != nil {
+				cleanup()
+				step.Fail(ferr, "")
+				return scopedShipment{}, &silentError{ferr}
+			}
+			step.Done(fmt.Sprintf("%d streamed with the deploy (0/%d layers cached)", len(missing), len(arc.LayerDigests)))
+			return scopedShipment{Payload: pr, Cleanup: cleanup}, nil
+		}
+		missingLayers := transport.MissingBlobs(arc.LayerDigests, blobsRes.Present)
+		a.transportDecision(g.Name(), transport.Decision{
+			Mode:   transport.MethodLayers,
+			Reason: fmt.Sprintf("Gate layer-aware upload (%d/%d layers reused)", len(blobsRes.Present), len(arc.LayerDigests)),
+		})
+		pr, pw := io.Pipe()
+		go func() {
+			defer f.Close()
+			pw.CloseWithError(transport.WritePartialOCIArchive(pw, f, arc, blobsRes.Present, true))
+		}()
+		step.Done(fmt.Sprintf("%d image(s), %d/%d layer(s) streamed (%d reused)", len(missing), len(missingLayers), len(arc.LayerDigests), len(blobsRes.Present)))
+		return scopedShipment{Payload: pr, Partial: true, FullFallback: fullStream, Cleanup: cleanup}, nil
+	}
+
 	a.transportDecision(g.Name(), decision)
 	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(transport.SaveArchive(ctx, missing, platform, pw)) }()
+	go func() { pw.CloseWithError(scopedSaveArchive(ctx, missing, platform, pw)) }()
 	step.Done(fmt.Sprintf("%d streamed with the deploy", len(missing)))
-	return pr, nil, nil
+	return scopedShipment{Payload: pr}, nil
 }
 
 // scopedRollback is `yoho rollback` through the Gate.

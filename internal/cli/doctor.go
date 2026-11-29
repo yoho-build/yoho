@@ -1034,7 +1034,10 @@ func checkDoctorTransport(ctx context.Context, a *app, h plan.NamedHost, pusshOK
 		return []doctorFinding{{Check: "transport", Severity: severityError, Subject: h.Name, Message: err.Error(), Hint: "set transport.mode: auto or load, or builder.engine: docker"}}
 	}
 	if engine == build.EngineContainer {
-		return []doctorFinding{{Check: "transport", Severity: severityInfo, Subject: h.Name, Message: "transport: archive load (Apple container)"}}
+		if a.cfg.Transport.Mode == transport.MethodLoad {
+			return []doctorFinding{{Check: "transport", Severity: severityInfo, Subject: h.Name, Message: "transport: full archive (Apple container; configured transport.mode: load)", Hint: "set transport.mode: auto for layer-aware pull over SSH tunnel"}}
+		}
+		return []doctorFinding{{Check: "transport", Severity: severityInfo, Subject: h.Name, Message: "transport: layer-aware pull over SSH tunnel (Apple container)"}}
 	}
 	mode := a.cfg.Transport.Mode
 	if mode == "" {

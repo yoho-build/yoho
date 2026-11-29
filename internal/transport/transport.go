@@ -35,6 +35,7 @@ import (
 const (
 	MethodSkip     = "skip"
 	MethodPussh    = "pussh"
+	MethodLayers   = "layers"
 	MethodLoad     = "load"
 	MethodRegistry = "registry"
 	// MethodDirect: streamed from the remote Builder to the Server
@@ -262,9 +263,7 @@ func (p *pusher) pushHost(ctx context.Context, h remote.Host) (string, int64, er
 	}
 	mode := p.o.Mode
 	if p.o.Engine == EngineContainer {
-		p.report(h, Fallback("container"))
-		n, err := p.loadContainer(ctx, h, imgs)
-		return MethodLoad, n, err
+		return p.pushContainer(ctx, h, imgs)
 	}
 	var errs []error
 

@@ -234,3 +234,70 @@ func TestDialNotDialer(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestSSHForwardRemote(t *testing.T) {
+	var calls [][]string
+	var fwdErr error
+	allocOut := "41234\n"
+	s, err := NewSSH("srv", "yoho@203.0.113.10", false, SSHOptions{
+		Exec: func(_ context.Context, argv []string, _ io.Reader, out, errW io.Writer) error {
+			calls = append(calls, append([]string(nil), argv...))
+			joined := strings.Join(argv, " ")
+			switch {
+			case strings.Contains(joined, "-O check"):
+				return nil
+			case strings.Contains(joined, "-O forward"):
+				if fwdErr != nil {
+					io.WriteString(errW, "remote port forwarding failed")
+					return fwdErr
+				}
+				io.WriteString(out, allocOut)
+				return nil
+			case strings.Contains(joined, "-O cancel"):
+				return nil
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, cancel, err := s.ForwardRemote(context.Background(), "127.0.0.1:54321")
+	if err != nil || port != 41234 {
+		t.Fatalf("port=%d err=%v", port, err)
+	}
+	// Idempotent cancel calls -O cancel exactly once.
+	cancel()
+	cancel()
+	cancels := 0
+	for _, c := range calls {
+		if strings.Contains(strings.Join(c, " "), "-O cancel -R 127.0.0.1:41234:127.0.0.1:54321") {
+			cancels++
+		}
+	}
+	if cancels != 1 {
+		t.Fatalf("expected 1 cancel call, got %d (%v)", cancels, calls)
+	}
+
+	// Non-loopback or invalid address rejected before running ssh.
+	if _, _, err := s.ForwardRemote(context.Background(), "0.0.0.0:80"); err == nil {
+		t.Fatal("non-loopback address accepted")
+	}
+
+	// Forwarding error propagated.
+	fwdErr = errors.New("exit 255")
+	if _, _, err := s.ForwardRemote(context.Background(), "127.0.0.1:54321"); err == nil || !strings.Contains(err.Error(), "remote port forwarding failed") {
+		t.Fatalf("expected forward error, got %v", err)
+	}
+}
+
+func TestLocalForwardRemote(t *testing.T) {
+	port, cancel, err := (&Local{}).ForwardRemote(context.Background(), "127.0.0.1:45678")
+	if err != nil || port != 45678 {
+		t.Fatalf("port=%d err=%v", port, err)
+	}
+	cancel()
+	if _, _, err := (&Local{}).ForwardRemote(context.Background(), "10.0.0.1:80"); err == nil {
+		t.Fatal("non-loopback accepted on Local")
+	}
+}

@@ -42,8 +42,9 @@ Yoho does not promise blanket zero downtime for every container in an App:
 
 With the default `transport.mode: auto`, Yoho ships images over SSH without requiring a container registry:
 
-- **Layer-diff push (`docker pussh`)** is used only when both the local `docker pussh` plugin and the Server's containerd image store are present.
-- **Full archive (`docker save | docker load`)** is the automatic fallback whenever either requirement is missing. `builder.direct` remote builds and Apple `container` builds always ship full archives ([Builds & image transport](builds.md)).
+- **Layer-diff push (`docker pussh`)** is used for local Docker builds when both the local `docker pussh` plugin and the Server's containerd image store are present.
+- **Layer-aware pull (`layers`)** is used for Apple `container` builds over an SSH reverse tunnel (works on both containerd and classic Docker stores as a non-root deploy user) and for Gate (`access: scoped`) uploads when the Server uses the containerd image store with an updated Gate (reusing only layers owned by that App Destination).
+- **Full archive (`docker save | docker load`)** is the automatic fallback whenever those prerequisites are missing, and is still used by `builder.direct` remote builds ([Builds & image transport](builds.md)).
 
 ### What the Gate enforces — and what it does not
 

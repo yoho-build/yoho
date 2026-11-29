@@ -59,7 +59,7 @@ for mode in $BENCH_MODES; do
   if [ "$(uname -s)" != Darwin ] || ! command -v container >/dev/null 2>&1 || ! container system status >/dev/null 2>&1; then
    printf '%s,-,-,-,-,SKIP: Apple container unavailable\n' "$mode" >> "$BENCH_OUTPUT/results.csv"; continue
   fi
-  engine=container;;
+  engine=container; transport=auto;;
  direct)
   if [ -z "${BENCH_BUILDER:-}" ]; then
    printf '%s,-,-,-,-,SKIP: BENCH_BUILDER unset\n' "$mode" >> "$BENCH_OUTPUT/results.csv"; continue
@@ -69,7 +69,7 @@ for mode in $BENCH_MODES; do
   if [ -z "${BENCH_GATE_SSH:-}" ]; then
    printf '%s,-,-,-,-,SKIP: BENCH_GATE_SSH unset\n' "$mode" >> "$BENCH_OUTPUT/results.csv"; continue
   fi
-  access=scoped; target=$BENCH_GATE_SSH;;
+  access=scoped; target=$BENCH_GATE_SSH; transport=auto;;
  *) echo "Unknown benchmark mode: $mode" >&2; exit 1;;
  esac
  cat > "$work/yoho.json" <<CONFIG

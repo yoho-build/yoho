@@ -43,6 +43,9 @@ type Options struct {
 	// RolloutWorker is set on the detached process that finishes a deploy
 	// or rollback after the Member's SSH session is gone.
 	RolloutWorker bool
+	// BlobStore provides read-only containerd content store access for
+	// layer-aware uploads. Default: containerdBlobStore{}.
+	BlobStore BlobStore
 }
 
 // DefaultRequestTimeout is how long the Gate waits for a request line.
@@ -81,6 +84,7 @@ func init() {
 		VerbDash:     dashVerb,
 		VerbReleases: releasesVerb,
 		verbImages:   imagesVerb,
+		VerbBlobs:    blobsVerb,
 		VerbDeploy:   deployVerb,
 		VerbPlan:     planVerb,
 		VerbRollback: rollbackVerb,
