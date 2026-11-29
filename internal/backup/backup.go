@@ -647,7 +647,8 @@ func parseDeployedVolumes(compiled []byte) (*deployedVolumes, error) {
 
 // readDeployedVolumes reads the Server's verified current/compose.yaml.
 // Returns nil (label lookup only) when no compose file exists yet, and a
-// value carrying unread when the file exists but is unsafe or unparsable.
+// value carrying unread when the file exists but is unsafe, unreadable or
+// unparsable.
 func readDeployedVolumes(ctx context.Context, h remote.Host, app, dest string) (*deployedVolumes, error) {
 	appDir := release.AppDir(app, dest)
 	current := path.Join(appDir, "current")
@@ -666,7 +667,9 @@ func readDeployedVolumes(ctx context.Context, h remote.Host, app, dest string) (
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, err
+		// Present but unreadable (for example root-owned 0600): like an
+		// unsafe file, never trusted, only reported if labels find nothing.
+		return &deployedVolumes{unread: fmt.Errorf("read %s: %w", path.Join(current, "compose.yaml"), err)}, nil
 	}
 	d, err := parseDeployedVolumes(b)
 	if err != nil {
@@ -685,7 +688,16 @@ func (d *deployedVolumes) volumeName(ctx context.Context, h remote.Host, project
 			if !d.mounts[svc][key] {
 				return "", fmt.Errorf("external volume %s (%s) is not mounted by Service %s in the deployed Release; refusing to use it", key, ext, svc)
 			}
-			return volumeName(ctx, h, project, key, runtime, map[string]string{key: ext})
+			name, err := volumeName(ctx, h, project, key, runtime, map[string]string{key: ext})
+			if err != nil {
+				return "", err
+			}
+			// current/ can lag the runtime: a failed deploy may have replaced
+			// the Service without the mount. Only the live runtime proves use.
+			if err := liveServiceMounts(ctx, h, project, svc, runtime, name); err != nil {
+				return "", fmt.Errorf("external volume %s (%s): %w", key, name, err)
+			}
+			return name, nil
 		}
 	}
 	name, err := volumeName(ctx, h, project, key, runtime, nil)
@@ -693,6 +705,40 @@ func (d *deployedVolumes) volumeName(ctx context.Context, h remote.Host, project
 		return "", fmt.Errorf("%w; the deployed compose file could not be checked for external volumes: %w", err, d.unread)
 	}
 	return name, err
+}
+
+// liveServiceMounts proves from the runtime that Service svc of project
+// mounts Docker volume name: every Compose container of the Service (running
+// or stopped), or the Swarm Service spec. No container or spec is no proof.
+func liveServiceMounts(ctx context.Context, h remote.Host, project, svc, runtime, name string) error {
+	var script string
+	if runtime == "swarm" {
+		script = "set -eu\nwant=" + remote.Quote(name) + "\n" +
+			"m=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Type \"volume\"}}{{.Source}} {{end}}{{end}}' " + remote.Quote(project+"_"+svc) + " 2>/dev/null) || { echo none; exit 0; }\n" +
+			"case \" $m \" in *\" $want \"*) echo ok;; *) echo missing " + remote.Quote(project+"_"+svc) + ";; esac\n"
+	} else {
+		script = "set -eu\nwant=" + remote.Quote(name) + "\n" +
+			"ids=$(docker ps -aq --no-trunc --filter " + remote.Quote("label=com.docker.compose.project="+project) + " --filter " + remote.Quote("label=com.docker.compose.service="+svc) + ")\n" +
+			"[ -n \"$ids\" ] || { echo none; exit 0; }\n" +
+			"for c in $ids; do\n" +
+			"  m=$(docker inspect -f '{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}' \"$c\")\n" +
+			"  case \" $m \" in *\" $want \"*) ;; *) echo \"missing $c\"; exit 0;; esac\n" +
+			"done\necho ok\n"
+	}
+	out, err := h.Output(ctx, remote.Cmd{Script: script})
+	if err != nil {
+		return fmt.Errorf("check which containers of Service %s mount it: %w", svc, err)
+	}
+	switch f := strings.Fields(out); {
+	case len(f) == 1 && f[0] == "ok":
+		return nil
+	case len(f) >= 1 && f[0] == "none":
+		return fmt.Errorf("Service %s has no container or Service spec to prove it uses this volume; refusing (deploy the App first)", svc)
+	case len(f) >= 2 && f[0] == "missing":
+		return fmt.Errorf("Service %s (%s) does not mount it on the Server, though the deployed Release does; a failed deploy may have replaced it; refusing (deploy again first)", svc, f[1])
+	default:
+		return fmt.Errorf("check which containers of Service %s mount it: unexpected output %q", svc, strings.TrimSpace(out))
+	}
 }
 
 // volumeName resolves a compose volume key to the Docker volume name.

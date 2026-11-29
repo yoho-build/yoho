@@ -1300,6 +1300,8 @@ func TestRunExternalVolume(t *testing.T) {
 			switch {
 			case isCurrentProbe(s):
 				return "present\n", nil
+			case isLiveMountProbe(s):
+				return "ok\n", nil
 			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
 				return "legacy_blobs\n", nil
 			case strings.Contains(s, "docker volume ls -q --filter"):
@@ -1365,6 +1367,8 @@ func TestRestoreExternalVolume(t *testing.T) {
 			switch {
 			case isCurrentProbe(s):
 				return "present\n", nil
+			case isLiveMountProbe(s):
+				return "ok\n", nil
 			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
 				return "legacy_blobs\n", nil
 			case strings.Contains(s, "docker volume ls -q --filter"):
@@ -1388,6 +1392,11 @@ func TestRestoreExternalVolume(t *testing.T) {
 	if !strings.Contains(h.scripts(), "'legacy_blobs:/data'") {
 		t.Fatalf("restore did not target legacy_blobs:\n%s", h.scripts())
 	}
+}
+
+// isLiveMountProbe matches liveServiceMounts' runtime check.
+func isLiveMountProbe(s string) bool {
+	return strings.Contains(s, "label=com.docker.compose.service=") && strings.Contains(s, "echo ok")
 }
 
 // isCurrentProbe matches readDeployedVolumes' existence probe of current/.
@@ -1429,6 +1438,11 @@ services:
 // compose file (nil: none), probe the current/ existence answer, unsafe makes
 // the current/ path check fail, labelVolume "" makes label lookup find nothing.
 func restoreOneVolume(t *testing.T, key string, compose []byte, probe string, unsafe bool, labelVolume string) (*fakeHost, error) {
+	return restoreOneVolumeLive(t, key, compose, probe, unsafe, labelVolume, "ok\n")
+}
+
+// restoreOneVolumeLive is restoreOneVolume with the runtime mount answer.
+func restoreOneVolumeLive(t *testing.T, key string, compose []byte, probe string, unsafe bool, labelVolume, live string) (*fakeHost, error) {
 	t.Helper()
 	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
 	data := "/var/lib/yoho/backups/shop/production/restore-20261126T120000Z/data"
@@ -1446,6 +1460,8 @@ func restoreOneVolume(t *testing.T, key string, compose []byte, probe string, un
 			switch {
 			case isCurrentProbe(s):
 				return probe, nil
+			case isLiveMountProbe(s):
+				return live, nil
 			case unsafe && strings.Contains(s, "yoho_owner '"+release.AppDir("shop", "production")+"/current'"):
 				return "", errors.New("unsafe Backup path: " + release.AppDir("shop", "production") + "/current")
 			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
@@ -1515,5 +1531,80 @@ func TestRestoreUnsafeDeployedCompose(t *testing.T) {
 	}
 	if strings.Contains(h.scripts(), "legacy_blobs") {
 		t.Fatalf("trusted an unsafe compose file:\n%s", h.scripts())
+	}
+}
+
+func TestRestoreExternalVolumeNeedsLiveMount(t *testing.T) {
+	for name, live := range map[string]string{
+		"no container":              "none\n",
+		"replaced by failed deploy": "missing cidnew\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, err := restoreOneVolumeLive(t, "blobs", extComposeFile("db", "legacy_blobs"), "present\n", false, "", live)
+			if err == nil || !strings.Contains(err.Error(), "refusing") {
+				t.Fatalf("restore without live mount proof not refused: %v", err)
+			}
+			if strings.Contains(h.scripts(), "legacy_blobs:/data") {
+				t.Fatalf("restore touched unproven volume:\n%s", h.scripts())
+			}
+		})
+	}
+}
+
+func TestRestoreUnreadableDeployedComposeUsesLabels(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	h := &fakeHost{respond: func(ctx context.Context, s string) (string, error) {
+		if isCurrentProbe(s) {
+			return "present\n", nil
+		}
+		if strings.HasPrefix(s, "docker volume ls") {
+			return "yoho-shop-production_pgdata", nil
+		}
+		return "", nil
+	}}
+	d, err := readDeployedVolumes(context.Background(), &unreadableHost{fakeHost: h, path: composeFile}, "shop", "production")
+	if err != nil || d == nil || d.unread == nil {
+		t.Fatalf("unreadable compose: d=%+v err=%v", d, err)
+	}
+	if name, err := d.volumeName(context.Background(), h, "yoho-shop-production", "db", "pgdata", "compose"); err != nil || name != "yoho-shop-production_pgdata" {
+		t.Fatalf("label lookup with unreadable compose: %q %v", name, err)
+	}
+}
+
+// unreadableHost fails ReadFile of path with a permission error.
+type unreadableHost struct {
+	*fakeHost
+	path string
+}
+
+func (u *unreadableHost) ReadFile(ctx context.Context, p string, sudo bool) ([]byte, error) {
+	if p == u.path {
+		return nil, os.ErrPermission
+	}
+	return u.fakeHost.ReadFile(ctx, p, sudo)
+}
+
+// TestLiveServiceMountsScript runs the Compose check against a fake docker.
+func TestLiveServiceMountsScript(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ids, mounts string
+		want        string
+	}{
+		"mounted":   {"c1 c2", "legacy_blobs other", ""},
+		"replaced":  {"c1", "other", "does not mount it"},
+		"no object": {"", "", "no container"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			fake := "#!/bin/sh\ncase \"$1\" in ps) echo " + remote.Quote(tc.ids) + " | tr ' ' '\\n' | sed '/^$/d';; inspect) echo " + remote.Quote(tc.mounts) + ";; esac\n"
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			err := liveServiceMounts(context.Background(), &remote.Local{}, "yoho-shop-production", "db", "compose", "legacy_blobs")
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

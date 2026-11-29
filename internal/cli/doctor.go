@@ -540,46 +540,53 @@ func checkDoctorBackups(ctx context.Context, a *app, h plan.NamedHost, maxAge ti
 // rootCheckLabel names doctor's path refusals ("unsafe Yoho root path: ...").
 const rootCheckLabel = "Yoho root"
 
-// checkDoctorRootOwnership runs the same safepath checks Backups, audit logs
-// and operation records run (symlinks resolved, every ancestor checked) on the
-// Yoho directories they read and write, and reports the first that would be
-// refused.
+// checkDoctorRootOwnership runs the safepath checks that Backups, audit logs
+// and operation records run, on the same paths in the same role: yoho_path
+// on the paths they create (missing components skipped, existing parents
+// checked as ancestors, so a root-owned <root> symlink is accepted the same
+// way) and yoho_private on the directories they require private. It reports
+// the first refusal, telling owner problems from mode and link problems.
 func checkDoctorRootOwnership(ctx context.Context, a *app, h plan.NamedHost) []doctorFinding {
 	root := release.Root
-	appDir := release.AppDir(a.cfg.App, a.destName)
-	checks := [][2]string{
-		{"yoho_path", root},
-		{"yoho_path", path.Join(root, "apps")},
-		{"yoho_path", path.Join(root, "audit")},
-		{"yoho_path", path.Join(root, "backups")},
-	}
+	var checks [][2]string
 	if a.cfg.App != "" && a.destName != "" {
-		checks = append(checks,
-			[2]string{"yoho_path", path.Join(root, "apps", a.cfg.App)},
-			[2]string{"yoho_private", appDir},
-			[2]string{"yoho_path", path.Join(appDir, "operations")},
-			[2]string{"yoho_path", audit.Dir(a.cfg.App)},
-			[2]string{"yoho_path", release.BackupDir(a.cfg.App, a.destName)},
-		)
+		appDir := release.AppDir(a.cfg.App, a.destName)
+		backupDir := release.BackupDir(a.cfg.App, a.destName)
+		checks = [][2]string{
+			{"yoho_path", audit.Dir(a.cfg.App)},            // audit.Append: yoho_make
+			{"yoho_path", path.Join(appDir, "operations")}, // operation records: yoho_make
+			{"yoho_private", appDir},                       // Backups: safeCurrentFile
+			{"yoho_path", backupDir},                       // Backup staging: yoho_make
+			{"yoho_private", backupDir},                    // then yoho_private
+		}
+	} else {
+		checks = [][2]string{{"yoho_path", path.Join(root, "audit")}, {"yoho_path", path.Join(root, "apps")}}
 	}
 	var b strings.Builder
 	if a.cfg.App != "" && a.destName != "" {
 		b.WriteString(safepath.AppLink(a.cfg.App, a.destName))
 	}
 	b.WriteString(safepath.Script(rootCheckLabel))
-	// Each check runs in a subshell so a refusal (exit 1) is reported, not fatal.
+	// Each check runs in a subshell so a refusal (exit 1) is reported, not
+	// fatal. yoho_private needs an existing directory; yoho_path does not.
 	b.WriteString(`yoho_check() {
- if [ -e "$2" ] || [ -L "$2" ]; then
-  if ! yoho_e=$( ("$1" "$2") 2>&1 ); then
-   yoho_b=$(printf '%s\n' "$yoho_e" | sed -n 's/^unsafe ` + rootCheckLabel + ` path: //p' | tail -n 1)
-   [ -n "$yoho_b" ] || yoho_b=$2
-   yoho_o=$(ls -ldL "$yoho_b" 2>/dev/null | awk '{print $3}')
-   printf 'mismatch\t%s\t%s\t%s\n' "$(id -un 2>/dev/null || id -u)" "${yoho_o:-unknown}" "$yoho_b"
-   exit 0
-  fi
+ if [ "$1" = yoho_private ] && [ ! -e "$2" ] && [ ! -L "$2" ]; then return 0; fi
+ if yoho_e=$( ("$1" "$2") 2>&1 ); then return 0; fi
+ yoho_b=$(printf '%s\n' "$yoho_e" | sed -n 's/^unsafe ` + rootCheckLabel + ` path: //p' | tail -n 1)
+ [ -n "$yoho_b" ] || yoho_b=$2
+ yoho_u=$(id -u)
+ if [ -L "$yoho_b" ]; then yoho_k=link
+ elif [ "$1" = yoho_private ] && [ "$yoho_b" = "$2" ] && [ -z "$(find "$yoho_b" -prune -user "$yoho_u" -print 2>/dev/null)" ]; then yoho_k=owner-private
+ elif [ -z "$(find "$yoho_b" -prune \( -user 0 -o -user "$yoho_u" \) -print 2>/dev/null)" ]; then yoho_k=owner
+ elif [ "$1" = yoho_private ] && [ "$yoho_b" = "$2" ]; then yoho_k=mode-private
+ else yoho_k=mode
  fi
+ yoho_l=$(ls -ld "$yoho_b" 2>/dev/null || true)
+ printf 'mismatch\t%s\t%s\t%s\t%s\t%s\n' "$(id -un 2>/dev/null || echo "$yoho_u")" "$(printf '%s' "$yoho_l" | awk '{print $3}')" "$yoho_b" "$yoho_k" "$(printf '%s' "$yoho_l" | awk '{print $1}')" "$(cd -P "$yoho_root" 2>/dev/null && pwd -P || echo "$yoho_root")"
+ exit 0
 }
 `)
+	b.WriteString("yoho_root=" + remote.Quote(root) + "\n")
 	for _, c := range checks {
 		b.WriteString("yoho_check " + c[0] + " " + remote.Quote(c[1]) + "\n")
 	}
@@ -592,24 +599,41 @@ func checkDoctorRootOwnership(ctx context.Context, a *app, h plan.NamedHost) []d
 		return nil
 	}
 	parts := strings.Split(line, "\t")
-	cur, owner, bad := "unknown", "unknown", root
-	if len(parts) >= 2 && parts[1] != "" {
-		cur = parts[1]
+	field := func(i int, def string) string {
+		if len(parts) > i && parts[i] != "" {
+			return parts[i]
+		}
+		return def
 	}
-	if len(parts) >= 3 && parts[2] != "" {
-		owner = parts[2]
-	}
-	if len(parts) >= 4 && parts[3] != "" {
-		bad = parts[3]
-	}
+	p := rootProblem{cur: field(1, "unknown"), owner: field(2, "unknown"), path: field(3, root), kind: field(4, "owner"), mode: field(5, "unknown"), realRoot: field(6, root)}
 	return []doctorFinding{{
 		Check:    "root",
 		Severity: severityError,
 		Subject:  h.Name,
-		Message: fmt.Sprintf("%s (owner %s) fails the path check for SSH user %s; Backups, audit logs, and operation records refuse directories not owned by root or the SSH user, group- or other-writable, or reached through a link they do not trust",
-			bad, owner, cur),
-		Hint: rootOwnershipHint(h.Name, h.Server.SSH, cur, owner, bad, setupUserOf(a.cfg)),
+		Message:  p.message(),
+		Hint:     rootOwnershipHint(h.Name, h.Server.SSH, p, setupUserOf(a.cfg)),
 	}}
+}
+
+// rootProblem is one refused Yoho path: kind is owner, owner-private (must
+// be the SSH user), mode, mode-private (must be 0700) or link.
+// realRoot is <root> with symlinks resolved: chown -R targets it, never a link.
+type rootProblem struct{ cur, owner, path, kind, mode, realRoot string }
+
+func (p rootProblem) message() string {
+	const who = "Backups, audit logs, and operation records refuse it"
+	switch p.kind {
+	case "link":
+		return fmt.Sprintf("%s is a symlink (owner %s) Yoho does not trust for SSH user %s: only root-owned links are followed above Yoho paths; %s", p.path, p.owner, p.cur, who)
+	case "mode":
+		return fmt.Sprintf("%s is group- or other-writable (%s); %s", p.path, p.mode, who)
+	case "mode-private":
+		return fmt.Sprintf("%s must be private (0700) but is %s; %s", p.path, p.mode, who)
+	case "owner-private":
+		return fmt.Sprintf("%s is owned by %s, but SSH connects as %s and this directory must be owned by the SSH user; %s", p.path, p.owner, p.cur, who)
+	default:
+		return fmt.Sprintf("%s is owned by %s, but SSH connects as %s (must be root or the SSH user); %s", p.path, p.owner, p.cur, who)
+	}
 }
 
 // setupUserOf is setup.user with its default.
@@ -620,10 +644,12 @@ func setupUserOf(cfg *config.Config) string {
 	return cfg.Setup.User
 }
 
-// rootOwnershipHint never suggests handing <root> to a user other than
+// rootOwnershipHint never suggests handing a path to a user other than
 // setup.user: Scheduled Jobs run as setup.user, so a tree chowned to root
 // (because SSH connected as root) breaks them and deploys as setup.user.
-func rootOwnershipHint(server, sshTarget, cur, owner, bad, setupUser string) string {
+// Mode problems get chmod, link problems no chown -R through the link, and
+// paths outside <root> no recursive fix at all.
+func rootOwnershipHint(server, sshTarget string, p rootProblem, setupUser string) string {
 	root := release.Root
 	target := func(user string) string {
 		if _, host, port, err := remote.ParseTarget(sshTarget); err == nil && host != "" {
@@ -631,12 +657,30 @@ func rootOwnershipHint(server, sshTarget, cur, owner, bad, setupUser string) str
 		}
 		return user + "@<host>"
 	}
-	fix := fmt.Sprintf("if files under %s belong to another user, run `sudo chown -R %s %s` (or re-run `yoho setup`)", root, setupUser, root)
-	if cur != setupUser {
-		return fmt.Sprintf("connect as setup.user: set servers.%s.ssh to %s; %s. Do not chown %s to %s: Scheduled Jobs and deploys run as %s",
-			server, target(setupUser), fix, root, cur, setupUser)
+	inRoot := p.path == root || strings.HasPrefix(p.path, root+"/")
+	switch p.kind {
+	case "mode":
+		return fmt.Sprintf("run `sudo chmod go-w %s`", p.path)
+	case "mode-private":
+		return fmt.Sprintf("run `sudo chmod 0700 %s`", p.path)
+	case "link":
+		return fmt.Sprintf("make %s a root-owned link (`sudo chown -h root %s`) whose target passes the same checks, or replace it with the real directory; never change ownership recursively through the link", p.path, p.path)
 	}
-	return fmt.Sprintf("%s is owned by %s, not setup.user %s: %s", bad, owner, setupUser, fix)
+	connect := ""
+	if p.cur != setupUser {
+		connect = fmt.Sprintf("connect as setup.user: set servers.%s.ssh to %s. Do not chown Yoho directories to %s: Scheduled Jobs and deploys run as %s. ", server, target(setupUser), p.cur, setupUser)
+	}
+	if !inRoot {
+		return connect + fmt.Sprintf("%s is outside %s: make it owned by root (not group- or other-writable)", p.path, root)
+	}
+	if p.owner == setupUser {
+		return strings.TrimSpace(connect)
+	}
+	realRoot := p.realRoot
+	if realRoot == "" {
+		realRoot = root
+	}
+	return connect + fmt.Sprintf("%s is owned by %s, not setup.user %s: run `sudo chown -R %s %s` (or re-run `yoho setup`)", p.path, p.owner, setupUser, setupUser, realRoot)
 }
 
 func checkDoctorDrill(ctx context.Context, a *app, h plan.NamedHost, now time.Time) doctorFinding {

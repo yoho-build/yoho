@@ -320,6 +320,9 @@ volumes:
 		if strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'") {
 			return "legacy_blobs\n", nil
 		}
+		if isLiveMountProbe(s) {
+			return "ok\n", nil
+		}
 		if strings.Contains(s, "docker ps -aq --filter 'volume=legacy_blobs'") {
 			return "cid123\n", nil
 		}
