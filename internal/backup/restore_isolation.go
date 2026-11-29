@@ -259,7 +259,8 @@ func snapshotRestoreState(ctx context.Context, h remote.Host, project, app, dest
 		localNode, localHostname = parts[0], parts[1]
 	}
 	for _, svc := range temporary {
-		objects := s.service(svc)
+		// One-offs are never the dump/post_restore target or its proof.
+		objects := regularObjects(s.service(svc))
 		if len(objects) != 1 || (runtime == "swarm" && *objects[0].Replicas > 1) {
 			return nil, fmt.Errorf("restore isolation: dump/post_restore Service %s must have exactly one deployed container or at most one Swarm replica", svc)
 		}
@@ -430,6 +431,11 @@ func checkRestoreVolumeUsers(ctx context.Context, h remote.Host, volume, project
 				}
 				if strings.Contains(mount.Source, "{{") {
 					return fmt.Errorf("restore isolation: cannot verify templated volume source of Service %s", o.ID)
+				}
+				if mount.Source == volume && runtime != "swarm" {
+					// Compose isolation never scales Swarm Services to zero, and
+					// docker ps sees only local tasks: any spec is a live user.
+					return fmt.Errorf("restore isolation: volume %s is mounted by Swarm Service %s, which a Compose restore cannot stop; refusing to change shared data (if it is a stale stack left from a runtime switch, remove it with `docker stack rm`)", volume, o.ID)
 				}
 				if mount.Source == volume && (o.Labels["com.docker.stack.namespace"] != project || o.Labels["yoho.app"] != app || o.Labels["yoho.destination"] != dest) {
 					return fmt.Errorf("restore isolation: volume %s is mounted by foreign Swarm Service %s; refusing to change shared data", volume, o.ID)

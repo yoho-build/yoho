@@ -1662,7 +1662,7 @@ func TestComposeRestoreChecksSwarmSpecs(t *testing.T) {
 		state string
 		want  string
 	}{
-		"manager with foreign spec": {"active|true", "foreign Swarm Service other_web"},
+		"manager with foreign spec": {"active|true", "Swarm Service other_web, which a Compose restore cannot stop"},
 		"worker":                    {"active|false", "cannot be checked"},
 		"no swarm":                  {"inactive|false", ""},
 	} {
@@ -1696,5 +1696,29 @@ func TestRegularObjectsDropsOneOffs(t *testing.T) {
 	}
 	if got := regularObjects(objs[:1]); len(got) != 0 {
 		t.Fatalf("one-off counted as deployed: %+v", got)
+	}
+}
+
+func TestComposeRestoreRefusesSameLabelSwarmSpec(t *testing.T) {
+	// A stale stack of this same App (runtime switch) is still a live user.
+	spec := `{"ID":"yoho-shop-production_db","Labels":{"yoho.app":"shop","yoho.destination":"production","com.docker.stack.namespace":"yoho-shop-production"},"Mounts":[{"Type":"volume","Source":"legacy_blobs"}]}`
+	h := &fakeHost{respond: func(_ context.Context, s string) (string, error) {
+		switch {
+		case strings.Contains(s, "docker info -f"):
+			return "active|true", nil
+		case strings.Contains(s, "docker service ls -q"):
+			return "sid1", nil
+		case strings.Contains(s, "docker service inspect"):
+			return spec, nil
+		}
+		return "", nil
+	}}
+	err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "compose")
+	if err == nil || !strings.Contains(err.Error(), "docker stack rm") {
+		t.Fatalf("same-label Swarm spec not refused: %v", err)
+	}
+	// The Swarm runtime still accepts its own stack's Service.
+	if err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "swarm"); err != nil {
+		t.Fatalf("swarm runtime refused its own Service: %v", err)
 	}
 }
