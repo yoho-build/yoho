@@ -73,6 +73,11 @@ type HelloResult struct {
 	Rollouts bool `json:"rollouts,omitempty"`
 	// Plan: the Gate serves the plan verb; older Gates leave it false.
 	Plan bool `json:"plan,omitempty"`
+	// LayerUpload: the Gate serves the blobs verb and deploy.partial_archive.
+	LayerUpload bool `json:"layer_upload,omitempty"`
+	// LayerUploadUnavailable gives a short machine code ("store" or "ctr")
+	// when a newer Gate cannot accept partial layer uploads.
+	LayerUploadUnavailable string `json:"layer_upload_unavailable,omitempty"`
 }
 
 func hello(ctx context.Context, c *call) (any, error) {
@@ -87,6 +92,11 @@ func hello(ctx context.Context, c *call) (any, error) {
 	}
 	if p, err := build.ServerPlatform(ctx, c.host); err == nil {
 		res.Platform = p
+	}
+	if ok, why := c.blobStore().Available(ctx, c.host); ok {
+		res.LayerUpload = true
+	} else {
+		res.LayerUploadUnavailable = why
 	}
 	return res, nil
 }
@@ -367,6 +377,9 @@ type DeployArgs struct {
 	Built []string `json:"built"`
 	// An image archive (docker save, gzipped) follows the request line.
 	Archive bool `json:"archive,omitempty"`
+	// A partial OCI layout archive (metadata + missing layers, gzipped)
+	// follows the request line; omitted layers are reused from owned images.
+	PartialArchive bool `json:"partial_archive,omitempty"`
 	// Built images to pull from the Registry instead.
 	Pull []string `json:"pull,omitempty"`
 	// Performer as the CLI sees it (user@host), recorded next to the Member.
@@ -383,8 +396,11 @@ func deployVerb(ctx context.Context, c *call) (_ any, err error) {
 	if err := c.args(&a); err != nil {
 		return nil, err
 	}
-	c.audit["version"], c.audit["built"], c.audit["archive"] = a.Version, a.Built, a.Archive
+	c.audit["version"], c.audit["built"], c.audit["archive"], c.audit["partial_archive"] = a.Version, a.Built, a.Archive, a.PartialArchive
 	c.audit["compose_sha256"] = deploy.SHA256Hex([]byte(a.Compose))
+	if a.Archive && a.PartialArchive {
+		return nil, invalid("archive and partial_archive cannot both be set")
+	}
 	if !versionRe.MatchString(a.Version) {
 		return nil, invalid(fmt.Sprintf("invalid version %q", a.Version))
 	}
@@ -429,6 +445,10 @@ func deployVerb(ctx context.Context, c *call) (_ any, err error) {
 	}
 	if a.Archive {
 		if err := c.loadArchive(ctx, s.Limits, allowed); err != nil {
+			return nil, err
+		}
+	} else if a.PartialArchive {
+		if err := c.loadPartialArchive(ctx, s, allowed); err != nil {
 			return nil, err
 		}
 	}

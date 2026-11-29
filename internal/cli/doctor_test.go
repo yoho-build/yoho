@@ -830,8 +830,12 @@ func TestDoctorContainerTransportAndLocalPussh(t *testing.T) {
 			if len(fs) != 1 {
 				t.Fatal(fs)
 			}
-			if mode == "auto" || mode == "load" {
-				if fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "archive load (Apple container)") || strings.Contains(fs[0].Hint, "pussh") {
+			if mode == "auto" {
+				if fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "layer-aware pull over SSH tunnel (Apple container)") || strings.Contains(fs[0].Hint, "pussh") {
+					t.Fatal(fs)
+				}
+			} else if mode == "load" {
+				if fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "full archive (Apple container; configured transport.mode: load)") || !strings.Contains(fs[0].Hint, "transport.mode: auto") || strings.Contains(fs[0].Hint, "pussh") {
 					t.Fatal(fs)
 				}
 			} else if fs[0].Severity != severityError || !strings.Contains(fs[0].Message, "needs images in the local Docker") {
@@ -955,7 +959,7 @@ func TestDoctorAutoEngineOnAppleSilicon(t *testing.T) {
 		return "", nil
 	}}
 	fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, true)
-	if len(fs) != 1 || fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "archive load (Apple container)") {
+	if len(fs) != 1 || fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "layer-aware pull over SSH tunnel (Apple container)") {
 		t.Fatalf("auto engine: %+v", fs)
 	}
 }

@@ -12,7 +12,11 @@ import (
 )
 
 func TestFallback(t *testing.T) {
-	for _, reason := range []string{"plugin", "target", "probe", "store", "pussh", "load", "container", "gate"} {
+	for _, reason := range []string{
+		"plugin", "target", "probe", "store", "pussh", "load",
+		"container", "container-forward", "container-pull",
+		"gate", "gate-store", "gate-ctr", "gate-old", "gate-oci",
+	} {
 		t.Run(reason, func(t *testing.T) {
 			d := Fallback(reason)
 			mode := MethodLoad
@@ -154,10 +158,22 @@ func TestPreviewExplicitContainerModes(t *testing.T) {
 				if err == nil || pushErr == nil || err.Error() != pushErr.Error() {
 					t.Fatalf("preview=%v push=%v", err, pushErr)
 				}
+			} else if mode == MethodLoad {
+				if err != nil || choices["s"].Mode != MethodLoad || choices["s"].Reason != "explicit transport" {
+					t.Fatalf("%+v %v", choices, err)
+				}
 			} else if err != nil || choices["s"] != Fallback("container") {
 				t.Fatalf("%+v %v", choices, err)
 			}
 		})
+	}
+	fh := &forwardHost{fakeHost: &fakeHost{name: "s"}}
+	choices, err := Preview(context.Background(), PushOptions{
+		Hosts: []remote.Host{fh}, Images: []string{"x:1"}, Mode: "auto", Engine: EngineContainer,
+		Exec: func(context.Context, Command) error { t.Fatal("executed during preview"); return nil },
+	})
+	if err != nil || choices["s"].Mode != MethodLayers {
+		t.Fatalf("expected MethodLayers preview for ReverseForwarder, got %+v %v", choices, err)
 	}
 }
 

@@ -427,6 +427,7 @@ func (c *call) startRollout(verb, version, id string, args any) (string, error) 
 	switch a := args.(type) {
 	case DeployArgs:
 		a.Archive = false
+		a.PartialArchive = false
 		a.Attach = false
 		args = a
 	case RollbackArgs:

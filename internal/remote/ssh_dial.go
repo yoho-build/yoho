@@ -117,6 +117,55 @@ func (s *SSH) ensureMaster(ctx context.Context) error {
 	return s.Run(ctx, Cmd{Script: "true"})
 }
 
+// ForwardRemote opens a dynamic loopback reverse forward on the Server through
+// the ControlMaster (`ssh -O forward -R 127.0.0.1:0:<localAddr>`) and returns
+// the allocated remote port plus an idempotent cancel function.
+func (s *SSH) ForwardRemote(ctx context.Context, localAddr string) (int, func(), error) {
+	host, portStr, err := net.SplitHostPort(localAddr)
+	if err != nil {
+		return 0, nil, fmt.Errorf("reverse forward %q on Server %s: want host:port", localAddr, s.name)
+	}
+	if host != "127.0.0.1" {
+		return 0, nil, fmt.Errorf("reverse forward %q on Server %s: 127.0.0.1 loopback address required", localAddr, s.name)
+	}
+	if lp, perr := strconv.Atoi(portStr); perr != nil || lp <= 0 || lp > 65535 {
+		return 0, nil, fmt.Errorf("reverse forward %q on Server %s: invalid port", localAddr, s.name)
+	}
+	if err := s.ensureMaster(ctx); err != nil {
+		return 0, nil, err
+	}
+	spec := "127.0.0.1:0:" + localAddr
+	argv := append(s.SSHArgs(), "-O", "forward", "-R", spec, "--", s.Destination())
+	var stdout, stderr bytes.Buffer
+	if err := s.opts.Exec(ctx, argv, nil, &stdout, &stderr); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return 0, nil, fmt.Errorf("reverse forward on Server %s: %w: %s", s.name, err, msg)
+		}
+		return 0, nil, fmt.Errorf("reverse forward on Server %s: %w", s.name, err)
+	}
+	raw := strings.TrimSpace(stdout.String())
+	if i := strings.IndexByte(raw, '\n'); i >= 0 {
+		raw = strings.TrimSpace(raw[:i])
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, nil, fmt.Errorf("reverse forward on Server %s: unexpected allocated port %q", s.name, raw)
+	}
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			cctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			// The mux master matches the original request (listen port 0),
+			// not the allocated port.
+			cargv := append(s.SSHArgs(), "-O", "cancel", "-R", spec, "--", s.Destination())
+			_ = s.opts.Exec(cctx, cargv, nil, io.Discard, io.Discard)
+		})
+	}
+	return port, cancel, nil
+}
+
 // ForwardError is the Server failing to open a forwarded connection: nothing
 // listens on Addr, or sshd forbids forwarding. It wraps ssh's ExitError.
 type ForwardError struct {

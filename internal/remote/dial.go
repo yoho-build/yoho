@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 )
 
 // Dialer is a Host that can open network connections from the Server, e.g.
@@ -16,9 +17,18 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// ReverseForwarder opens a loopback reverse port forward on the Server
+// (127.0.0.1:<port> on the Server -> localAddr on the operator's machine) and
+// returns the allocated remote port and an idempotent cancel function.
+type ReverseForwarder interface {
+	ForwardRemote(ctx context.Context, localAddr string) (port int, cancel func(), err error)
+}
+
 var (
-	_ Dialer = (*SSH)(nil)
-	_ Dialer = (*Local)(nil)
+	_ Dialer           = (*SSH)(nil)
+	_ Dialer           = (*Local)(nil)
+	_ ReverseForwarder = (*SSH)(nil)
+	_ ReverseForwarder = (*Local)(nil)
 )
 
 // Dial opens a connection to addr from Server h. It fails when h cannot dial
@@ -35,4 +45,21 @@ func Dial(ctx context.Context, h Host, network, addr string) (net.Conn, error) {
 func (l *Local) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, network, addr)
+}
+
+// ForwardRemote implements ReverseForwarder: Local is the Server, so a local
+// loopback listener is already reachable on the same port.
+func (l *Local) ForwardRemote(_ context.Context, localAddr string) (int, func(), error) {
+	host, portStr, err := net.SplitHostPort(localAddr)
+	if err != nil {
+		return 0, nil, fmt.Errorf("reverse forward %q on %s: %w", localAddr, l.Name(), err)
+	}
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return 0, nil, fmt.Errorf("reverse forward %q on %s: loopback address required", localAddr, l.Name())
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, nil, fmt.Errorf("reverse forward %q on %s: invalid port", localAddr, l.Name())
+	}
+	return port, func() {}, nil
 }
