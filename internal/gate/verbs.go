@@ -88,7 +88,7 @@ func hello(ctx context.Context, c *call) (any, error) {
 	res := HelloResult{
 		Protocol: remote.GateProtocol, Version: c.o.Version, Member: c.o.Member,
 		App: c.req.App, Destination: c.req.Destination, Verbs: members.Members[c.o.Member].Verbs,
-		Apps: grantsOf(c.o.Member), Rollouts: true, Plan: true,
+		Apps: grantsOf(c.o.Member, c.o.Tailscale), Rollouts: true, Plan: true,
 	}
 	if p, err := build.ServerPlatform(ctx, c.host); err == nil {
 		res.Platform = p

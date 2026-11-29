@@ -1,0 +1,349 @@
+package gate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yoho-build/yoho/internal/release"
+	"github.com/yoho-build/yoho/internal/remote"
+)
+
+func TestTailnetAddr(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"100.64.0.1":         true,
+		"100.101.102.103":    true,
+		"100.127.255.254":    true,
+		"100.63.255.255":     false,
+		"100.128.0.1":        false,
+		"203.0.113.9":        false,
+		"10.0.0.1":           false,
+		"127.0.0.1":          false,
+		"fd7a:115c:a1e0::1":  true,
+		"fd7a:115c:a1e1::1":  false,
+		"::ffff:100.64.0.5":  true,
+		"2001:db8::1":        false,
+		"::ffff:203.0.113.9": false,
+	} {
+		if got := TailnetAddr(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("%s: got %v", addr, got)
+		}
+	}
+}
+
+func TestPeerAddr(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	a, err := PeerAddr(env(map[string]string{"SSH_CONNECTION": "100.64.1.2 51234 100.64.0.1 22"}))
+	if err != nil || a.String() != "100.64.1.2" {
+		t.Fatalf("got %v %v", a, err)
+	}
+	a, err = PeerAddr(env(map[string]string{"SSH_CLIENT": "fd7a:115c:a1e0::9 51234 22"}))
+	if err != nil || a.String() != "fd7a:115c:a1e0::9" {
+		t.Fatalf("SSH_CLIENT: got %v %v", a, err)
+	}
+	if _, err := PeerAddr(env(nil)); err == nil {
+		t.Fatal("no env: want error")
+	}
+	if _, err := PeerAddr(env(map[string]string{"SSH_CONNECTION": "not-an-ip 1 2 3"})); err == nil {
+		t.Fatal("bad address: want error")
+	}
+}
+
+func TestParseWhois(t *testing.T) {
+	id, err := ParseWhois([]byte(`{"Node":{"ID":123,"StableID":"nAbc","Name":"laptop.tail1234.ts.net.","Tags":null},"UserProfile":{"ID":7,"LoginName":"alice@example.com","DisplayName":"Alice"}}`))
+	if err != nil || id.Login != "alice@example.com" || id.Node != "laptop.tail1234.ts.net" || id.NodeID != "nAbc" || len(id.Tags) != 0 {
+		t.Fatalf("user node: %+v %v", id, err)
+	}
+	id, err = ParseWhois([]byte(`{"Node":{"ID":9,"Name":"gh-runner.tail1234.ts.net.","Tags":["tag:yoho-ci"]},"UserProfile":{"LoginName":"tagged-devices"}}`))
+	if err != nil || id.Login != "" || id.NodeID != "9" || len(id.Tags) != 1 || id.Tags[0] != "tag:yoho-ci" {
+		t.Fatalf("tagged node: %+v %v", id, err)
+	}
+	for name, in := range map[string]string{
+		"not json": "nope",
+		"no node":  `{"UserProfile":{"LoginName":"alice@example.com"}}`,
+		"nobody":   `{"Node":{"ID":1,"Name":"x"}}`,
+	} {
+		if _, err := ParseWhois([]byte(in)); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+func TestSelectorValidation(t *testing.T) {
+	for _, ok := range []string{"alice@example.com", "octocat@github", "a.b+c@sub.example.org"} {
+		if err := ValidTailscaleLogin(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "alice", "alice @example.com", "-x@y z", "a@b;id"} {
+		if ValidTailscaleLogin(bad) == nil {
+			t.Errorf("%q: want error", bad)
+		}
+	}
+	if ValidTailscaleTag("tag:yoho-ci") != nil || ValidTailscaleTag("yoho-ci") == nil || ValidTailscaleTag("tag:") == nil || ValidTailscaleTag("tag:a b") == nil {
+		t.Fatal("tag validation")
+	}
+	if _, err := ParseMembers([]byte("members:\n  ci: {verbs: [deploy], tailscale_tag: ci}\n")); err == nil {
+		t.Fatal("ParseMembers accepted a bad tag")
+	}
+	if _, err := ParseMembers([]byte("members:\n  alice: {verbs: [deploy], tailscale: alice}\n")); err == nil {
+		t.Fatal("ParseMembers accepted a bad login")
+	}
+}
+
+func TestMembersMarshalKeepsSelectors(t *testing.T) {
+	m := &Members{Members: map[string]Member{
+		"alice": {Verbs: []string{"logs", "deploy", "logs"}, Tailscale: "alice@example.com"},
+		"ci":    {Verbs: []string{"deploy"}, TailscaleTag: "tag:yoho-ci"},
+		"bob":   {Verbs: []string{"ps"}},
+	}}
+	b, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), "tailscale"); n != 2 {
+		t.Fatalf("empty selectors rendered:\n%s", b)
+	}
+	got, err := ParseMembers(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := got.Members["alice"]; a.Tailscale != "alice@example.com" || strings.Join(a.Verbs, ",") != "deploy,logs" {
+		t.Fatalf("alice: %+v", a)
+	}
+	if c := got.Members["ci"]; c.TailscaleTag != "tag:yoho-ci" || strings.Join(c.Selectors(), ",") != "tag:yoho-ci" {
+		t.Fatalf("ci: %+v", c)
+	}
+	if len(got.Members["bob"].Selectors()) != 0 {
+		t.Fatalf("bob: %+v", got.Members["bob"])
+	}
+}
+
+func TestMatchTailscale(t *testing.T) {
+	m := &Members{Members: map[string]Member{
+		"alice": {Verbs: []string{"deploy"}, Tailscale: "alice@example.com"},
+		"ci":    {Verbs: []string{"deploy"}, TailscaleTag: "tag:yoho-ci"},
+		"ci2":   {Verbs: []string{"deploy"}, TailscaleTag: "tag:other"},
+		"bob":   {Verbs: []string{"ps"}},
+	}}
+	cases := []struct {
+		name string
+		id   TailscaleIdentity
+		want string
+		err  string
+	}{
+		{"user", TailscaleIdentity{Login: "alice@example.com", Node: "laptop"}, "alice", ""},
+		{"user case-insensitive", TailscaleIdentity{Login: "Alice@Example.com"}, "alice", ""},
+		{"tag", TailscaleIdentity{Node: "runner", Tags: []string{"tag:yoho-ci"}}, "ci", ""},
+		{"tagged node ignores login", TailscaleIdentity{Login: "alice@example.com", Tags: []string{"tag:unknown"}}, "", "is not a Member"},
+		{"none", TailscaleIdentity{Login: "mallory@example.com"}, "", "is not a Member"},
+		{"ambiguous", TailscaleIdentity{Tags: []string{"tag:yoho-ci", "tag:other"}}, "", "matches several Members (ci, ci2)"},
+	}
+	for _, tc := range cases {
+		got, err := m.MatchTailscale(&tc.id)
+		if tc.err != "" {
+			var ge *remote.GateError
+			if !errors.As(err, &ge) || ge.Code != "denied" || !strings.Contains(ge.Message, tc.err) {
+				t.Errorf("%s: got %q, %v", tc.name, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %q, %v", tc.name, got, err)
+		}
+	}
+}
+
+const tsMembers = "members:\n" +
+	"  alice: {verbs: [deploy, logs, releases, ps], tailscale: alice@example.com}\n" +
+	"  ci: {verbs: [deploy], tailscale_tag: tag:yoho-ci}\n" +
+	"  ci-copy: {verbs: [ps], tailscale_tag: tag:dup}\n" +
+	"  ci-dup: {verbs: [ps], tailscale_tag: tag:dup}\n"
+
+// serveTailscale runs one request through Serve as the Gate shell would.
+func serveTailscale(t *testing.T, o Options, verb string) (int, remote.GateFrame) {
+	t.Helper()
+	line, err := remote.EncodeGateRequest("shop", "production", verb, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	o.In, o.Out, o.Version = bytes.NewReader(line), &out, "test"
+	if o.HostFor == nil {
+		o.HostFor = func(string) (remote.Host, error) { return &fakeHost{}, nil }
+	}
+	code := Serve(context.Background(), o)
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var f remote.GateFrame
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &f); err != nil {
+		t.Fatalf("frame %q: %v", out.String(), err)
+	}
+	return code, f
+}
+
+func tsEnv(addr string) func(string) string {
+	return func(k string) string {
+		if k == "SSH_CONNECTION" {
+			return addr + " 51234 100.64.0.1 22"
+		}
+		return ""
+	}
+}
+
+func TestServeTailscale(t *testing.T) {
+	setup(t, tsMembers)
+	os.MkdirAll(release.AppDir("shop", "production"), 0o700)
+	whoisCalls := 0
+	identities := map[string]*TailscaleIdentity{
+		"100.64.1.1": {Login: "alice@example.com", Node: "laptop.tail.ts.net", NodeID: "nA"},
+		"100.64.1.2": {Login: "tagged-devices", Node: "runner.tail.ts.net", NodeID: "nB", Tags: []string{"tag:yoho-ci"}},
+		"100.64.1.3": {Login: "mallory@example.com", Node: "evil", NodeID: "nC"},
+		"100.64.1.4": {Node: "dup", NodeID: "nD", Tags: []string{"tag:dup"}},
+	}
+	whois := func(_ context.Context, a netip.Addr) (*TailscaleIdentity, error) {
+		whoisCalls++
+		if id, ok := identities[a.String()]; ok {
+			return id, nil
+		}
+		return nil, errors.New("no match for IP")
+	}
+	base := Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois}
+
+	// A tailnet user selected by login.
+	o := base
+	o.Getenv = tsEnv("100.64.1.1")
+	code, f := serveTailscale(t, o, VerbHello)
+	if code != 0 || f.Error != nil {
+		t.Fatalf("alice: code %d %+v", code, f.Error)
+	}
+	var hello HelloResult
+	json.Unmarshal(f.Result, &hello)
+	if hello.Member != "alice" || len(hello.Apps) != 1 || hello.Apps[0].App != "shop" {
+		t.Fatalf("hello %+v", hello)
+	}
+	e := lastAudit(t)
+	if e.Member != "alice" || e.Via != "tailscale" || e.Key != "" || e.Client != "100.64.1.1" || e.Tailscale == nil ||
+		e.Tailscale.Login != "alice@example.com" || e.Tailscale.Node != "laptop.tail.ts.net" || e.Tailscale.NodeID != "nA" || e.Exit != 0 {
+		t.Fatalf("audit %+v %+v", e, e.Tailscale)
+	}
+	// The raw line keeps the existing fields and adds the tailscale ones.
+	b, _ := os.ReadFile(AuditPath("shop", "production"))
+	if !strings.Contains(string(b), `"via":"tailscale","tailscale":{"login":"alice@example.com","node":"laptop.tail.ts.net","node_id":"nA"}`) {
+		t.Fatalf("audit line: %s", b)
+	}
+
+	// A CI node selected by tag; its verbs still apply.
+	o.Getenv = tsEnv("100.64.1.2")
+	if code, f = serveTailscale(t, o, VerbHello); code != 0 {
+		t.Fatalf("ci: %+v", f.Error)
+	}
+	if e = lastAudit(t); e.Member != "ci" || strings.Join(e.Tailscale.Tags, ",") != "tag:yoho-ci" {
+		t.Fatalf("ci audit %+v", e)
+	}
+	if code, f = serveTailscale(t, o, VerbPS); code != ExitDenied || !strings.Contains(f.Error.Message, "ci may not ps") {
+		t.Fatalf("ci ps: code %d %+v", code, f.Error)
+	}
+
+	refused := func(name, addr, want string, wantWhois bool) {
+		t.Helper()
+		before := whoisCalls
+		o := base
+		o.Getenv = tsEnv(addr)
+		code, f := serveTailscale(t, o, VerbHello)
+		if code != ExitDenied || f.Error == nil || f.Error.Code != "denied" || !strings.Contains(f.Error.Message, want) {
+			t.Errorf("%s: code %d %+v", name, code, f.Error)
+		}
+		if called := whoisCalls > before; called != wantWhois {
+			t.Errorf("%s: whois called %v", name, called)
+		}
+		if e := lastAudit(t); e.Exit != ExitDenied || e.Member != "" || e.Via != "" && e.Tailscale == nil {
+			t.Errorf("%s: audit %+v", name, e)
+		}
+	}
+	// A spoofed or public source address never reaches whois.
+	refused("public address", "203.0.113.9", "did not come from the tailnet", false)
+	refused("private address", "10.0.0.5", "did not come from the tailnet", false)
+	// tailscaled cannot vouch for it: fail closed.
+	refused("whois failure", "100.64.9.9", "cannot identify 100.64.9.9", true)
+	refused("unknown identity", "100.64.1.3", "is not a Member here", true)
+	refused("ambiguous identity", "100.64.1.4", "matches several Members", true)
+	if e := lastAudit(t); e.Tailscale == nil || e.Tailscale.NodeID != "nD" {
+		t.Fatalf("refused identity not audited: %+v", e)
+	}
+
+	// No client address at all.
+	o = base
+	o.Getenv = func(string) string { return "" }
+	if code, f = serveTailscale(t, o, VerbHello); code != ExitDenied || !strings.Contains(f.Error.Message, "no client address") {
+		t.Fatalf("no address: %d %+v", code, f.Error)
+	}
+}
+
+func TestServeTailscaleWhoisTimeout(t *testing.T) {
+	setup(t, tsMembers)
+	o := Options{Network: NetworkTailscale, Via: ViaTailscale, Getenv: tsEnv("100.64.1.1"), WhoisTimeout: 20 * time.Millisecond,
+		Whois: func(ctx context.Context, _ netip.Addr) (*TailscaleIdentity, error) {
+			<-ctx.Done()
+			return nil, errors.New("tailscale whois timed out")
+		}}
+	code, f := serveTailscale(t, o, VerbHello)
+	if code != ExitDenied || !strings.Contains(f.Error.Message, "timed out") {
+		t.Fatalf("code %d %+v", code, f.Error)
+	}
+}
+
+func TestServeNetworkMismatch(t *testing.T) {
+	setup(t, tsMembers)
+	os.MkdirAll(release.AppDir("shop", "production"), 0o700)
+	whois := func(context.Context, netip.Addr) (*TailscaleIdentity, error) {
+		return &TailscaleIdentity{Login: "alice@example.com"}, nil
+	}
+	// The Gate shell on a public Gate.
+	code, f := serveTailscale(t, Options{Network: NetworkPublic, Via: ViaTailscale, Whois: whois, Getenv: tsEnv("100.64.1.1")}, VerbHello)
+	if code != ExitDenied || !strings.Contains(f.Error.Message, "does not accept Tailscale SSH") {
+		t.Fatalf("public: %d %+v", code, f.Error)
+	}
+	// A forced-command key on a tailnet Gate.
+	code, f = serveTailscale(t, Options{Network: NetworkTailscale, Member: "alice", Key: "SHA256:k", Getenv: tsEnv("203.0.113.9")}, VerbHello)
+	if code != ExitDenied || !strings.Contains(f.Error.Message, "only over Tailscale SSH") {
+		t.Fatalf("key on tailnet: %d %+v", code, f.Error)
+	}
+	// An unknown --via.
+	code, f = serveTailscale(t, Options{Network: NetworkTailscale, Via: "wireguard", Getenv: tsEnv("100.64.1.1")}, VerbHello)
+	if code == 0 || f.Error.Code != "invalid" {
+		t.Fatalf("unknown via: %d %+v", code, f.Error)
+	}
+	// The rollout worker of a tailnet Member keeps its identity in audit.
+	o := Options{Network: NetworkTailscale, Member: "alice", RolloutWorker: true, Getenv: tsEnv("100.64.1.1"),
+		Tailscale: &TailscaleIdentity{Login: "alice@example.com", NodeID: "nA"}}
+	if code, f = serveTailscale(t, o, VerbHello); code != 0 {
+		t.Fatalf("worker: %d %+v", code, f.Error)
+	}
+	if e := lastAudit(t); e.Via != "tailscale" || e.Tailscale.NodeID != "nA" {
+		t.Fatalf("worker audit %+v", e)
+	}
+}
+
+func TestServeTailscaleTraversal(t *testing.T) {
+	setup(t, tsMembers)
+	whois := func(context.Context, netip.Addr) (*TailscaleIdentity, error) {
+		return &TailscaleIdentity{Login: "alice@example.com"}, nil
+	}
+	var out bytes.Buffer
+	in := `{"protocol":1,"app":"../../etc","destination":"production","verb":"hello"}` + "\n"
+	code := Serve(context.Background(), Options{Network: NetworkTailscale, Via: ViaTailscale, Whois: whois, Getenv: tsEnv("100.64.1.1"),
+		In: strings.NewReader(in), Out: &out, HostFor: func(string) (remote.Host, error) { return &fakeHost{}, nil }})
+	if code == 0 || !strings.Contains(out.String(), "invalid App name") {
+		t.Fatalf("code %d out %s", code, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(release.Root, "gate-audit.log")); err != nil {
+		t.Fatalf("server audit: %v", err)
+	}
+}

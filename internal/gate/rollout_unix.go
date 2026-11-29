@@ -3,6 +3,7 @@
 package gate
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,7 +20,15 @@ func StartDetachedProcess(job rolloutJob) (int, error) {
 	if err != nil || exe == "" {
 		exe = os.Args[0]
 	}
-	cmd := exec.Command(exe, "gate", "--member", job.Options.Member, "--key", job.Options.Key, "--rollout", job.App+"/"+job.Dest)
+	args := []string{"gate", "--member", job.Options.Member, "--key", job.Options.Key, "--rollout", job.App + "/" + job.Dest}
+	if id := job.Options.Tailscale; id != nil {
+		b, err := json.Marshal(id)
+		if err != nil {
+			return 0, err
+		}
+		args = append(args, "--tailscale-identity", string(b))
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = []string{"PATH=" + remote.SafePath, "HOME=/root", "LANG=C"}
 	if job.Options.Getenv != nil {

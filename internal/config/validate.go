@@ -121,6 +121,16 @@ func Validate(c *Config) []error {
 		if d.GateUser != "" && !unixUserPattern.MatchString(d.GateUser) {
 			add("destinations.%s.gate_user %q must be a Unix user name", n, d.GateUser)
 		}
+		switch d.GateNetwork {
+		case "", "public", "tailscale":
+		default:
+			add("destinations.%s.gate_network %q must be public or tailscale", n, d.GateNetwork)
+		}
+		if d.GateAddress != "" {
+			if !validGateAddress(d.GateAddress) {
+				add("destinations.%s.gate_address %q must be a host or host:port, without a user", n, d.GateAddress)
+			}
+		}
 		if d.Migrate != nil {
 			errs = append(errs, validateMigrate(c, n, d)...)
 		}
@@ -768,4 +778,15 @@ func RcloneWarnings(c *Config) []string {
 		}
 	}
 	return warnings
+}
+
+var gateAddressRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$`)
+
+// validGateAddress accepts a hostname or IP address, optionally with a
+// port (an IPv6 address with a port in brackets).
+func validGateAddress(s string) bool {
+	if _, err := netip.ParseAddr(s); err == nil {
+		return true
+	}
+	return len(s) <= 255 && gateAddressRe.MatchString(s)
 }

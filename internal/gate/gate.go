@@ -46,6 +46,20 @@ type Options struct {
 	// BlobStore provides read-only containerd content store access for
 	// layer-aware uploads. Default: containerdBlobStore{}.
 	BlobStore BlobStore
+	// Network is the Gate's network from gate.json: NetworkPublic ("" too)
+	// or NetworkTailscale (ADR 0022).
+	Network string
+	// Via is ViaTailscale when the Gate shell started this run for a
+	// Tailscale SSH login: Member comes from the tailnet identity of the
+	// peer instead of a forced command.
+	Via string
+	// Whois resolves a tailnet address (default TailscaleWhois), bounded
+	// by WhoisTimeout (default DefaultWhoisTimeout).
+	Whois        WhoisFunc
+	WhoisTimeout time.Duration
+	// Tailscale is the identity of a tailnet Member, for audit lines and
+	// grants; set by the Gate itself, or passed to a rollout worker.
+	Tailscale *TailscaleIdentity
 }
 
 // DefaultRequestTimeout is how long the Gate waits for a request line.
@@ -133,8 +147,20 @@ func Serve(ctx context.Context, o Options) int {
 	if f := strings.Fields(o.Getenv("SSH_CONNECTION")); len(f) > 0 {
 		entry.Client = f[0]
 	}
+	result, err := any(nil), checkNetwork(o)
+	if err == nil && o.Via == ViaTailscale {
+		var id *TailscaleIdentity
+		id, o.Member, err = identifyTailscale(ctx, o, req)
+		o.Tailscale = id
+		entry.Member = o.Member
+	}
+	if o.Tailscale != nil {
+		entry.Via, entry.Tailscale = ViaTailscale, o.Tailscale
+	}
 	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel}
-	result, err := c.serve(ctx)
+	if err == nil {
+		result, err = c.serve(ctx)
+	}
 	code := ExitOK
 	switch {
 	case errors.Is(err, errDetached):
@@ -171,6 +197,22 @@ func Serve(ctx context.Context, o Options) int {
 		fmt.Fprintf(os.Stderr, "yoho gate: audit log: %v\n", aerr)
 	}
 	return code
+}
+
+// checkNetwork refuses a run that came in the wrong way for the Gate's
+// network: a forced command on a tailnet Gate (OpenSSH should already
+// refuse the Gate user there), or the Gate shell on a public one. A rollout
+// worker is started by the Gate itself.
+func checkNetwork(o Options) error {
+	switch {
+	case o.Via != "" && o.Via != ViaTailscale:
+		return invalid(fmt.Sprintf("unknown --via %q", o.Via))
+	case o.Via == ViaTailscale && o.Network != NetworkTailscale:
+		return denied("this Gate does not accept Tailscale SSH logins", "the operator runs `yoho access install --network tailscale`")
+	case o.Via == "" && o.Network == NetworkTailscale && !o.RolloutWorker:
+		return denied("this Gate accepts Members only over Tailscale SSH", "connect to the Server's tailnet name as the Gate user (set gate_network: tailscale)")
+	}
+	return nil
 }
 
 func (c *call) serve(ctx context.Context) (any, error) {

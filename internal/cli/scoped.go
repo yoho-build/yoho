@@ -85,15 +85,43 @@ func (a *app) gateUser() string {
 	return DefaultGateUser
 }
 
+// tailnetGate reports whether Members reach the Gate over Tailscale SSH.
+func (a *app) tailnetGate() bool { return a.dest.GateNetwork == gate.NetworkTailscale }
+
+// gateTarget is the ssh target of the Gate user: gate_address, else the
+// Server's ssh host. Tailscale SSH listens on port 22 only, so on a tailnet
+// Gate the Server's ssh port is not reused.
+func (a *app) gateTarget() (string, error) {
+	addr := a.dest.GateAddress
+	if addr == "" {
+		srv := a.cfg.Servers[a.dest.Servers[0]]
+		addr = srv.SSH
+		if a.tailnetGate() {
+			_, host, _, err := remote.ParseTarget(srv.SSH)
+			if err != nil {
+				return "", err
+			}
+			addr = host
+			if strings.Contains(host, ":") {
+				addr = "[" + host + "]"
+			}
+		}
+	}
+	return remote.WithUser(addr, a.gateUser())
+}
+
 // openGate connects to the Gate of the Destination's Server.
 func (a *app) openGate() (*remote.Gate, string, error) {
 	name := a.dest.Servers[0]
-	srv := a.cfg.Servers[name]
-	target, err := remote.WithUser(srv.SSH, a.gateUser())
+	target, err := a.gateTarget()
 	if err != nil {
 		return nil, "", err
 	}
 	o := a.sshOptions()
+	if a.tailnetGate() {
+		// Tailscale SSH is reached over the tailnet, not a Cloudflare Tunnel.
+		o.CloudflareHostname = ""
+	}
 	if gateSSHOptions != nil {
 		o = gateSSHOptions(o)
 	}
@@ -235,6 +263,10 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 
 // gateHint is the step hint when the Gate cannot be reached.
 func (a *app) gateHint(target string) string {
+	if a.tailnetGate() {
+		return "check that this machine is on the tailnet (`tailscale status`), that the tailnet policy has an ssh rule letting you log in as " +
+			a.gateUser() + " on the Server, and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); try `ssh " + target + "`"
+	}
 	h := "check that `ssh " + target + "` reaches the Gate: the operator runs `yoho access install` and `yoho access key add` with your public key"
 	if a.dest.SSH != nil {
 		h += "; you are logged in to Cloudflare Access (or TUNNEL_SERVICE_TOKEN_ID/SECRET are set in CI)"

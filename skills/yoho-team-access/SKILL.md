@@ -37,6 +37,17 @@ yoho access key add alice alice.pub -d production
 yoho access ls -d production
 ```
 
+Tailnet Gate (team on Tailscale, no keys, no public sshd for `yoho-gate`; ADR 0022, `docs/site/access-tailscale.md`):
+
+```sh
+yoho access install --network tailscale -d production   # default when the Server is logged in to a tailnet
+yoho access add alice --verbs all --tailscale alice@example.com -d production
+yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
+yoho doctor -d production                                # tailscaled, Gate shell, OpenSSH refuses yoho-gate
+```
+
+The tailnet policy needs an ssh rule `{"action": "accept", "src": [logins, "tag:yoho-ci"], "dst": ["tag:yoho-server"], "users": ["yoho-gate"]}`; install prints it. Members set `gate_network: tailscale` (and `gate_address: <server>.ts.net`). CI uses `tailscale/github-action` with an OAuth client limited to `tag:yoho-ci`. Refusals: not from the tailnet, tailscaled cannot identify the peer (fails closed), no Member or several Members match.
+
 - After `yoho secrets rotate` (or adding a secret or Proxy hostname), rerun `access secrets push` so Members pick up the new generation.
 - Rerun `access install` after upgrading Yoho; the Gate and Member CLIs must speak the same protocol.
 - Limits (ports, memory, CPU, replicas, upload size, registries pulled with the Server's login) live in `<root>/apps/<app>/<dest>/access/settings.json` under `limits`; edit as root. `secrets push` keeps them.

@@ -48,6 +48,10 @@ Releases; they get no shell, no Docker and no secret values.
   yoho access add alice --verbs all    grant verbs on this App Destination
   yoho access key add alice alice.pub  authorize alice's public key
 
+On a tailnet Gate (yoho access install --network tailscale) Members need
+no key: Tailscale SSH logs them in and their tailnet identity selects the
+Member (yoho access add alice --tailscale alice@example.com).
+
 Members set 'access: scoped' on the Destination (or YOHO_ACCESS=scoped)
 and use the usual commands.`,
 	}
@@ -113,15 +117,22 @@ func writeAccessFile(ctx context.Context, h remote.Host, p string, data []byte) 
 }
 
 func accessAddCmd(g *globals) *cobra.Command {
-	var verbs string
+	var verbs, tsLogin, tsTag string
 	c := &cobra.Command{
 		Use:   "add MEMBER",
 		Short: "Grant a Member verbs on this App Destination",
 		Long: "Grant a Member verbs on this App Destination. Verbs: " + strings.Join(gate.GrantableVerbs, ", ") +
 			`; "all" is every verb, "read" the read-only ones (releases, ps, logs, stats, dash).
-Running it again replaces the Member's verbs.`,
-		Example: "  yoho access add alice --verbs all\n  yoho access add ci --verbs deploy,releases -d staging\n  yoho access add bob --verbs read",
-		Args:    cobra.ExactArgs(1),
+Running it again replaces the Member's verbs.
+
+On a tailnet Gate (yoho access install --network tailscale) the Member's
+Tailscale identity is the credential: --tailscale LOGIN selects a person by
+their tailnet login, --tailscale-tag TAG a tagged node such as a CI runner.
+Exactly one Member may match a connection. Selectors are kept when the
+command runs again without them; pass an empty value to clear one.`,
+		Example: "  yoho access add alice --verbs all\n  yoho access add ci --verbs deploy,releases -d staging\n  yoho access add bob --verbs read\n" +
+			"  yoho access add alice --tailscale alice@example.com\n  yoho access add ci --verbs deploy,releases --tailscale-tag tag:yoho-ci",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := g.loadOperator(cmd)
 			if err != nil {
@@ -134,6 +145,16 @@ Running it again replaces the Member's verbs.`,
 			vs, err := gate.ParseVerbs(verbs)
 			if err != nil {
 				return a.fail(&hintError{err.Error(), "e.g. --verbs all, --verbs read, --verbs deploy,logs"})
+			}
+			if tsLogin != "" {
+				if err := gate.ValidTailscaleLogin(tsLogin); err != nil {
+					return a.fail(&hintError{err.Error(), "pass the login shown by `tailscale whois` or the admin console, e.g. --tailscale alice@example.com"})
+				}
+			}
+			if tsTag != "" {
+				if err := gate.ValidTailscaleTag(tsTag); err != nil {
+					return a.fail(&hintError{err.Error(), "e.g. --tailscale-tag tag:yoho-ci"})
+				}
 			}
 			ctx := cmd.Context()
 			h, err := a.accessHost(ctx)
@@ -148,7 +169,18 @@ Running it again replaces the Member's verbs.`,
 			if err != nil {
 				return a.fail(err)
 			}
-			m.Members[member] = gate.Member{Verbs: vs}
+			mem := m.Members[member]
+			mem.Verbs = vs
+			if cmd.Flags().Changed("tailscale") {
+				mem.Tailscale = tsLogin
+			}
+			if cmd.Flags().Changed("tailscale-tag") {
+				mem.TailscaleTag = tsTag
+			}
+			if err := selectorConflict(m, member, mem); err != nil {
+				return a.fail(err)
+			}
+			m.Members[member] = mem
 			b, err := m.Marshal()
 			if err != nil {
 				return a.fail(err)
@@ -156,11 +188,17 @@ Running it again replaces the Member's verbs.`,
 			if err := writeAccessFile(ctx, h, gate.MembersPath(a.cfg.App, a.destName), b); err != nil {
 				return a.fail(err)
 			}
-			a.ui.Finished(nil, fmt.Sprintf("%s may %s on %s/%s\n  next: `yoho access key add %s KEY.pub` and `yoho access secrets push`", member, strings.Join(vs, ", "), a.cfg.App, a.destName, member))
+			next := fmt.Sprintf("`yoho access key add %s KEY.pub` and `yoho access secrets push`", member)
+			if sel := mem.Selectors(); len(sel) > 0 {
+				next = "`yoho access secrets push`; " + member + " (" + strings.Join(sel, ", ") + ") connects over Tailscale SSH, allowed by the tailnet policy's ssh rule"
+			}
+			a.ui.Finished(nil, fmt.Sprintf("%s may %s on %s/%s\n  next: %s", member, strings.Join(vs, ", "), a.cfg.App, a.destName, next))
 			return nil
 		},
 	}
 	c.Flags().StringVar(&verbs, "verbs", "all", "Comma-separated verbs, all, or read")
+	c.Flags().StringVar(&tsLogin, "tailscale", "", "Tailscale login that selects this Member on a tailnet Gate (e.g. alice@example.com)")
+	c.Flags().StringVar(&tsTag, "tailscale-tag", "", "Tailscale tag that selects this Member on a tailnet Gate (e.g. tag:yoho-ci)")
 	return c
 }
 
@@ -204,8 +242,9 @@ func accessRmCmd(g *globals) *cobra.Command {
 
 func accessLsCmd(g *globals) *cobra.Command {
 	return &cobra.Command{
-		Use:   "ls",
-		Short: "List Members of this App Destination and their keys",
+		Use:     "ls",
+		Aliases: []string{"members"},
+		Short:   "List Members of this App Destination, their Tailscale selectors and keys",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.loadOperator(cmd)
 			if err != nil {
@@ -233,9 +272,13 @@ func accessLsCmd(g *globals) *cobra.Command {
 						fps = append(fps, k.Fingerprint)
 					}
 				}
-				rows = append(rows, []string{name, strings.Join(m.Members[name].Verbs, ","), strings.Join(fps, " ")})
+				sel := strings.Join(m.Members[name].Selectors(), ",")
+				if sel == "" {
+					sel = "-"
+				}
+				rows = append(rows, []string{name, strings.Join(m.Members[name].Verbs, ","), sel, strings.Join(fps, " ")})
 			}
-			a.ui.Table([]string{"MEMBER", "VERBS", "KEYS"}, rows)
+			a.ui.Table([]string{"MEMBER", "VERBS", "TAILSCALE", "KEYS"}, rows)
 			return nil
 		},
 	}
@@ -415,6 +458,12 @@ func accessKeyCmd(g *globals) *cobra.Command {
 			keys = append(keys, gateKey{Member: member, Fingerprint: fp, Blob: blob, Line: gateKeyLine(member, typ, blob, fp)})
 			if err := writeGateKeys(ctx, h, a.gateUser(), keys); err != nil {
 				return a.fail(err)
+			}
+			if b, err := h.ReadFile(ctx, GateConfigPath, true); err == nil {
+				var conf GateConfig
+				if json.Unmarshal(b, &conf) == nil && conf.Network == gate.NetworkTailscale {
+					a.ui.Warn("this Server's Gate is tailnet-only: OpenSSH refuses %s, so the key is unused until `yoho access install --network public`; select the Member with `yoho access add %s --tailscale LOGIN` instead", a.gateUser(), member)
+				}
 			}
 			srv := a.cfg.Servers[a.dest.Servers[0]]
 			target, _ := remote.WithUser(srv.SSH, a.gateUser())
@@ -625,7 +674,7 @@ func accessAuditCmd(g *globals) *cobra.Command {
 }
 
 func accessInstallCmd(g *globals) *cobra.Command {
-	var binary string
+	var binary, network string
 	c := &cobra.Command{
 		Use:   "install",
 		Short: "Set up the Gate on the Server: yoho-gate user, sudoers rule, root-owned yoho binary",
@@ -637,7 +686,19 @@ func accessInstallCmd(g *globals) *cobra.Command {
   - writes ` + sudoersPath + ` so the Gate user may run only
     '` + GateBinary + ` gate ...' as root, checked with visudo -c
   - writes ` + GateConfigPath + ` (root-owned) with the Yoho root the Gate
-    serves
+    serves and its network
+
+--network picks how Members reach the Gate (default: gate_network, else
+tailscale when ` + "`tailscale status`" + ` on the Server shows a logged-in node, else
+public):
+
+  public      OpenSSH with a restricted key per Member (yoho access key add)
+  tailscale   Tailscale SSH only: the Gate user's login shell becomes
+              ` + gateShellPath + ` (it runs only the Gate), OpenSSH refuses
+              the Gate user (` + gateSSHDConfig + `), and the Member's
+              tailnet login or tag is the credential (yoho access add
+              --tailscale / --tailscale-tag). The tailnet policy needs an ssh
+              rule with users: ["yoho-gate"]; see docs/site/access-tailscale.md.
 
 Needs root or passwordless sudo.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -645,14 +706,15 @@ Needs root or passwordless sudo.`,
 			if err != nil {
 				return err
 			}
-			return a.installGate(cmd.Context(), binary)
+			return a.installGate(cmd.Context(), binary, network)
 		},
 	}
 	c.Flags().StringVar(&binary, "binary", "", "Linux yoho binary to install (default: this version)")
+	c.Flags().StringVar(&network, "network", "", "How Members reach the Gate: public or tailscale (default: gate_network, else detected)")
 	return c
 }
 
-func (a *app) installGate(ctx context.Context, binary string) error {
+func (a *app) installGate(ctx context.Context, binary, networkFlag string) error {
 	u := a.ui
 	user := a.gateUser()
 	h, err := a.accessHost(ctx)
@@ -661,7 +723,31 @@ func (a *app) installGate(ctx context.Context, binary string) error {
 	}
 	defer h.Close()
 
-	step := u.Step(h.Name(), "Install %s", GateBinary)
+	step := u.Step(h.Name(), "Gate network")
+	var ts *tailscaleSelf
+	if networkFlag != gate.NetworkPublic && (networkFlag != "" || a.dest.GateNetwork != gate.NetworkPublic) {
+		if ts, err = tailscaleStatus(ctx, h, true); err != nil {
+			step.Fail(err, "")
+			return &silentError{err}
+		}
+	}
+	network, why, err := pickGateNetwork(networkFlag, a.dest.GateNetwork, ts)
+	if err != nil {
+		var he *hintError
+		if errors.As(err, &he) {
+			step.Fail(errors.New(he.msg), he.hint)
+		} else {
+			step.Fail(err, "")
+		}
+		return &silentError{err}
+	}
+	if network == gate.NetworkTailscale {
+		step.Done(fmt.Sprintf("tailscale (%s; node %s)", why, ts.Address()))
+	} else {
+		step.Done(fmt.Sprintf("public (%s)", why))
+	}
+
+	step = u.Step(h.Name(), "Install %s", GateBinary)
 	platform, err := build.ServerPlatform(ctx, h)
 	if err != nil {
 		step.Fail(err, "")
@@ -701,13 +787,20 @@ func (a *app) installGate(ctx context.Context, binary string) error {
 	}
 	step.Done(Version)
 
+	shell := "/bin/sh"
+	if network == gate.NetworkTailscale {
+		if err := a.installGateShell(ctx, h); err != nil {
+			return err
+		}
+		shell = gateShellPath
+	}
 	step = u.Step(h.Name(), "Gate user %s", user)
 	q := remote.Quote(user)
 	script := "set -eu\n" +
-		"id -u " + q + " >/dev/null 2>&1 || useradd -m -s /bin/sh " + q + "\n" +
+		"id -u " + q + " >/dev/null 2>&1 || useradd -m -s " + remote.Quote(shell) + " " + q + "\n" +
 		// '*' disables password login without locking the account ('!'),
 		// which OpenSSH would refuse even for keys.
-		"usermod -p '*' -s /bin/sh " + q + "\n" +
+		"usermod -p '*' -s " + remote.Quote(shell) + " " + q + "\n" +
 		"if id -nG " + q + " | tr ' ' '\\n' | grep -qx docker; then gpasswd -d " + q + " docker >/dev/null; fi\n" +
 		"home=$(getent passwd " + q + " | cut -d: -f6)\n" +
 		"chown " + q + ": \"$home\"\nchmod 0750 \"$home\"\n" +
@@ -729,8 +822,15 @@ func (a *app) installGate(ctx context.Context, binary string) error {
 		return &silentError{err}
 	}
 	step.Done()
+	if network == gate.NetworkTailscale {
+		if err := a.denyGateSSHD(ctx, h, user); err != nil {
+			return err
+		}
+	} else if err := a.allowGateSSHD(ctx, h); err != nil {
+		u.Warn("could not remove %s: %v", gateSSHDConfig, err)
+	}
 	step = u.Step(h.Name(), "Gate config %s", GateConfigPath)
-	conf, err := json.Marshal(GateConfig{Root: a.root()})
+	conf, err := json.Marshal(GateConfig{Root: a.root(), Network: network})
 	if err != nil {
 		return err
 	}
@@ -741,7 +841,11 @@ func (a *app) installGate(ctx context.Context, binary string) error {
 		step.Fail(err, "")
 		return &silentError{err}
 	}
-	step.Done(a.root())
+	step.Done(a.root() + ", network " + network)
+	if network == gate.NetworkTailscale {
+		u.Finished(nil, tailnetInstallMessage(h.Name(), user, ts))
+		return nil
+	}
 	u.Finished(nil, "Gate installed on "+h.Name()+"\n  next: `yoho access secrets push`, `yoho access add MEMBER`, `yoho access key add MEMBER KEY.pub`")
 	return nil
 }

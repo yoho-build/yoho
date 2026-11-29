@@ -69,7 +69,8 @@ func doctorCmd(g *globals) *cobra.Command {
 		Short: "Check whether a Destination is production-safe (read-only)",
 		Long: `Run a read-only health check for a Destination across config, Backups,
 restore drills, firewall, exposed ports, disk space, Proxy, pending secret
-rotations and image transport.
+rotations, image transport and the Gate (a tailnet Gate's tailscaled, Gate
+shell and OpenSSH refusal).
 
 It never resolves secrets from a password manager and never changes the
 Server, so it is safe to run from CI or a Scheduled Job.
@@ -193,6 +194,10 @@ func runDoctor(cmd *cobra.Command, g *globals, opts doctorOptions) error {
 			findings = append(findings, checkDoctorProxy(ctx, a, h, needsProxy && a.serverHasProxy(h.Name, r.Ext))...)
 		}
 		findings = append(findings, checkDoctorTransport(ctx, a, h, pusshOK)...)
+	}
+	// 8. The Gate (scoped access), on the Server Members reach.
+	if len(hosts) > 0 {
+		findings = append(findings, checkDoctorGate(ctx, a, hosts[0])...)
 	}
 
 	return emitDoctorResults(a, findings)

@@ -83,9 +83,25 @@ type Members struct {
 	Members map[string]Member `yaml:"members" json:"members"`
 }
 
-// Member is one Member's grant.
+// Member is one Member's grant, and on a tailnet Gate (ADR 0022) the
+// selectors that pick the Member from the Tailscale identity of the
+// connection: a user login for people, a tag for CI nodes.
 type Member struct {
-	Verbs []string `yaml:"verbs" json:"verbs"`
+	Verbs        []string `yaml:"verbs" json:"verbs"`
+	Tailscale    string   `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
+	TailscaleTag string   `yaml:"tailscale_tag,omitempty" json:"tailscale_tag,omitempty"`
+}
+
+// Selectors lists the Member's Tailscale selectors.
+func (mem Member) Selectors() []string {
+	var out []string
+	if mem.Tailscale != "" {
+		out = append(out, mem.Tailscale)
+	}
+	if mem.TailscaleTag != "" {
+		out = append(out, mem.TailscaleTag)
+	}
+	return out
 }
 
 // MembersPath is the Members file of an App Destination.
@@ -117,6 +133,16 @@ func ParseMembers(b []byte) (*Members, error) {
 		if err := CheckVerbs(mem.Verbs); err != nil {
 			return nil, fmt.Errorf("members.yml: %s: %w", name, err)
 		}
+		if mem.Tailscale != "" {
+			if err := ValidTailscaleLogin(mem.Tailscale); err != nil {
+				return nil, fmt.Errorf("members.yml: %s: %w", name, err)
+			}
+		}
+		if mem.TailscaleTag != "" {
+			if err := ValidTailscaleTag(mem.TailscaleTag); err != nil {
+				return nil, fmt.Errorf("members.yml: %s: %w", name, err)
+			}
+		}
 	}
 	return &m, nil
 }
@@ -126,13 +152,14 @@ func (m *Members) Marshal() ([]byte, error) {
 	for name, mem := range m.Members {
 		v := slices.Clone(mem.Verbs)
 		slices.Sort(v)
-		m.Members[name] = Member{Verbs: slices.Compact(v)}
+		mem.Verbs = slices.Compact(v)
+		m.Members[name] = mem
 	}
 	b, err := yaml.Marshal(m)
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte("# Managed by `yoho access`. Member -> verbs the Gate allows.\n"), b...), nil
+	return append([]byte("# Managed by `yoho access`. Member -> verbs the Gate allows (and Tailscale selectors).\n"), b...), nil
 }
 
 // CheckVerbs rejects verbs that cannot be granted.
@@ -197,8 +224,9 @@ type AppGrant struct {
 	Verbs       []string `json:"verbs"`
 }
 
-// grantsOf scans every App Destination under Root for member.
-func grantsOf(member string) []AppGrant {
+// grantsOf scans every App Destination under Root for member, or on a
+// tailnet Gate (id set) for the Member id selects in each.
+func grantsOf(member string, id *TailscaleIdentity) []AppGrant {
 	files, _ := filepath.Glob(filepath.Join(release.Root, "apps", "*", "*", "access", "members.yml"))
 	var out []AppGrant
 	for _, f := range files {
@@ -215,7 +243,13 @@ func grantsOf(member string) []AppGrant {
 		if err != nil {
 			continue
 		}
-		if mem, ok := m.Members[member]; ok {
+		name := member
+		if id != nil {
+			if name, err = m.MatchTailscale(id); err != nil {
+				continue
+			}
+		}
+		if mem, ok := m.Members[name]; ok {
 			out = append(out, AppGrant{App: app, Destination: dest, Verbs: mem.Verbs})
 		}
 	}

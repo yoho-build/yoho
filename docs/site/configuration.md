@@ -118,7 +118,7 @@ Yoho moves the App directory with a rename, so `app_dir` (its parent, for a new 
 5. Set `app_dir: /new/app_dir` and run `yoho plan`: it shows no `app_dir` change, because the link already points at `app_dir`.
 6. Remove `<root>/apps/<app>/<destination>.old` once everything works.
 
-### Scoped access and SSH routing (`access`, `gate_user`, `ssh`)
+### Scoped access and SSH routing (`access`, `gate_user`, `gate_network`, `gate_address`, `ssh`)
 
 ```yaml
 destinations:
@@ -126,10 +126,13 @@ destinations:
     servers: [home]
     access: scoped                                   # operator (default) | scoped
     gate_user: yoho-gate                             # default
+    gate_network: public                             # public | tailscale; default for `access install`
+    gate_address: web-1.tail1234.ts.net              # default: the host of servers.*.ssh
     ssh: {via: cloudflare, hostname: ssh.example.com}
 ```
 
 - `access: scoped` sends `deploy`, `plan`, `rollback`, `releases`, `app ps/logs/stats`, `tui` and `ui` through the Gate as the `gate_user`, and makes every other command that connects fail fast. `YOHO_ACCESS=operator|scoped` overrides it per shell. This option needs the compose runtime. See [Sharing one App with a team](team-access.md).
+- `gate_network: tailscale` means Members reach the Gate only over Tailscale SSH and their tailnet login or tag is the credential; the CLI connects to `gate_user@gate_address` on port 22 (the Server's ssh port is not reused) and ignores `ssh.via` for the Gate. It is also the default of `yoho access install --network`; unset, install picks `tailscale` when the Server is logged in to a tailnet, else `public`. `gate_address` is a host or `host:port` without a user. See [Team access over Tailscale](access-tailscale.md).
 - `ssh.via: cloudflare` reaches the Destination's only Server through a Cloudflare Tunnel `ssh://` ingress (`cloudflared access ssh --hostname …` as ssh's ProxyCommand), on the operator path and the scoped path. `hostname` must be a plain DNS name. `yoho config check` and `yoho plan` warn when that hostname would be routed by a `cloudflared` Service in the same App (a deploy that restarts the connector drops the SSH session). Gate rollouts still finish on the Server; see [Sharing one App with a team](team-access.md).
 
 ### Migration cutover (`migrate`)

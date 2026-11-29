@@ -31,6 +31,7 @@ const guide = [
   ['Compare', 'compare'],
   ['Dashboards (tui / ui)', 'dashboards'],
   ['Sharing one App with a team', 'team-access'],
+  ['Team access over Tailscale', 'access-tailscale'],
   ['Hooks & env vars', 'hooks'],
   ['CLI reference', 'cli']
 ].map(([text, slug]) => ({ text, link: `/${slug}/` }))
