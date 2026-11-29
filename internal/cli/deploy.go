@@ -739,18 +739,35 @@ func (a *app) proxyConfig() config.ProxyConfig {
 func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 	var urls []string
 	p := a.proxyConfig()
+	// kamal-proxy gives a path-prefix Service the TLS setting of the root
+	// Service of its first hostname, for all its hostnames.
+	rootTLS := map[string]bool{}
+	for _, ext := range r.Ext {
+		if ext.Proxy != nil && ext.Proxy.TLSEnabled() && ext.Proxy.ServesRootPath() {
+			for _, h := range ext.Proxy.Hosts {
+				rootTLS[strings.ToLower(h)] = true
+			}
+		}
+	}
 	for _, name := range sortedKeys(r.Ext) {
 		ext := r.Ext[name]
 		if ext.Proxy == nil {
 			continue
 		}
-		scheme := "http"
-		if ext.Proxy.TLS {
-			scheme = "https"
-		}
+		prefixes := ext.Proxy.NormalizedPathPrefixes()
 		if len(ext.Proxy.Hosts) > 0 {
+			scheme := "http"
+			if ext.Proxy.TLSEnabled() || (!ext.Proxy.ServesRootPath() && rootTLS[strings.ToLower(ext.Proxy.Hosts[0])]) {
+				scheme = "https"
+			}
 			for _, h := range ext.Proxy.Hosts {
-				urls = append(urls, scheme+"://"+h)
+				for _, pp := range prefixes {
+					if pp == "/" {
+						urls = append(urls, scheme+"://"+h)
+					} else {
+						urls = append(urls, scheme+"://"+h+pp)
+					}
+				}
 			}
 			continue
 		}
@@ -777,7 +794,13 @@ func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 		if port != 80 {
 			u += fmt.Sprintf(":%d", port)
 		}
-		urls = append(urls, u)
+		for _, pp := range prefixes {
+			if pp == "/" {
+				urls = append(urls, u)
+			} else {
+				urls = append(urls, u+pp)
+			}
+		}
 	}
 	if len(urls) == 0 {
 		return ""

@@ -1,6 +1,7 @@
 package composefile
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -238,7 +239,12 @@ func Check(r *Result, runtime string, secretKeys []string) []Finding {
 	}
 	out = append(out, undeclaredDependencies(r.Project, swarm)...)
 	if _, err := proxy.ProjectRoutes("App", "Destination", r.Project, r.Ext, runtime); err != nil {
-		add(LevelError, "", "%s; %s", err, proxy.RouteConflictHint)
+		hint := proxy.RouteConflictHint
+		var tlsErr *proxy.InheritedTLSError
+		if errors.As(err, &tlsErr) {
+			hint = proxy.InheritedTLSHint
+		}
+		add(LevelError, "", "%s; %s", err, hint)
 	}
 	return out
 }

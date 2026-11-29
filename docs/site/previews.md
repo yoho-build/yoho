@@ -28,7 +28,7 @@ Networks with fixed IPAM configuration and Services with static IPv4/IPv6
 addresses are also refused; let Docker allocate them. Disable staging workers
 and other unwanted side effects in the template's compose overlay.
 
-For several proxied Services with hosts, include `{service}` as well:
+For several proxied Services whose routes would collide on the same host and path, include `{service}` as well (Services sharing one host via disjoint `path_prefixes` work with `{name}.preview.example.com` alone):
 
 ```yaml
 previews:

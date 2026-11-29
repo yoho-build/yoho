@@ -559,3 +559,65 @@ func TestTLSStaging(t *testing.T) {
 		t.Fatal("staging without TLS accepted")
 	}
 }
+
+func TestServiceDeployOptionsPathPrefixes(t *testing.T) {
+	// Default/omitted emits neither --path-prefix nor --strip-path-prefix.
+	o, err := ServiceDeployOptions(config.ServiceProxy{Hosts: []string{"app.example.com"}, Port: 8080})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := DeployArgs("api", "a:8080", o)
+	if joined := strings.Join(args, " "); strings.Contains(joined, "--path-prefix") || strings.Contains(joined, "--strip-path-prefix") {
+		t.Fatalf("unexpected flags on default proxy: %s", joined)
+	}
+
+	// Explicit path_prefixes with strip_path_prefix: false emits repeatable --path-prefix and single-token --strip-path-prefix=false.
+	stripFalse := false
+	o, err = ServiceDeployOptions(config.ServiceProxy{
+		Hosts:           []string{"app.example.com"},
+		PathPrefixes:    []string{"/v1/", "/healthz", "/mcp"},
+		StripPathPrefix: &stripFalse,
+		Port:            8080,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{}
+	if err := Deploy(context.Background(), h, "shop-production-api", "a:8080", o); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"'--host' 'app.example.com'",
+		"'--path-prefix' '/v1'",
+		"'--path-prefix' '/healthz'",
+		"'--path-prefix' '/mcp'",
+		"'--strip-path-prefix=false'",
+	} {
+		if !strings.Contains(h.scripts[0], want) {
+			t.Errorf("missing %s in %s", want, h.scripts[0])
+		}
+	}
+
+	// Explicit strip_path_prefix: true matches kamal-proxy default and omits flag.
+	stripTrue := true
+	o, err = ServiceDeployOptions(config.ServiceProxy{
+		Hosts:           []string{"app.example.com"},
+		PathPrefixes:    []string{"/v1"},
+		StripPathPrefix: &stripTrue,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(DeployArgs("api", "a:8080", o), " "); strings.Contains(joined, "--strip-path-prefix") {
+		t.Fatalf("unexpected --strip-path-prefix for true: %s", joined)
+	}
+
+	// Direct Deploy refuses TLS on non-root path prefixes.
+	if err := Deploy(context.Background(), &fakeHost{}, "api", "a:8080", DeployOptions{
+		Hosts:        []string{"app.example.com"},
+		PathPrefixes: []string{"/v1"},
+		TLS:          true,
+	}); err == nil {
+		t.Fatal("Deploy accepted TLS without root path")
+	}
+}

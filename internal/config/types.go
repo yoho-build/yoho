@@ -477,6 +477,12 @@ type GeneratedRotate struct {
 type ServiceProxy struct {
 	// Hostnames routed to this Service. Empty: catch-all.
 	Hosts []string `json:"hosts,omitempty"`
+	// Path prefixes routed to this Service (kamal-proxy --path-prefix).
+	// Empty or omitted serves the root path "/".
+	PathPrefixes []string `json:"path_prefixes,omitempty" jsonschema:"description=Path prefixes routed to this Service (e.g. /v1, /healthz, /mcp). Empty serves the root path /"`
+	// Strip the matched path prefix before forwarding to the Service
+	// (kamal-proxy --strip-path-prefix). Omitted defaults to true.
+	StripPathPrefix *bool `json:"strip_path_prefix,omitempty" jsonschema:"description=Strip the matched path_prefix before forwarding to the Service. Default: true (matches kamal-proxy); set false to forward the full path"`
 	// Container port. Default 80.
 	Port int `json:"port,omitempty"`
 	// Health check path. Default /up.

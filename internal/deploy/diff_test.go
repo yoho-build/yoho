@@ -427,3 +427,45 @@ func TestDiffReportsSimultaneousRouteChanges(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+func TestDiffPathPrefixesAndStripPathPrefix(t *testing.T) {
+	h, _, _ := deployed(t)
+
+	// Explicit default path_prefixes ["/"] and strip_path_prefix: true produce no diff against legacy plan.
+	d := testDeploy(t, h, io.Discard)
+	stripTrue := true
+	e := d.Ext["web"]
+	e.Proxy.PathPrefixes = []string{"/"}
+	e.Proxy.StripPathPrefix = &stripTrue
+	d.Ext["web"] = e
+	cs, err := (Compose{}).Diff(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := byKey(cs)["route shop-production-web"]; ok {
+		t.Fatalf("spurious route diff on default path/strip: %+v", c)
+	}
+	if c := byKey(cs)["service web"]; c.Action != plan.ActionNoop {
+		t.Fatalf("spurious service diff on default path/strip: %+v", c)
+	}
+
+	// Changing path_prefixes and setting strip_path_prefix: false updates route and Service.
+	stripFalse := false
+	e = d.Ext["web"]
+	e.Proxy.PathPrefixes = []string{"/v1", "/mcp"}
+	e.Proxy.StripPathPrefix = &stripFalse
+	d.Ext["web"] = e
+	cs, err = (Compose{}).Diff(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := byKey(cs)["route shop-production-web"]
+	if rc.Action != plan.ActionUpdate ||
+		!strings.Contains(strings.Join(rc.Reasons, "; "), "paths / → /mcp,/v1") ||
+		!strings.Contains(strings.Join(rc.Reasons, "; "), "strip_path_prefix true → false") {
+		t.Fatalf("unexpected route diff: %+v", rc)
+	}
+	if sc := byKey(cs)["service web"]; sc.Action != plan.ActionUpdate || !strings.Contains(strings.Join(sc.Reasons, "; "), "proxy settings changed") {
+		t.Fatalf("unexpected service diff: %+v", sc)
+	}
+}

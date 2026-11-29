@@ -16,6 +16,7 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		desired, existing []string
+		desiredPaths      []string
 		paths             []string
 		same, conflict    bool
 	}{
@@ -37,9 +38,16 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 		{name: "path route coexists", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"/api"}},
 		{name: "normalized root prefix", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"///"}, conflict: true},
 		{name: "root among prefixes", desired: []string{"a.example.com"}, existing: []string{"a.example.com"}, paths: []string{"/api", "/"}, conflict: true},
+		{name: "disjoint path prefixes coexist", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1", "/mcp"}, existing: []string{"a.example.com"}, paths: []string{"/"}},
+		{name: "disjoint non-root prefixes coexist", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v2"}},
+		{name: "overlapping path prefix", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1/"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, conflict: true},
+		{name: "overlapping among multiple prefixes", desired: []string{"a.example.com"}, desiredPaths: []string{"/v2", "/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, conflict: true},
+		{name: "same-name path prefix update", desired: []string{"a.example.com"}, desiredPaths: []string{"/v1"}, existing: []string{"a.example.com"}, paths: []string{"/v1"}, same: true},
+		{name: "catchall disjoint path prefixes", desiredPaths: []string{"/v1"}, paths: []string{"/v2"}},
+		{name: "catchall overlapping path prefix", desiredPaths: []string{"/v1"}, paths: []string{"/v1"}, conflict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			desired, err := DesiredRoute("new", tc.desired)
+			desired, err := DesiredRoute("new", tc.desired, tc.desiredPaths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,10 +71,13 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 			}
 		})
 	}
-	if _, err := DesiredRoute("web", []string{`"unterminated`}); err == nil {
+	if _, err := DesiredRoute("web", []string{`"unterminated`}, nil); err == nil {
 		t.Fatal("malformed CSV accepted")
 	}
-	rt, err := DesiredRoute("web", []string{"", "a.example.com", "a.example.com"})
+	if _, err := DesiredRoute("web", nil, []string{`"unterminated`}); err == nil {
+		t.Fatal("malformed --path-prefix CSV accepted")
+	}
+	rt, err := DesiredRoute("web", []string{"", "a.example.com", "a.example.com"}, nil)
 	if err != nil || !reflect.DeepEqual(rt.Hosts, []string{"a.example.com", "a.example.com"}) {
 		t.Fatalf("empty flag/duplicate same-route host: %+v %v", rt, err)
 	}
@@ -81,7 +92,7 @@ func TestRouteConflictPinnedSemantics(t *testing.T) {
 
 func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 	for _, hosts := range [][]string{nil, {"*"}, {"app.example.com"}, {"*.example.com"}} {
-		want, err := DesiredRoute("new", hosts)
+		want, err := DesiredRoute("new", hosts, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,8 +118,8 @@ func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 		}
 	}
 	// Unlike live List, known desired literal '*' and catch-all are distinct.
-	catchall, _ := DesiredRoute("catchall", nil)
-	literal, _ := DesiredRoute("literal", []string{"*"})
+	catchall, _ := DesiredRoute("catchall", nil, nil)
+	literal, _ := DesiredRoute("literal", []string{"*"}, nil)
 	if err := CheckRouteConflicts([]Route{catchall, literal}, nil); err != nil {
 		t.Fatalf("known local hosts over-normalized: %v", err)
 	}
@@ -140,5 +151,81 @@ func TestListFailsClosedLocalShell(t *testing.T) {
 	h := &fakeHost{}
 	if _, err := List(ctx, h); !errors.Is(err, context.Canceled) || len(h.scripts) != 0 {
 		t.Fatalf("canceled query: %v %v", err, h.scripts)
+	}
+}
+
+func TestCheckInheritedTLS(t *testing.T) {
+	secure := Route{Service: "shop-production-web", Hosts: []string{"secure.example.com"}, TLS: true}
+	plainRoot := Route{Service: "shop-production-plain", Hosts: []string{"plain.example.com"}}
+	api := Route{Service: "shop-production-api", Hosts: []string{"plain.example.com", "secure.example.com"}, PathPrefixes: []string{"/v1"}}
+	var e *InheritedTLSError
+	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, nil, nil); !errors.As(err, &e) || e.Route != api.Service || e.Other != "secure.example.com" {
+		t.Fatalf("mixed TLS in one App: %v", err)
+	}
+	// On the Server, a hostname without a root route counts as no TLS.
+	if err := CheckInheritedTLS([]Route{secure, api}, nil, nil); !errors.As(err, &e) {
+		t.Fatalf("missing root route: %v", err)
+	}
+	// Another App's live root route takes part.
+	otherApp := Route{Service: "blog-production-web", Hosts: []string{"plain.example.com"}, TLS: true}
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{otherApp}, nil); err != nil {
+		t.Fatalf("both roots TLS: %v", err)
+	}
+	// A desired route replaces its own live version.
+	stale := Route{Service: "shop-production-plain", Hosts: []string{"plain.example.com"}, TLS: true}
+	if err := CheckInheritedTLS([]Route{secure, plainRoot, api}, []Route{stale}, nil); !errors.As(err, &e) {
+		t.Fatalf("replaced live route: %v", err)
+	}
+	// A route the deploy removes no longer counts.
+	oldRoot := Route{Service: "shop-production-old", Hosts: []string{"plain.example.com"}, TLS: true}
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{oldRoot}, nil); err != nil {
+		t.Fatalf("kept old root: %v", err)
+	}
+	if err := CheckInheritedTLS([]Route{secure, api}, []Route{oldRoot}, map[string]bool{"shop-production-old": true}); !errors.As(err, &e) {
+		t.Fatalf("removed old root still counted: %v", err)
+	}
+	// One hostname, or a route serving /, is fine.
+	single := Route{Service: "shop-production-api", Hosts: []string{"secure.example.com"}, PathPrefixes: []string{"/v1"}}
+	root := Route{Service: "shop-production-api", Hosts: []string{"plain.example.com", "secure.example.com"}, PathPrefixes: []string{"/", "/v1"}}
+	for _, rt := range []Route{single, root} {
+		if err := CheckInheritedTLS([]Route{secure, plainRoot, rt}, nil, nil); err != nil {
+			t.Errorf("%v: %v", rt, err)
+		}
+	}
+}
+
+func TestCheckInheritedTLSOtherAppsPathRoutes(t *testing.T) {
+	a := Route{Service: "blog-production-a", Hosts: []string{"a.example.com"}, TLS: true}
+	b := Route{Service: "blog-production-b", Hosts: []string{"b.example.com"}, TLS: true}
+	v1 := Route{Service: "blog-production-v1", Hosts: []string{"a.example.com", "b.example.com"}, PathPrefixes: []string{"/v1"}}
+	live := []Route{a, b, v1}
+	// Taking over a.example.com's root without TLS breaks blog's /v1.
+	mine := Route{Service: "shop-production-web", Hosts: []string{"a.example.com"}}
+	var e *InheritedTLSError
+	if err := CheckInheritedTLS([]Route{mine}, live, nil); !errors.As(err, &e) || e.Route != v1.Service || e.By != mine.Service {
+		t.Fatalf("other App's path route: %v", err)
+	}
+	mine.TLS = true
+	if err := CheckInheritedTLS([]Route{mine}, live, nil); err != nil {
+		t.Fatalf("same TLS: %v", err)
+	}
+	// Already mixed before this deploy: not refused.
+	b.TLS = false
+	if err := CheckInheritedTLS([]Route{mine}, []Route{a, b, v1}, nil); err != nil {
+		t.Fatalf("pre-existing mix: %v", err)
+	}
+}
+
+func TestCheckInheritedTLSOffline(t *testing.T) {
+	secure := Route{Service: "shop-production-web", Hosts: []string{"secure.example.com"}, TLS: true}
+	api := Route{Service: "shop-production-api", Hosts: []string{"other.example.com", "secure.example.com"}, PathPrefixes: []string{"/v1"}}
+	// other.example.com's root may be another App's: unknown offline.
+	if err := CheckInheritedTLSOffline([]Route{secure, api}); err != nil {
+		t.Fatalf("unknown root judged offline: %v", err)
+	}
+	plainRoot := Route{Service: "shop-production-plain", Hosts: []string{"other.example.com"}}
+	var e *InheritedTLSError
+	if err := CheckInheritedTLSOffline([]Route{secure, plainRoot, api}); !errors.As(err, &e) {
+		t.Fatalf("known mix: %v", err)
 	}
 }

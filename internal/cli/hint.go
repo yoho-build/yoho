@@ -24,6 +24,10 @@ func hintFor(err error, def string) string {
 	if errors.As(err, &conflict) {
 		return proxy.RouteConflictHint
 	}
+	var tlsErr *proxy.InheritedTLSError
+	if errors.As(err, &tlsErr) {
+		return proxy.InheritedTLSHint
+	}
 	var oe *release.OwnershipError
 	if errors.As(err, &oe) {
 		return "rename the App or Destination (names join App and Destination with '-', so another App's resources collide)"
@@ -153,10 +157,16 @@ func (a *app) rolloutHint(ctx context.Context, err error, def string) string {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		if pr := base.Ext[n].Proxy; pr != nil && slices.Contains(pr.Hosts, c.Host) {
-			return fmt.Sprintf("hostname %s comes from the base compose file (Service %s), and Destination overlays append to lists rather than replace them: in the %s overlay (e.g. compose.%s.yaml) write `hosts: !override [...]` under services.%s.x-yoho.proxy, then deploy again",
-				c.Host, n, a.destName, a.destName, n)
+		pr := base.Ext[n].Proxy
+		if pr == nil || !slices.Contains(pr.Hosts, c.Host) || !slices.Contains(pr.NormalizedPathPrefixes(), c.Path) {
+			continue
 		}
+		if c.Path != "/" {
+			return fmt.Sprintf("hostname %s at path %s comes from the base compose file (Service %s), and Destination overlays append to lists rather than replace them: in the %s overlay (e.g. compose.%s.yaml) write `hosts: !override [...]` or `path_prefixes: !override [...]` under services.%s.x-yoho.proxy, then deploy again",
+				c.Host, c.Path, n, a.destName, a.destName, n)
+		}
+		return fmt.Sprintf("hostname %s comes from the base compose file (Service %s), and Destination overlays append to lists rather than replace them: in the %s overlay (e.g. compose.%s.yaml) write `hosts: !override [...]` under services.%s.x-yoho.proxy, then deploy again",
+			c.Host, n, a.destName, a.destName, n)
 	}
 	return h
 }

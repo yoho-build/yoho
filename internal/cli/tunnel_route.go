@@ -401,7 +401,7 @@ func (r *tunnelRouter) run(ctx context.Context) error {
 		for _, h := range r.hosts {
 			start := time.Now()
 			step := a.ui.Step(h.Name, "Check %s through the Proxy", checkHost)
-			res, err := r.precheck(ctx, h, checkHost, o.checkPath)
+			res, err := r.precheck(ctx, h, checkHost, checkPath)
 			if err != nil {
 				err = fmt.Errorf("%w\nhint: %s", err, precheckHint(err))
 				return r.fail(step, fmt.Errorf("nothing was changed: %w", err))
@@ -788,14 +788,18 @@ func (r *tunnelRouter) precheck(ctx context.Context, h plan.NamedHost, host, che
 		return res, err
 	}
 	owner := a.cfg.App + "-" + a.destName + "-"
-	rt, err := proxyRouteFor(routes, owner, host)
+	rt, err := proxyRouteForPath(routes, owner, host, checkPath)
 	if err != nil {
 		return res, err
 	}
 	res.route = rt.Service
 	res.path = checkPath
 	if res.path == "" {
-		res.path, err = currentHealthPath(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner))
+		p, err := currentServiceProxy(ctx, h.Host, a.cfg.App, a.destName, strings.TrimPrefix(rt.Service, owner))
+		if err != nil {
+			return res, err
+		}
+		res.path, err = precheckPathFor(p, rt, routes, owner, host)
 		if err != nil {
 			return res, err
 		}
@@ -826,13 +830,23 @@ func precheckHint(err error) string {
 	if errors.As(err, &fe) && fe.Hint != "" {
 		return fe.Hint
 	}
+	if errors.Is(err, errNeedCheckPath) {
+		return "pass --check-path with a path this App Destination's route serves with 2xx (see `yoho proxy status`)"
+	}
+	if errors.Is(err, errPathNotRouted) {
+		return "pass a --check-path under a path prefix the Proxy routes for the hostname (see `yoho proxy status`)"
+	}
 	if errors.Is(err, errNoRoute) {
 		return "deploy the App with x-yoho.proxy.hosts listing the hostname first"
 	}
 	return "fix the route (see `yoho proxy status` and `yoho app logs`), or pass --check-path for a path that answers 2xx"
 }
 
-var errNoRoute = errors.New("no Proxy route")
+var (
+	errNoRoute       = errors.New("no Proxy route")
+	errPathNotRouted = errors.New("the Proxy routes no path prefix")
+	errNeedCheckPath = errors.New("cannot infer a check path")
+)
 
 func routeHasHost(rt proxy.Route, host string) bool {
 	for _, h := range rt.Hosts {
@@ -867,18 +881,88 @@ func catchAll(rt proxy.Route) bool {
 	return true
 }
 
+// proxyMatchPath is the path kamal-proxy matches path prefixes against for a
+// request to checkPath: without query or fragment, URL-decoded and cleaned.
+func proxyMatchPath(checkPath string) string {
+	p := checkPath
+	if u, err := url.ParseRequestURI(checkPath); err == nil {
+		p = u.Path
+	} else if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	return path.Clean("/" + p)
+}
+
+func pathPrefixMatchLen(prefix, reqPath string) int {
+	p := "/" + strings.Trim(prefix, "/")
+	if p == "/" {
+		return 1
+	}
+	if reqPath == p || strings.HasPrefix(reqPath, p+"/") {
+		return len(p)
+	}
+	return 0
+}
+
+func routePathMatchLen(rt proxy.Route, reqPath string) int {
+	ps := rt.PathPrefixes
+	if len(ps) == 0 {
+		ps = []string{"/"}
+	}
+	best := 0
+	for _, p := range ps {
+		if n := pathPrefixMatchLen(p, reqPath); n > best {
+			best = n
+		}
+	}
+	return best
+}
+
 // proxyRouteFor picks the Proxy route that serves host: a route naming the
-// host, else one whose wildcard matches it, else a catch-all. It must belong to this App Destination (owner is
-// the route name prefix).
+// host, else one whose wildcard matches it, else a catch-all. It must belong to
+// this App Destination (owner is the route name prefix).
 func proxyRouteFor(routes []proxy.Route, owner, host string) (proxy.Route, error) {
+	return proxyRouteForPath(routes, owner, host, "")
+}
+
+// proxyRouteForPath is proxyRouteFor restricted to the longest matching path
+// prefix when checkPath is non-empty. Like kamal-proxy, it picks the hostname
+// tier first (exact, wildcard, catch-all) and matches the path only within
+// that tier: a tier whose routes match no prefix of the path does not fall
+// through to the next.
+func proxyRouteForPath(routes []proxy.Route, owner, host, checkPath string) (proxy.Route, error) {
+	reqPath := ""
+	if checkPath != "" {
+		reqPath = proxyMatchPath(checkPath)
+	}
 	for _, pick := range []func(proxy.Route) bool{
 		func(rt proxy.Route) bool { return routeHasHost(rt, host) },
 		func(rt proxy.Route) bool { return routeHasWildcard(rt, host) },
 		catchAll,
 	} {
-		var ours, theirs []proxy.Route
+		var tier []proxy.Route
 		for _, rt := range routes {
-			if !pick(rt) {
+			if pick(rt) {
+				tier = append(tier, rt)
+			}
+		}
+		if len(tier) == 0 {
+			continue
+		}
+		bestLen := 0
+		if reqPath != "" {
+			for _, rt := range tier {
+				if n := routePathMatchLen(rt, reqPath); n > bestLen {
+					bestLen = n
+				}
+			}
+			if bestLen == 0 {
+				return proxy.Route{}, fmt.Errorf("%w for %s%s: the routes for %s (%s) match none of its path", errPathNotRouted, host, checkPath, host, tier[0].Service)
+			}
+		}
+		var ours, theirs []proxy.Route
+		for _, rt := range tier {
+			if reqPath != "" && routePathMatchLen(rt, reqPath) != bestLen {
 				continue
 			}
 			if strings.HasPrefix(rt.Service, owner) {
@@ -887,13 +971,11 @@ func proxyRouteFor(routes []proxy.Route, owner, host string) (proxy.Route, error
 				theirs = append(theirs, rt)
 			}
 		}
-		if len(ours) == 0 && len(theirs) > 0 {
+		if len(ours) == 0 {
 			return proxy.Route{}, fmt.Errorf("the Proxy serves %s with route %s, which is not this App Destination's", host, theirs[0].Service)
 		}
-		if len(ours) > 0 {
-			sort.SliceStable(ours, func(i, j int) bool { return rootRoute(ours[i]) && !rootRoute(ours[j]) })
-			return ours[0], nil
-		}
+		sort.SliceStable(ours, func(i, j int) bool { return rootRoute(ours[i]) && !rootRoute(ours[j]) })
+		return ours[0], nil
 	}
 	return proxy.Route{}, fmt.Errorf("%w for %s: the Proxy has no route of %s for it", errNoRoute, host, strings.TrimSuffix(owner, "-"))
 }
@@ -936,24 +1018,103 @@ func readPlanProxies(ctx context.Context, h remote.Host, app, dest, version stri
 
 // currentHealthPath is the health path of service in the current Release.
 func currentHealthPath(ctx context.Context, h remote.Host, app, dest, service string) (string, error) {
-	out, err := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(release.AppDir(app, dest), "current")) + " 2>/dev/null || true"})
-	if err != nil {
-		return "", fmt.Errorf("read current Release: %w", err)
-	}
-	ver := path.Base(strings.TrimSpace(out))
-	if ver == "" || ver == "." || ver == "/" {
-		return "", fmt.Errorf("%s/%s has no current Release on %s; deploy it first", app, dest, h.Name())
-	}
-	svcs, err := readPlanProxies(ctx, h, app, dest, ver)
+	p, err := currentServiceProxy(ctx, h, app, dest, service)
 	if err != nil {
 		return "", err
 	}
-	for _, s := range svcs {
-		if s.Name == service && s.Proxy != nil && s.Proxy.HealthPath != "" {
-			return s.Proxy.HealthPath, nil
-		}
+	if p != nil && p.HealthPath != "" {
+		return p.HealthPath, nil
 	}
 	return "/up", nil
+}
+
+func currentServiceProxy(ctx context.Context, h remote.Host, app, dest, service string) (*config.ServiceProxy, error) {
+	out, err := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(release.AppDir(app, dest), "current")) + " 2>/dev/null || true"})
+	if err != nil {
+		return nil, fmt.Errorf("read current Release: %w", err)
+	}
+	ver := path.Base(strings.TrimSpace(out))
+	if ver == "" || ver == "." || ver == "/" {
+		return nil, fmt.Errorf("%s/%s has no current Release on %s; deploy it first", app, dest, h.Name())
+	}
+	svcs, err := readPlanProxies(ctx, h, app, dest, ver)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range svcs {
+		if s.Name == service {
+			return s.Proxy, nil
+		}
+	}
+	return nil, nil
+}
+
+// precheckPathFor infers the path to probe through yoho-proxy for the
+// Service of route rt when --check-path is omitted: a request path that
+// kamal-proxy routes to rt (the Service was picked by hostname only) and that
+// reaches the Service as its health path once the winning, longest prefix is
+// stripped (strip_path_prefix, the default). Candidates are the health path
+// itself, then the health path under each of rt's prefixes in order. When
+// none qualifies, the operator must pass --check-path.
+func precheckPathFor(p *config.ServiceProxy, rt proxy.Route, routes []proxy.Route, owner, host string) (string, error) {
+	hp := "/up"
+	strip := true
+	if p != nil {
+		if p.HealthPath != "" {
+			hp = p.HealthPath
+		}
+		strip = p.StripPathPrefixEnabled()
+	}
+	if !strings.HasPrefix(hp, "/") {
+		hp = "/" + hp
+	}
+	want := proxyMatchPath(hp)
+	// The Proxy forwards the raw path; Yoho's own health check uses the
+	// cleaned one. When they differ, no inferred path is trustworthy.
+	raw := hp
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if raw != want {
+		return "", fmt.Errorf("%w: health_path %s of %s is not a clean path (the Proxy would forward %s, the health check requests %s)", errNeedCheckPath, hp, rt.Service, raw, want)
+	}
+	cands := []string{hp}
+	for _, pre := range rt.PathPrefixes {
+		if pre = "/" + strings.Trim(pre, "/"); pre != "/" {
+			cands = append(cands, pre+hp)
+		}
+	}
+	for _, c := range cands {
+		served, err := proxyRouteForPath(routes, owner, host, c)
+		if err != nil || served.Service != rt.Service {
+			continue
+		}
+		if backendPath(rt, c, strip) == want {
+			return c, nil
+		}
+	}
+	prefixes := strings.Join(rt.PathPrefixes, ", ")
+	if prefixes == "" {
+		prefixes = "/"
+	}
+	return "", fmt.Errorf("%w: no request path on %s reaches route %s with its health_path %s (path prefixes %s, strip_path_prefix %t)", errNeedCheckPath, host, rt.Service, hp, prefixes, strip)
+}
+
+// backendPath is the path the Service of rt sees for a request to reqPath:
+// kamal-proxy strips the longest matching prefix of rt when stripping is on.
+func backendPath(rt proxy.Route, reqPath string, strip bool) string {
+	m := proxyMatchPath(reqPath)
+	if !strip {
+		return m
+	}
+	n := routePathMatchLen(rt, m)
+	if n <= 1 { // the root prefix "/" strips nothing
+		return m
+	}
+	if rest := m[n:]; rest != "" {
+		return rest
+	}
+	return "/"
 }
 
 // networksScript prints, for yoho-proxy, the yoho-tunnel connectors and

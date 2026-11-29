@@ -359,3 +359,72 @@ func TestGateErrorCarriesCheckHint(t *testing.T) {
 		t.Fatalf("%+v", ge)
 	}
 }
+
+func TestPolicyProxyPathPrefixes(t *testing.T) {
+	pol := Policy{Project: project, Reserved: []string{"yoho/"}, Routes: []string{"app.example.com"}}
+	r := load(t, `
+services:
+  web:
+    image: web:v1
+    x-yoho: {proxy: {hosts: [app.example.com], port: 3000}}
+  api:
+    image: api:v1
+    x-yoho: {proxy: {hosts: [app.example.com], path_prefixes: [/v1, /healthz, /mcp], strip_path_prefix: false, port: 8080}}
+`)
+	pol.RoutePaths = RoutePaths(r.Ext)
+	if err := pol.Check(r.Project, r.Ext); err != nil {
+		t.Fatalf("valid path_prefixes rejected: %v", err)
+	}
+	rBad := load(t, `
+services:
+  api:
+    image: api:v1
+    x-yoho: {proxy: {hosts: [app.example.com], path_prefixes: [/v1], tls: true, port: 8080}}
+`)
+	if err := pol.Check(rBad.Project, rBad.Ext); err == nil || !strings.Contains(err.Error(), "root path /") {
+		t.Fatalf("expected root path TLS error, got %v", err)
+	}
+}
+
+// A scoped deploy may route only the exact path prefixes the operator's
+// compose routes on each hostname; settings without route_paths allow "/".
+func TestPolicyRoutePaths(t *testing.T) {
+	op := load(t, `
+services:
+  web: {image: x, x-yoho: {proxy: {hosts: [shop.example.com]}}}
+  api: {image: x, x-yoho: {proxy: {hosts: [Shop.example.com, api.example.com], path_prefixes: [/v1/]}}}
+  other: {image: x, x-yoho: {proxy: {hosts: [plain.example.com]}}}
+`)
+	paths := RoutePaths(op.Ext)
+	if got := strings.Join(paths["shop.example.com"], ","); got != "/,/v1" || strings.Join(paths["api.example.com"], ",") != "/v1" {
+		t.Fatalf("route paths %#v", paths)
+	}
+	if _, ok := paths["plain.example.com"]; ok {
+		t.Fatalf("root-only host recorded: %#v", paths)
+	}
+	pol := Policy{Project: project, Routes: Routes(op.Ext), RoutePaths: paths}
+	if err := pol.Check(op.Project, op.Ext); err != nil {
+		t.Fatalf("operator's own compose: %v", err)
+	}
+	for yml, want := range map[string]string{
+		// A new prefix, a deeper one under a granted prefix, and root on a
+		// path-only host are all refused.
+		"services: {a: {image: x, x-yoho: {proxy: {hosts: [plain.example.com], path_prefixes: [/login]}}}}":   "Proxy path /login on plain.example.com is not allowed",
+		"services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com], path_prefixes: [/v1/admin]}}}}": "Proxy path /v1/admin on shop.example.com",
+		"services: {a: {image: x, x-yoho: {proxy: {hosts: [api.example.com]}}}}":                              "Proxy path / on api.example.com",
+		"services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com], path_prefixes: [/, /admin]}}}}": "Proxy path /admin on shop.example.com",
+	} {
+		if err := pol.Check(load(t, yml).Project, load(t, yml).Ext); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", yml, err, want)
+		}
+	}
+	// Settings written before route_paths: root only.
+	old := Policy{Project: project, Routes: []string{"shop.example.com"}}
+	if err := old.Check(load(t, "services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com]}}}}").Project, load(t, "services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com]}}}}").Ext); err != nil {
+		t.Fatalf("old settings, root: %v", err)
+	}
+	r := load(t, "services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com], path_prefixes: [/v1]}}}}")
+	if err := old.Check(r.Project, r.Ext); err == nil || !strings.Contains(err.Error(), "Proxy path /v1") {
+		t.Fatalf("old settings, /v1: %v", err)
+	}
+}

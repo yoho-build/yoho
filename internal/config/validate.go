@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var appPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
@@ -333,14 +334,88 @@ func (p ServiceProxy) ValidateHealthCheck() error {
 	return nil
 }
 
-// Validate checks Proxy HTTP probes and custom-domain / TLS routing against
-// pinned kamal-proxy v0.10.3: --tls-on-demand-url requires --tls, forbids
-// --host, and accepts a path or an absolute http(s) URL.
+// Validate checks Proxy HTTP probes, path prefixes, and custom-domain / TLS
+// routing against pinned kamal-proxy v0.10.3: --tls-on-demand-url requires
+// --tls, forbids --host, and accepts a path or an absolute http(s) URL; --tls
+// requires serving the root path /.
 func (p ServiceProxy) Validate() error {
 	if err := p.ValidateHealthCheck(); err != nil {
 		return err
 	}
+	if err := p.ValidatePathPrefixes(); err != nil {
+		return err
+	}
 	return p.ValidateRouting()
+}
+
+// StripPathPrefixEnabled reports whether kamal-proxy strips matched path
+// prefixes before forwarding. Omitted defaults to true (matching kamal-proxy).
+func (p ServiceProxy) StripPathPrefixEnabled() bool {
+	return p.StripPathPrefix == nil || *p.StripPathPrefix
+}
+
+// NormalizedPathPrefixes returns the normalized path prefixes routed to this
+// Service, mirroring kamal-proxy v0.10.3 NormalizePathPrefixes.
+func (p ServiceProxy) NormalizedPathPrefixes() []string {
+	if len(p.PathPrefixes) == 0 {
+		return []string{"/"}
+	}
+	out := make([]string, len(p.PathPrefixes))
+	for i, pp := range p.PathPrefixes {
+		out[i] = "/" + strings.Trim(pp, "/")
+	}
+	return out
+}
+
+// TLSEnabled is the tls setting, honoring the ssl alias.
+func (p ServiceProxy) TLSEnabled() bool {
+	if p.SSL != nil {
+		return *p.SSL
+	}
+	return p.TLS
+}
+
+// ServesRootPath reports whether this Service serves the root path "/".
+func (p ServiceProxy) ServesRootPath() bool {
+	return len(p.PathPrefixes) == 0 || slices.Contains(p.NormalizedPathPrefixes(), "/")
+}
+
+// ValidatePathPrefixes checks x-yoho.proxy.path_prefixes entries against
+// kamal-proxy's --path-prefix flag syntax and URL path rules.
+func (p ServiceProxy) ValidatePathPrefixes() error {
+	seen := make(map[string]bool, len(p.PathPrefixes))
+	for _, raw := range p.PathPrefixes {
+		if raw == "" || !strings.HasPrefix(raw, "/") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q must start with /", raw)
+		}
+		if strings.HasPrefix(raw, "//") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot start with //", raw)
+		}
+		for _, r := range raw {
+			if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+				return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain whitespace or control characters", raw)
+			}
+		}
+		// kamal-proxy matches prefixes literally against the decoded request
+		// path, so a "%" would be ambiguous between encoded and literal.
+		if strings.ContainsAny(raw, ",\"?#%") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain commas, quotes, '%%', query strings, or fragments", raw)
+		}
+		if strings.Contains(strings.TrimRight(raw, "/"), "//") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain empty path segments", raw)
+		}
+		// kamal-proxy matches the cleaned request path, so a prefix with
+		// "." or ".." segments could never match.
+		if segs := strings.Split(raw, "/"); slices.Contains(segs, "..") || slices.Contains(segs, ".") {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes entry %q cannot contain '.' or '..' segments", raw)
+		}
+		norm := "/" + strings.Trim(raw, "/")
+		if seen[norm] {
+			return fmt.Errorf("x-yoho.proxy.path_prefixes has duplicate prefix %q", norm)
+		}
+		seen[norm] = true
+	}
+	return nil
 }
 
 // CustomDomainsAllow is the on-demand TLS check endpoint, or empty.
@@ -351,13 +426,16 @@ func (p ServiceProxy) CustomDomainsAllow() string {
 	return strings.TrimSpace(p.CustomDomains.Allow)
 }
 
-// ValidateRouting checks TLS hosts versus custom_domains.allow.
+// ValidateRouting checks TLS hosts versus custom_domains.allow and path_prefixes.
 func (p ServiceProxy) ValidateRouting() error {
 	if p.SSL != nil {
 		p.TLS = *p.SSL
 	}
 	if p.TLSStaging && !p.TLS {
 		return fmt.Errorf("x-yoho.proxy.tls_staging requires tls: true")
+	}
+	if p.TLS && !p.ServesRootPath() {
+		return fmt.Errorf("x-yoho.proxy.tls requires serving the root path / (kamal-proxy inherits TLS from the root-path Service for the same host; set tls: true on the root Service and omit tls on path-prefix Services)")
 	}
 	if p.CustomDomains != nil {
 		if p.CustomDomainsAllow() == "" {

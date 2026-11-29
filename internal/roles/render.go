@@ -110,6 +110,11 @@ func Render(d *plan.Deploy, dest config.Destination, server string, addresses ma
 		ext := d.Ext[name]
 		if ext.Proxy != nil {
 			pr := *ext.Proxy
+			pr.PathPrefixes = slices.Clone(pr.PathPrefixes)
+			if pr.StripPathPrefix != nil {
+				v := *pr.StripPathPrefix
+				pr.StripPathPrefix = &v
+			}
 			if pr.SSL != nil {
 				pr.TLS = *pr.SSL
 			}

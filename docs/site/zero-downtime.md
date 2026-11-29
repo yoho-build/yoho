@@ -39,6 +39,28 @@ x-yoho:
 
 The health endpoint must listen on the target's network-reachable interface, not only its loopback address. These settings do not change Docker `HEALTHCHECK`, container readiness, or restore gates. Both Compose candidates and Swarm VIP/task targets use them; Releases save them for rollback. Older Releases omit them and retain the original Proxy defaults and saved deploy/drain deadlines. Changing either field appears in `yoho plan` and is applied to the route.
 
+## Path-prefix routing
+
+Several Services can share one hostname by claiming disjoint `path_prefixes` (kamal-proxy `--path-prefix`):
+
+```yaml
+services:
+  web:
+    x-yoho:
+      proxy:
+        hosts: [app.example.com]
+        port: 3000
+  api:
+    x-yoho:
+      proxy:
+        hosts: [app.example.com]
+        path_prefixes: [/v1, /healthz, /mcp]
+        strip_path_prefix: false
+        port: 8080
+```
+
+Omitted or empty `path_prefixes` serves `/`. By default `strip_path_prefix` is `true` (matching kamal-proxy), so a request to `/v1/items` is forwarded as `/items`; set `strip_path_prefix: false` to forward the full path unchanged. When terminating TLS in the Proxy, set `tls: true` on the root-path (`/`) Service and omit `tls` on path-prefix Services for that host — kamal-proxy inherits TLS settings from the root Service on the same Server. Path prefixes and `strip_path_prefix` are diffed in `yoho plan`, checked for `(host, path)` collisions before deploy, and saved in each Release for `yoho rollback`.
+
 ## Failed deploys
 
 Before removing fresh Proxy candidates, Yoho collects best-effort diagnostics: container State and exit code/OOM, plus the last two healthcheck results and up to 20 recent log lines **only for verified fresh candidates using this deploy's secret inventory**. Retained or unverified containers (including release prerequisites and plain Services) get state/exit/OOM metadata only: rotated values from their older generations cannot be safely redacted using today's inventory. An uncertain Proxy switch still diagnoses only its verified fresh candidates, never old replicas. Batch prerequisite startup failures sample up to 8 prerequisite Services fairly under one shared 30s/8-container/32 KiB budget; samples do not identify which Service caused the batch failure. Collection has a shared 30-second deadline independent of a cancelled deploy, at most 8 containers, and a 32 KiB output cap. Per-container State JSON is capped at 16 KiB; invalid/truncated JSON is omitted, never printed raw. Logs process at most 64 KiB of input per container and retain at most 2 KiB of redacted text. Known resolved/generated secrets (including escaped, multiline and short values) are masked before output limits; incomplete secret prefixes are discarded on interrupted collection. Full inspect, Config, environment and healthcheck commands are never collected. Unavailable diagnostics do not replace the original deploy error. On rollback, arbitrary health/log text is omitted when retained secret values are unavailable for redaction.

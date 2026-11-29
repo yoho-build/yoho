@@ -719,3 +719,41 @@ func TestProxyHealthProbeSavedRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyPathPrefixesSavedRollback(t *testing.T) {
+	withRoot(t)
+	fastPolling(t)
+	h := newFake(newSim())
+	d := testDeploy(t, h, nil)
+	d.RetainReleases = 5
+	ctx := context.Background()
+	stripFalse := false
+	d.Ext["web"].Proxy.PathPrefixes = []string{"/v1", "/mcp"}
+	d.Ext["web"].Proxy.StripPathPrefix = &stripFalse
+	if _, err := (Runtime{}).Deploy(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"'--path-prefix' '/v1'", "'--path-prefix' '/mcp'", "'--strip-path-prefix=false'"} {
+		if !strings.Contains(h.all(), s) {
+			t.Fatalf("missing %s in %s", s, h.all())
+		}
+	}
+	d.Version = "v2"
+	d.Ext["web"].Proxy.PathPrefixes = []string{"/v2"}
+	d.Ext["web"].Proxy.StripPathPrefix = nil
+	if _, err := (Runtime{}).Deploy(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	h.scripts = nil
+	if _, err := (Runtime{}).Rollback(ctx, d, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"'--path-prefix' '/v1'", "'--path-prefix' '/mcp'", "'--strip-path-prefix=false'"} {
+		if !strings.Contains(h.all(), s) {
+			t.Fatalf("rollback lost %s: %s", s, h.all())
+		}
+	}
+	if strings.Contains(h.all(), "'/v2'") {
+		t.Fatalf("rollback used v2 path prefix: %s", h.all())
+	}
+}

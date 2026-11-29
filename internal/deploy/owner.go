@@ -55,10 +55,11 @@ func checkOwnership(ctx context.Context, h remote.Host, app, dest string, plans 
 	var desired []proxy.Route
 	for _, sp := range plans {
 		if sp.proxied() {
-			rt, err := proxy.DesiredRoute(RouteName(app, dest, sp.Name), sp.Proxy.Hosts)
+			rt, err := proxy.DesiredRoute(RouteName(app, dest, sp.Name), sp.Proxy.Hosts, sp.Proxy.PathPrefixes)
 			if err != nil {
 				return err
 			}
+			rt.TLS = sp.Proxy.TLSEnabled()
 			desired = append(desired, rt)
 		}
 	}
@@ -88,7 +89,21 @@ func checkOwnership(ctx context.Context, h remote.Host, app, dest string, plans 
 			return err
 		}
 	}
-	return proxy.CheckRouteConflicts(desired, routes)
+	if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	for _, rt := range desired {
+		keep[rt.Service] = true
+	}
+	gone := map[string]bool{}
+	for _, rt := range StaleRoutes(routes, app, dest, keep) {
+		gone[rt.Service] = true
+	}
+	if err := proxy.CheckInheritedTLS(desired, routes, gone); err != nil {
+		return fmt.Errorf("Server %s: %w", h.Name(), err)
+	}
+	return nil
 }
 
 // CheckRouteOwnership checks labels of existing same-name route targets.

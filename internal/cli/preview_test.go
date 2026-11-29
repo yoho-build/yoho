@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/spf13/cobra"
+	"github.com/yoho-build/yoho/internal/composefile"
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/plan"
 	"github.com/yoho-build/yoho/internal/release"
@@ -498,5 +500,46 @@ esac
 				t.Fatal("absent preview reported as removed")
 			}
 		})
+	}
+}
+
+func TestPreviewDisjointPathPrefixesShareHost(t *testing.T) {
+	stripFalse := false
+	a := &app{
+		cfg:         &config.Config{App: "shop", Previews: &config.PreviewsConfig{From: "staging", Host: "{name}.preview.example.com"}},
+		destName:    "preview-pr-1",
+		previewName: "pr-1",
+	}
+	r := &composefile.Result{
+		Project: &types.Project{},
+		Ext: map[string]config.ServiceExt{
+			"web": {Proxy: &config.ServiceProxy{Hosts: []string{"app.example.com"}, Port: 3000}},
+			"api": {Proxy: &config.ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1", "/mcp"}, StripPathPrefix: &stripFalse, Port: 8080}},
+		},
+	}
+	if err := a.preparePreviewCompose(r); err != nil {
+		t.Fatalf("disjoint path_prefixes rejected: %v", err)
+	}
+	if got := r.Ext["api"].Proxy.PathPrefixes; len(got) != 2 || got[0] != "/v1" || got[1] != "/mcp" {
+		t.Fatalf("api path_prefixes mutated: %v", got)
+	}
+	if r.Ext["api"].Proxy.StripPathPrefixEnabled() {
+		t.Fatal("strip_path_prefix: false lost in preview")
+	}
+	rec := a.previewRecord(&session{r: r, ver: "v1"})
+	if len(rec.Hosts) != 1 || rec.Hosts[0] != "pr-1.preview.example.com" {
+		t.Fatalf("preview hosts not deduplicated: %v", rec.Hosts)
+	}
+
+	// Overlapping path_prefixes still require {service}.
+	r2 := &composefile.Result{
+		Project: &types.Project{},
+		Ext: map[string]config.ServiceExt{
+			"web": {Proxy: &config.ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}}},
+			"api": {Proxy: &config.ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1/"}}},
+		},
+	}
+	if err := a.preparePreviewCompose(r2); err == nil || !strings.Contains(err.Error(), "{service}") {
+		t.Fatalf("overlapping path_prefixes accepted: %v", err)
 	}
 }

@@ -31,6 +31,9 @@ type Policy struct {
 	// Routes are the Proxy hostnames the operator allowed ("" is the
 	// catch-all route). nil allows none.
 	Routes []string
+	// RoutePaths are the path prefixes the operator allowed per Routes
+	// entry (Settings.RoutePaths); an entry without one allows only "/".
+	RoutePaths map[string][]string
 	// Reserved are repository prefixes of images Yoho builds for any App
 	// ("yoho/", the Registry prefix): only built Services may run them, so
 	// a Service cannot run another App's image that is already on the
@@ -641,9 +644,17 @@ func reservedLabel(k string) bool {
 	return false
 }
 
-// checkRoutes refuses Proxy hostnames the operator did not allow.
+// checkRoutes refuses Proxy hostnames, and path prefixes on them, that the
+// operator did not allow. A path must be exactly one the operator's compose
+// routes on that hostname: kamal-proxy sends a request to the longest
+// matching prefix, so even a prefix under a granted one could take paths
+// from another App's longer prefix.
 func (pol Policy) checkRoutes(e config.ServiceExt, add func(string, ...any)) {
 	if e.Proxy == nil {
+		return
+	}
+	if err := e.Proxy.Validate(); err != nil {
+		add("%v", err)
 		return
 	}
 	// On-demand TLS mints certificates for any hostname the allow check
@@ -652,21 +663,32 @@ func (pol Policy) checkRoutes(e config.ServiceExt, add func(string, ...any)) {
 	if allow := e.Proxy.CustomDomainsAllow(); allow != "" {
 		if !slices.Contains(pol.Routes, CustomDomainsRoute(allow)) {
 			add("custom_domains with allow %s is not allowed for this App; the operator allows: %s", allow, routeList(pol.Routes))
+			return
 		}
+		pol.checkRoutePaths(CustomDomainsRoute(allow), *e.Proxy, add)
 		return
 	}
-	hosts := e.Proxy.Hosts
-	if len(hosts) == 0 {
-		hosts = []string{""}
-	}
-	for _, h := range hosts {
-		if slices.Contains(pol.Routes, strings.ToLower(h)) {
+	for _, key := range routeKeys(*e.Proxy) {
+		if !slices.Contains(pol.Routes, key) {
+			if key == "" {
+				add("the catch-all Proxy route (x-yoho.proxy without hosts) is not allowed for this App")
+			} else {
+				add("Proxy host %s is not allowed for this App; the operator allows: %s", key, routeList(pol.Routes))
+			}
 			continue
 		}
-		if h == "" {
-			add("the catch-all Proxy route (x-yoho.proxy without hosts) is not allowed for this App")
-		} else {
-			add("Proxy host %s is not allowed for this App; the operator allows: %s", h, routeList(pol.Routes))
+		pol.checkRoutePaths(key, *e.Proxy, add)
+	}
+}
+
+func (pol Policy) checkRoutePaths(key string, p config.ServiceProxy, add func(string, ...any)) {
+	granted := pol.RoutePaths[key]
+	if len(granted) == 0 {
+		granted = []string{"/"}
+	}
+	for _, pp := range p.NormalizedPathPrefixes() {
+		if !slices.Contains(granted, pp) {
+			add("Proxy path %s on %s is not allowed for this App; the operator allows: %s", pp, routeList([]string{key}), strings.Join(granted, ", "))
 		}
 	}
 }
@@ -705,26 +727,61 @@ func RouteLabel(r string) string {
 	return r
 }
 
+// routeKeys are the Settings.Routes entries a Service's Proxy route claims.
+func routeKeys(p config.ServiceProxy) []string {
+	if allow := p.CustomDomainsAllow(); allow != "" {
+		return []string{CustomDomainsRoute(allow)}
+	}
+	if len(p.Hosts) == 0 {
+		return []string{""}
+	}
+	out := make([]string, len(p.Hosts))
+	for i, h := range p.Hosts {
+		out[i] = strings.ToLower(h)
+	}
+	return out
+}
+
 // Routes lists the Proxy hostnames of ext ("" for a catch-all route,
 // CustomDomainsRoute for on-demand TLS), hostnames lowercased, sorted
 // and unique.
 func Routes(ext map[string]config.ServiceExt) []string {
 	var out []string
 	for _, e := range ext {
-		if e.Proxy == nil {
-			continue
-		}
-		if allow := e.Proxy.CustomDomainsAllow(); allow != "" {
-			out = append(out, CustomDomainsRoute(allow))
-			continue
-		}
-		if len(e.Proxy.Hosts) == 0 {
-			out = append(out, "")
-		}
-		for _, h := range e.Proxy.Hosts {
-			out = append(out, strings.ToLower(h))
+		if e.Proxy != nil {
+			out = append(out, routeKeys(*e.Proxy)...)
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// RoutePaths lists, for each Routes entry of ext that routes more than the
+// root path, its normalized path prefixes, sorted ("/" when a Service serves
+// the root). An entry missing from the result allows only "/", which is also
+// how a policy written before path prefixes existed reads. nil when every
+// entry is root-only.
+func RoutePaths(ext map[string]config.ServiceExt) map[string][]string {
+	all := map[string][]string{}
+	for _, e := range ext {
+		if e.Proxy == nil {
+			continue
+		}
+		for _, k := range routeKeys(*e.Proxy) {
+			all[k] = append(all[k], e.Proxy.NormalizedPathPrefixes()...)
+		}
+	}
+	var out map[string][]string
+	for k, ps := range all {
+		slices.Sort(ps)
+		ps = slices.Compact(ps)
+		if len(ps) == 1 && ps[0] == "/" {
+			continue
+		}
+		if out == nil {
+			out = map[string][]string{}
+		}
+		out[k] = ps
+	}
+	return out
 }

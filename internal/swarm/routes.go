@@ -18,10 +18,11 @@ func planRoutes(app, dest string, p stackPlan) ([]proxy.Route, error) {
 		if !sp.proxied() {
 			continue
 		}
-		rt, err := proxy.DesiredRoute(deploy.RouteName(app, dest, sp.Name), sp.Proxy.Hosts)
+		rt, err := proxy.DesiredRoute(deploy.RouteName(app, dest, sp.Name), sp.Proxy.Hosts, sp.Proxy.PathPrefixes)
 		if err != nil {
 			return nil, err
 		}
+		rt.TLS = sp.Proxy.TLSEnabled()
 		desired = append(desired, rt)
 	}
 	return desired, proxy.CheckRouteConflicts(desired, nil)
@@ -94,6 +95,22 @@ func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route)
 			}
 		}
 		if err := proxy.CheckRouteConflicts(desired, routes); err != nil {
+			return fmt.Errorf("Server %s: %w", s.Name, err)
+		}
+		// removeRoutes drops this App Destination's routes that the Release
+		// no longer proxies, so they must not count as roots after deploy.
+		keep := map[string]bool{}
+		for _, rt := range desired {
+			keep[rt.Service] = true
+		}
+		gone := map[string]bool{}
+		prefix := deploy.RouteName(d.App, d.Destination, "")
+		for _, rt := range routes {
+			if strings.HasPrefix(rt.Service, prefix) && !keep[rt.Service] {
+				gone[rt.Service] = true
+			}
+		}
+		if err := proxy.CheckInheritedTLS(desired, routes, gone); err != nil {
 			return fmt.Errorf("Server %s: %w", s.Name, err)
 		}
 	}

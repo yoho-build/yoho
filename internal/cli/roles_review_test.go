@@ -388,3 +388,18 @@ func TestReviewMaintenanceInspectionDoesNotRequireDockerOrMesh(t *testing.T) {
 		t.Fatal(e, seen)
 	}
 }
+
+func TestURLsPathPrefixInheritsRootTLS(t *testing.T) {
+	a, _ := reviewApp(t)
+	r := &composefile.Result{Ext: map[string]config.ServiceExt{
+		"web":   {Proxy: &config.ServiceProxy{Hosts: []string{"app.example.com"}, TLS: true}},
+		"api":   {Proxy: &config.ServiceProxy{Hosts: []string{"App.example.com"}, PathPrefixes: []string{"/v1"}}},
+		"plain": {Proxy: &config.ServiceProxy{Hosts: []string{"plain.example.com"}, PathPrefixes: []string{"/v2"}}},
+	}}
+	got := a.urls(r, []plan.NamedHost{{Name: "a", Server: a.cfg.Servers["a"]}})
+	for _, want := range []string{"https://app.example.com\n", "https://App.example.com/v1", "http://plain.example.com/v2"} {
+		if !strings.Contains(got+"\n", want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+}
