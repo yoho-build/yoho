@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/yoho-build/yoho/internal/gate"
 	"github.com/yoho-build/yoho/internal/plan"
@@ -23,6 +24,7 @@ func gateDoctorScript(user string) string {
 		"  if " + gateLegacyCond(user, GatePendingPath, sudoersPath) + "; then echo '@@legacy'\n" + tailscaleProbeScript + "  else echo '@@absent'; fi\n" +
 		"  exit 0\nfi\n" +
 		"echo '@@gate.json'; cat \"$f\"; echo\n" +
+		"if grep -Eq '\"network\"[[:space:]]*:[[:space:]]*\"tsnet\"' \"$f\"; then\n" + tsnetProbeScript() + "  exit 0\nfi\n" +
 		"echo '@@keys'; if [ -f " + k + " ]; then sha256sum " + k + " | cut -d' ' -f1; fi\n" +
 		"echo '@@ancestors'\n" + ancestorsScript(gateKeysPath) +
 		tailscaleProbeScript +
@@ -93,9 +95,11 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 			res = append(res, f(severityWarning, "Gate: "+publicTailscaleSSHWarning, "check the tailnet policy's \"ssh\" rules; run doctor with root if Tailscale SSH could not be confirmed off"))
 		}
 		return res
+	case gate.NetworkTsnet:
+		return tsnetDoctorFindings(server, conf, out, time.Now())
 	case gate.NetworkTailscale:
 	default:
-		return []doctorFinding{f(severityError, fmt.Sprintf("%s: unknown network %q", GateConfigPath, conf.Network), "run `yoho access install --network tailscale` or `--network public`")}
+		return []doctorFinding{f(severityError, fmt.Sprintf("%s: unknown network %q", GateConfigPath, conf.Network), "run `yoho access install --network tsnet`, `--network tailscale` or `--network public`")}
 	}
 	reinstall := "run `yoho access install --network tailscale`"
 	var res []doctorFinding

@@ -3,7 +3,6 @@
 package gate
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,18 +15,13 @@ import (
 // session so it is not in the SSH/sudo process group. sshd sending SIGHUP
 // (or sudo dying with the session) does not kill the rollout.
 func StartDetachedProcess(job rolloutJob) (int, error) {
-	exe, err := os.Executable()
+	exe, err := GateExecutable()
 	if err != nil || exe == "" {
 		exe = os.Args[0]
 	}
+	// The worker reads its Member and tailnet identity from the rollout
+	// state; --member and --key stay for workers of older Gates and logs.
 	args := []string{"gate", "--member", job.Options.Member, "--key", job.Options.Key, "--rollout", job.App + "/" + job.Dest}
-	if id := job.Options.Tailscale; id != nil {
-		b, err := json.Marshal(id)
-		if err != nil {
-			return 0, err
-		}
-		args = append(args, "--tailscale-identity", string(b))
-	}
 	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = []string{"PATH=" + remote.SafePath, "HOME=/root", "LANG=C"}

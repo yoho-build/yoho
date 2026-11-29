@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // GateProtocol is the version of the Gate wire format. The Gate refuses
@@ -63,21 +65,49 @@ type Gate struct {
 	ssh         *SSH
 	App         string
 	Destination string
+	// A tsnet Gate (ADR 0023) is a TCP connection per call instead of ssh.
+	dial   GateDialer
+	name   string
+	target string
 }
+
+// GateDialer opens one connection to a tsnet Gate.
+type GateDialer func(ctx context.Context) (net.Conn, error)
 
 // NewGate wraps s (connected as the Gate user) for one App Destination.
 func NewGate(s *SSH, app, destination string) *Gate {
 	return &Gate{ssh: s, App: app, Destination: destination}
 }
 
-// Name is the Server name.
-func (g *Gate) Name() string { return g.ssh.Name() }
+// NewGateDialer is a tsnet Gate on Server name, reached with dial (one
+// connection per call); target names it in messages ("host:port").
+func NewGateDialer(name, target string, dial GateDialer, app, destination string) *Gate {
+	return &Gate{dial: dial, name: name, target: target, App: app, Destination: destination}
+}
 
-// Target is the ssh target of the Gate user.
-func (g *Gate) Target() string { return g.ssh.Target() }
+// Name is the Server name.
+func (g *Gate) Name() string {
+	if g.ssh == nil {
+		return g.name
+	}
+	return g.ssh.Name()
+}
+
+// Target is the ssh target of the Gate user, or a tsnet Gate's address.
+func (g *Gate) Target() string {
+	if g.ssh == nil {
+		return g.target
+	}
+	return g.ssh.Target()
+}
 
 // Close releases the ssh connection.
-func (g *Gate) Close() error { return g.ssh.Close() }
+func (g *Gate) Close() error {
+	if g.ssh == nil {
+		return nil
+	}
+	return g.ssh.Close()
+}
 
 // Call sends verb with args, streams payload after the request line (nil:
 // none), writes progress text to out and decodes the result into result
@@ -89,6 +119,9 @@ func (g *Gate) Call(ctx context.Context, verb string, args any, payload io.Reade
 	}
 	if out == nil {
 		out = io.Discard
+	}
+	if g.dial != nil {
+		return g.callConn(ctx, verb, line, payload, out, result)
 	}
 	// The Gate stops open-ended verbs (logs -f) when stdin closes, so stdin
 	// stays open until the call ends: request line, payload, then wait. It
@@ -150,6 +183,111 @@ func (g *Gate) Call(ctx context.Context, verb string, args any, payload io.Reade
 	return &DisconnectError{Host: g.Name(), Code: 0, empty: true}
 }
 
+// callConn is Call on a tsnet Gate: one TCP connection carries the request
+// line, the payload and then nothing until the call ends (the Gate stops
+// open-ended verbs when the client closes it), and the frames back.
+func (g *Gate) callConn(ctx context.Context, verb string, line []byte, payload io.Reader, out io.Writer, result any) error {
+	conn, err := g.dial(ctx)
+	if err != nil {
+		return &DisconnectError{Host: g.Name(), Code: 255, Stderr: err.Error(), dial: true}
+	}
+	defer conn.Close()
+	dec := &frameDecoder{accepted: g.OnAccepted, out: out, final: make(chan struct{})}
+	// When the call ends (the Gate is done, the connection dropped, or ctx
+	// was cancelled), the payload source is closed too: a writer blocked
+	// reading a pipe whose producer stalled must not hold the call open.
+	var ended atomic.Bool
+	endCall := func() {
+		ended.Store(true)
+		conn.Close()
+		closePayload(payload)
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			endCall()
+		case <-done:
+		}
+	}()
+	// A payload that fails to read here (a broken image export) is a local
+	// error: close the connection so the Gate stops waiting, and report it.
+	var payloadErr error
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		if _, err := conn.Write(line); err != nil {
+			return
+		}
+		if payload != nil {
+			pr := &errReader{r: payload}
+			if err := writeChunks(conn, pr); err != nil && pr.err != nil && !ended.Load() {
+				payloadErr = pr.err
+				conn.Close()
+			}
+		}
+	}()
+	_, readErr := io.Copy(dec, conn)
+	endCall() // the Gate is done: a writer still sending or reading fails now
+	<-writerDone
+	if payloadErr != nil {
+		return fmt.Errorf("gate %s: payload: %w", verb, payloadErr)
+	}
+	if ferr := dec.finish(); ferr != nil {
+		return ferr
+	}
+	if dec.gateErr != nil {
+		return dec.gateErr
+	}
+	if dec.result != nil {
+		if result != nil {
+			if err := json.Unmarshal(dec.result, result); err != nil {
+				return fmt.Errorf("gate %s: bad result: %w", verb, err)
+			}
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	msg := ""
+	if readErr != nil {
+		msg = readErr.Error()
+	}
+	return &DisconnectError{Host: g.Name(), Code: 255, Stderr: msg, conn: true}
+}
+
+// errCallEnded closes a pipe payload whose call is over.
+var errCallEnded = errors.New("the Gate call ended")
+
+// closePayload closes a payload source that can be closed (a pipe reader
+// with errCallEnded), so a goroutine reading it returns.
+func closePayload(r io.Reader) {
+	switch c := r.(type) {
+	case nil:
+	case interface{ CloseWithError(error) error }:
+		c.CloseWithError(errCallEnded)
+	case io.Closer:
+		c.Close()
+	}
+}
+
+// errReader remembers a read error, to tell a failing payload from a
+// failing connection.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
 // DisconnectError is a Gate session that ended without a result or error
 // frame: the SSH connection dropped (exit 255) or the Gate was killed.
 // The rollout may still be running on the Server.
@@ -158,9 +296,17 @@ type DisconnectError struct {
 	Code   int
 	Stderr string
 	empty  bool // ssh exited 0 with no result frame
+	dial   bool // a tsnet Gate could not be reached at all
+	conn   bool // a tsnet Gate connection dropped
 }
 
 func (e *DisconnectError) Error() string {
+	if e.dial {
+		return fmt.Sprintf("cannot reach the Gate of %s: %s", e.Host, strings.TrimSpace(e.Stderr))
+	}
+	if e.conn {
+		return fmt.Sprintf("the connection to the Gate of %s ended without a result%s\nhint: if a deploy was in progress, `yoho deploy` reconnects or `yoho releases` shows the outcome", e.Host, stderrSuffix(e.Stderr))
+	}
 	if e.empty {
 		return fmt.Sprintf("gate on %s ended without a result", e.Host)
 	}
@@ -168,6 +314,13 @@ func (e *DisconnectError) Error() string {
 		return fmt.Sprintf("gate on %s did not answer (exit %d): %s\nhint: check that `yoho access key add` authorized your key and `yoho access install` ran on the Server; if a deploy was in progress, `yoho deploy` reconnects or `yoho releases` shows the outcome", e.Host, e.Code, strings.TrimSpace(e.Stderr))
 	}
 	return fmt.Sprintf("gate on %s stopped without a result (exit %d)%s\nhint: see `yoho releases` and `yoho app ps`; a deploy may have finished on the Server", e.Host, e.Code, stderrSuffix(e.Stderr))
+}
+
+// IsDialError reports a tsnet Gate that could not be reached at all:
+// nothing was sent, so nothing can be running on the Server for it.
+func IsDialError(err error) bool {
+	var de *DisconnectError
+	return errors.As(err, &de) && de.dial
 }
 
 // IsDisconnect reports whether err is a dropped Gate SSH session.

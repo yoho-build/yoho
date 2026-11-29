@@ -224,15 +224,39 @@ type gateNetworkChoice struct {
 	Switch bool
 }
 
+// gateNetworkInputs is what `access install` chooses the network from.
+type gateNetworkInputs struct {
+	Flag       string // --network
+	Configured string // gate_network
+	// Recorded is the existing Gate's config (nil on a first install).
+	Recorded *GateConfig
+	// Pending: a first install that failed before writing gate.json left
+	// its marker; PendingNetwork is the network it chose (empty from a
+	// yoho older than tsnet Gates).
+	Pending        bool
+	PendingNetwork string
+	Tailscale      *tailscaleSelf
+	// Systemd: the Server runs systemd, which a tsnet Gate needs.
+	Systemd bool
+	// NoTsnet: this yoho is built without tsnet, so it never picks tsnet
+	// by itself (an explicit tsnet is still checked on the Server binary).
+	NoTsnet bool
+}
+
 // pickGateNetwork chooses the Gate network: --network, else gate_network,
-// else the network of an existing Gate (recorded non-nil), else, for a
-// first install only, tailscale when the Server is logged in to a tailnet
-// and Tailscale SSH is confirmed off, and public otherwise. A tailnet Gate
-// always needs a logged-in node and Tailscale SSH confirmed off.
-func pickGateNetwork(flag, configured string, recorded *GateConfig, st *tailscaleSelf) (gateNetworkChoice, error) {
-	c := gateNetworkChoice{Network: flag, Why: "--network"}
+// else the network of an existing Gate (recorded non-nil). A first install
+// (no gate.json, no pending marker, no Gate older than gate.json) gets
+// tsnet (ADR 0023) on a Server with systemd; a retry of a failed first
+// install keeps the network it chose. Without systemd, or for a marker
+// from an older yoho, it detects as ADR 0022 did: tailscale when the Server
+// is logged in to a tailnet and Tailscale SSH is confirmed off, else
+// public. A tailnet Gate always needs a logged-in node and Tailscale SSH
+// confirmed off; a tsnet Gate needs systemd.
+func pickGateNetwork(in gateNetworkInputs) (gateNetworkChoice, error) {
+	st, recorded := in.Tailscale, in.Recorded
+	c := gateNetworkChoice{Network: in.Flag, Why: "--network"}
 	if c.Network == "" {
-		c.Network, c.Why = configured, "gate_network"
+		c.Network, c.Why = in.Configured, "gate_network"
 	}
 	if c.Network == "" && recorded != nil {
 		c.Network, c.Why = recorded.Network, "kept from the existing Gate"
@@ -240,8 +264,19 @@ func pickGateNetwork(flag, configured string, recorded *GateConfig, st *tailscal
 			c.Network = gate.NetworkPublic
 		}
 	}
+	if c.Network == "" && in.Pending && in.PendingNetwork != "" {
+		c.Network, c.Why = in.PendingNetwork, "retrying the first install"
+	}
+	if c.Network == "" && !in.Pending && in.Systemd && !in.NoTsnet {
+		c.Network, c.Why = gate.NetworkTsnet, "first install: the Gate is its own tailnet node"
+	}
 	switch c.Network {
 	case gate.NetworkPublic:
+	case gate.NetworkTsnet:
+		if !in.Systemd {
+			return c, &hintError{"cannot install a tsnet Gate: the Server does not run systemd",
+				"a tsnet Gate is the " + gate.TsnetUnit + " systemd unit; pass --network public (or tailscale) on this Server"}
+		}
 	case gate.NetworkTailscale:
 		if !st.LoggedIn() {
 			state := "tailscale is not installed"
@@ -249,7 +284,7 @@ func pickGateNetwork(flag, configured string, recorded *GateConfig, st *tailscal
 				state = "tailscale is " + st.BackendState
 			}
 			return c, &hintError{"cannot install a tailnet Gate: " + state + " on the Server",
-				"install Tailscale on the Server and run `tailscale up --advertise-tags=tag:yoho-server`, or pass --network public"}
+				"install Tailscale on the Server and run `tailscale up --advertise-tags=tag:yoho-server`, or pass --network tsnet (no tailscaled needed) or public"}
 		}
 		if !st.sshOff() {
 			why := "Tailscale SSH is on, so tailscaled would answer port 22 for the Gate user with a shell"
@@ -259,16 +294,25 @@ func pickGateNetwork(flag, configured string, recorded *GateConfig, st *tailscal
 			return c, &hintError{"cannot install a tailnet Gate: " + why, tailscaleSSHHint}
 		}
 	case "":
+		first := "first install"
+		switch {
+		case in.Pending:
+			first = "retrying a first install"
+		case !in.Systemd:
+			first = "first install without systemd"
+		case in.NoTsnet:
+			first = "first install by a yoho built without tsnet"
+		}
 		switch {
 		case st.LoggedIn() && st.sshOff():
-			c.Network, c.Why = gate.NetworkTailscale, "first install; the Server is logged in to a tailnet"
+			c.Network, c.Why = gate.NetworkTailscale, first+"; the Server is logged in to a tailnet"
 		case st.LoggedIn():
-			c.Network, c.Why = gate.NetworkPublic, "first install; Tailscale SSH is on or unknown"
+			c.Network, c.Why = gate.NetworkPublic, first+"; Tailscale SSH is on or unknown"
 		default:
-			c.Network, c.Why = gate.NetworkPublic, "first install; the Server is not on a tailnet"
+			c.Network, c.Why = gate.NetworkPublic, first+"; the Server is not on a tailnet"
 		}
 	default:
-		return c, &hintError{fmt.Sprintf("network %q must be public or tailscale", c.Network), "pass --network public or --network tailscale"}
+		return c, &hintError{fmt.Sprintf("network %q must be tsnet, public or tailscale", c.Network), "pass --network tsnet, --network public or --network tailscale"}
 	}
 	if recorded != nil {
 		old := recorded.Network
@@ -282,13 +326,13 @@ func pickGateNetwork(flag, configured string, recorded *GateConfig, st *tailscal
 
 // strandedMembers lists the Members ("app/destination: member") that have
 // no usable credential on a Gate of network: those without a Tailscale
-// selector on a tailnet Gate, those without a key on a public one.
+// selector on a tailnet or tsnet Gate, those without a key on a public one.
 func strandedMembers(network string, members map[string]*gate.Members, keyed map[string]bool) []string {
 	var out []string
 	for _, ad := range sortedKeys(members) {
 		for _, name := range sortedKeys(members[ad].Members) {
 			mem := members[ad].Members[name]
-			if network == gate.NetworkTailscale && len(mem.Selectors()) == 0 ||
+			if (network == gate.NetworkTailscale || network == gate.NetworkTsnet) && len(mem.Selectors()) == 0 ||
 				network == gate.NetworkPublic && !keyed[name] {
 				out = append(out, ad+": "+name)
 			}
@@ -371,7 +415,8 @@ func gateConfigScript(user string) string {
 func gateConfigScriptAt(conf, pending, sudoers, user string) string {
 	return "set -u\nf=" + remote.Quote(conf) + "\n" +
 		"if [ -f \"$f\" ]; then echo '@@gate.json'; cat \"$f\"; echo\n" +
-		"elif " + gateLegacyCond(user, pending, sudoers) + "; then echo '@@legacy'\nfi\n"
+		"elif " + gateLegacyCond(user, pending, sudoers) + "; then echo '@@legacy'\n" +
+		"elif [ -e " + remote.Quote(pending) + " ]; then echo '@@pending'; head -c 64 " + remote.Quote(pending) + "; echo\nfi\n"
 }
 
 // gateLockScript takes the install lock dir, waiting up to wait seconds,
@@ -424,11 +469,42 @@ func parseGateConfig(out string) (*GateConfig, error) {
 // readGateConfig reads the existing Gate's config on the Server; nil when
 // no Gate was ever installed there.
 func readGateConfig(ctx context.Context, h remote.Host, user string) (*GateConfig, error) {
+	st, err := readGateState(ctx, h, user)
+	return st.Recorded, err
+}
+
+// gateState is the Server's Gate as install finds it.
+type gateState struct {
+	Recorded       *GateConfig
+	Pending        bool
+	PendingNetwork string
+}
+
+// parseGateState reads gateConfigScript output.
+func parseGateState(out string) (gateState, error) {
+	c, err := parseGateConfig(out)
+	if err != nil || c != nil {
+		return gateState{Recorded: c}, err
+	}
+	p, ok := doctorSections(out)["pending"]
+	if !ok {
+		return gateState{}, nil
+	}
+	st := gateState{Pending: true}
+	switch n := strings.TrimSpace(p); n {
+	case gate.NetworkPublic, gate.NetworkTailscale, gate.NetworkTsnet:
+		st.PendingNetwork = n
+	}
+	return st, nil
+}
+
+// readGateState reads the Gate's config, or the first-install marker.
+func readGateState(ctx context.Context, h remote.Host, user string) (gateState, error) {
 	out, err := h.Output(ctx, remote.Cmd{Script: gateConfigScript(user), Sudo: true})
 	if err != nil {
-		return nil, err
+		return gateState{}, err
 	}
-	return parseGateConfig(out)
+	return parseGateState(out)
 }
 
 // tailscaleACLSnippet is the tailnet policy grant a tailnet Gate needs:

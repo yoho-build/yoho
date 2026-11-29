@@ -79,11 +79,11 @@ Whoever runs Yoho with full SSH to a Server: every command, including setup and 
 _Avoid_: Admin, owner, root user
 
 **Member**:
-A teammate or CI job given scoped access to one App Destination: fixed verbs through the Gate, no shell, no Docker. Identified by a restricted SSH key, or on a tailnet Gate by a Tailscale login or tag. Yoho never hands a Member secret values, but code a Member deploys runs with the App's secrets.
+A teammate or CI job given scoped access to one App Destination: fixed verbs through the Gate, no shell, no Docker. Identified by a restricted SSH key, or on a tsnet or tailnet Gate by a Tailscale login or tag. Yoho never hands a Member secret values, but code a Member deploys runs with the App's secrets.
 _Avoid_: User, collaborator, deployer
 
 **Gate**:
-`yoho gate`, run by sshd from a Member key's forced command, or on a tailnet Gate by sshd's ForceCommand for tailnet peers (ADR 0022); it reads one request, checks the Member's verbs and the deploy policy, runs it, audits it and exits.
+`yoho gate`, run by sshd from a Member key's forced command, on a tailnet Gate by sshd's ForceCommand for tailnet peers (ADR 0022), or on a tsnet Gate forked per connection by `yoho gate serve`, the resident root systemd unit `yoho-gate-tsnet.service` with its own tailnet node (ADR 0023); it reads one request, checks the Member's verbs and the deploy policy, runs it, audits it and exits. The Gate network (`tsnet`, `public` or `tailscale`) is how Members reach it.
 _Avoid_: Daemon, agent, API server, proxy
 
 **Access Token**:

@@ -343,15 +343,23 @@ func identifyTailscale(ctx context.Context, o Options, node *ServerNode, req *re
 	if node.NodeID != "" && id.NodeID == node.NodeID {
 		return id, "", nil, denied("connection from "+addr.String()+" came from the Server's own node", "connect from your own device on the tailnet")
 	}
+	member, members, err := matchTailnetMember(id, req)
+	return id, member, members, err
+}
+
+// matchTailnetMember returns the one Member of the requested App
+// Destination whose selector matches id, with the members.yml snapshot it
+// matched against (identity and verbs come from one read).
+func matchTailnetMember(id *TailscaleIdentity, req *remote.GateRequest) (string, *Members, error) {
 	if err := ValidAppDest(req.App, req.Destination); err != nil {
-		return id, "", nil, invalid(err.Error())
+		return "", nil, invalid(err.Error())
 	}
 	members, err := loadMembers(req.App, req.Destination)
 	if err != nil {
-		return id, "", nil, fmt.Errorf("access: %w", err)
+		return "", nil, fmt.Errorf("access: %w", err)
 	}
 	member, err := members.MatchTailscale(id)
-	return id, member, members, err
+	return member, members, err
 }
 
 // AncestorsFunc lists the names of the Gate process's ancestors, nearest

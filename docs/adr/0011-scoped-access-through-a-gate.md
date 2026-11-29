@@ -2,6 +2,8 @@
 
 Amended by [ADR 0022](0022-tailnet-gate.md): a Gate installed with `--network tailscale` is served by OpenSSH only to tailnet peers, and a Member's tailnet identity replaces the key (§3, §7, §8).
 
+Amended by [ADR 0023](0023-tsnet-gate.md): a Gate installed with `--network tsnet` is `yoho gate serve`, a root systemd unit with its own tailnet node; it needs no Gate user, sudoers rule or sshd, and the Member's tailnet identity from the node's WhoIs is the credential (§3, §7, §8). Its unit is the second resident Yoho component, on by default for new Gates.
+
 ## Context
 
 One Server often runs many Apps for one operator. The operator wants to share a single App on it with a team: teammates on their laptops and the team's CI (GitHub Actions, GitLab CI) should deploy, roll back, read logs, see status and open `yoho ui` for that App, and nothing else on the Server.

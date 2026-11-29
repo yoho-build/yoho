@@ -2,6 +2,8 @@
 
 Status: Accepted. Amends ADR 0011 §3, §7 and §8 for Gates installed with `--network tailscale`.
 
+Amended by [ADR 0023](0023-tsnet-gate.md): a first install on a Server with systemd now defaults to `--network tsnet` (§1), and the first-install marker records the chosen network. Rollout workers take the Member and Tailscale identity from the rollout state, not from `--tailscale-identity`. `tailscale` and `public` are unchanged.
+
 ## Context
 
 ADR 0011 gives a Member a restricted SSH key (or, later, a short-lived certificate from the opt-in Access Service) for the `yoho-gate` user, reached through the Server's public sshd or a Cloudflare Tunnel. Teams that already run Tailscale have device posture, SSO and revocation there, and do not want sshd for `yoho-gate` on the internet or per-Member SSH keys to manage. Issue #105.

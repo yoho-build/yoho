@@ -100,6 +100,9 @@ func (a *app) gateTarget() (string, error) {
 
 // openGate connects to the Gate of the Destination's Server.
 func (a *app) openGate() (*remote.Gate, string, error) {
+	if a.tsnetGate() {
+		return a.openTsnetGate()
+	}
 	name := a.dest.Servers[0]
 	target, err := a.gateTarget()
 	if err != nil {
@@ -220,10 +223,14 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 	}
 	g.OnAccepted = func() { markScopedMutation(ctx) }
 	err := g.Call(ctx, verb, args, payload, out, result)
-	if !remote.IsDisconnect(err) || h == nil || !h.Rollouts {
+	if !remote.IsDisconnect(err) || remote.IsDialError(err) || h == nil || !h.Rollouts {
 		return err
 	}
-	a.ui.Warn("SSH session dropped; waiting for the rollout on the Server")
+	if a.tsnetGate() {
+		a.ui.Warn("connection to the Gate dropped; waiting for the rollout on the Server")
+	} else {
+		a.ui.Warn("SSH session dropped; waiting for the rollout on the Server")
+	}
 	switch x := args.(type) {
 	case gate.DeployArgs:
 		x.Attach, x.Archive, x.PartialArchive = true, false, false
@@ -259,6 +266,9 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 
 // gateHint is the step hint when the Gate cannot be reached.
 func (a *app) gateHint(target string) string {
+	if a.tsnetGate() {
+		return a.tsnetGateHint(a.tsnetGateAddr())
+	}
 	if a.tailnetGate() {
 		return "check that this machine is on the tailnet (`tailscale status`), that the tailnet policy grants you tcp:22 on the Server, " +
 			"and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); try `ssh " + target + "`"

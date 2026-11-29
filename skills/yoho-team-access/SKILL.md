@@ -7,7 +7,7 @@ description: Share one Yoho App Destination on a shared Server with teammates an
 
 Playbook for scoped access. It assumes the `yoho` skill for general commands; `docs/site/team-access.md` (yohobuild.com/team-access) is the full reference, including the policy list and the `limits` table.
 
-Terms: the **operator** has full SSH to the Server. A **Member** is a teammate or CI job with a restricted key for the `yoho-gate` Unix user. The **Gate** (`yoho gate`) is the forced command that serves fixed verbs for one App Destination: `deploy`, `plan` (read-only, needs the `deploy` grant), `rollback`, `releases`, `ps`, `logs`, `stats`, `dash`. There is no `exec` and no verb that changes access.
+Terms: the **operator** has full SSH to the Server. A **Member** is a teammate or CI job with a restricted key for the `yoho-gate` Unix user, or, on a tsnet or tailnet Gate, a Tailscale login or tag. The **Gate** (`yoho gate`) is the forced command that serves fixed verbs for one App Destination: `deploy`, `plan` (read-only, needs the `deploy` grant), `rollback`, `releases`, `ps`, `logs`, `stats`, `dash`. There is no `exec` and no verb that changes access.
 
 Ground rules:
 
@@ -30,17 +30,28 @@ Needs root or passwordless sudo on the Server, and a Yoho binary from a release 
 
 ```sh
 yoho deploy -d production                  # the App Destination must exist
-yoho access install -d production          # yoho-gate user, sudoers, /usr/local/bin/yoho, /etc/yoho/gate.json
+yoho access install --network public -d production   # key-based Gate: yoho-gate user, sudoers, /usr/local/bin/yoho, /etc/yoho/gate.json
 yoho access secrets push -d production     # secrets + Proxy/Registry settings for scoped deploys
 yoho access add alice --verbs all -d production        # or read, or deploy,rollback,releases
 yoho access key add alice alice.pub -d production
 yoho access ls -d production
 ```
 
-Tailnet Gate (team on Tailscale, no keys, no public sshd for `yoho-gate`; ADR 0022, `docs/site/access-tailscale.md`):
+tsnet Gate (recommended for teams on Tailscale, and the default for a first `access install` on a Server with systemd; ADR 0023, `docs/site/access-tailscale.md`). The Gate is its own tailnet node: no Gate user, sudoers, sshd change or tailscaled on the Server; Members need no SSH key and no `known_hosts`:
 
 ```sh
-yoho access install --network tailscale -d production   # default when the Server is logged in to a tailnet
+yoho access install --network tsnet --tailscale-auth-key-file ./gate.authkey -d production   # or omit the key: install prints a login URL and waits
+yoho access add alice --verbs all --tailscale alice@example.com -d production
+yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
+yoho doctor -d production                                # unit, state dir, node login, tag, key expiry, port
+```
+
+Install writes the root systemd unit `yoho-gate-tsnet.service` (`yoho gate serve`, `KillMode=process`, `Restart=always`), an embedded Tailscale node `yoho-gate-<server>` (`--tsnet-hostname` or `gate_tsnet_hostname`) tagged `tag:yoho-gate` (`--tailscale-advertise-tag`, never empty), state in `/var/lib/yoho-gate-tsnet` (root 0700), listening on tailnet port 7022 only (`--tsnet-port`); `--tailscale-control-url` for headscale; `--tsnet-login-timeout` (10m). The auth key comes only from the global `--tailscale-auth-key-file`, goes over stdin to `/etc/yoho/gate-tsnet.authkey` (0600) and is removed once the node is up; never put it in argv or chat. The tailnet policy needs `tagOwners` for `tag:yoho-gate` and `tag:yoho-ci` and a grant `{"src": [logins, "tag:yoho-ci"], "dst": ["tag:yoho-gate"], "ip": ["tcp:7022"]}`; install prints it. Members set `gate_network: tsnet` (optional `gate_tsnet_hostname`, or `gate_address` when MagicDNS is off or the port differs); the CLI always dials through its own embedded node `yoho-member-<host>`, a separate tailnet device (`TS_AUTHKEY`, `--tailscale-auth-key-file`, or a login URL once; `gate_tsnet_control_url` or `TS_CONTROL_URL` for headscale), so the grant must allow `tag:yoho-gate:7022` from the Members' users and `tag:yoho-ci`. Install switches `gate.json` to tsnet only after the node serves with its tag; until then the old Gate keeps working. Switching away (`--network public|tailscale`) removes the unit and key file and keeps the node state unless `--purge-tsnet-state`; switching to tsnet removes the sudoers rule, keys command and tailnet sshd drop-in but keeps `yoho-gate` and its `authorized_keys`. Refusals: the Gate's own node, a peer with neither login nor tags, no Member or several Members match, more than 32 connections ("busy"). A yoho built with `-tags notsnet` cannot use tsnet.
+
+OpenSSH tailnet Gate (`--network tailscale`; ADR 0022; the first-install default only on a Server without systemd that is logged in to a tailnet):
+
+```sh
+yoho access install --network tailscale -d production
 yoho access add alice --verbs all --tailscale alice@example.com -d production
 yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
 yoho doctor -d production                                # tailscaled, Tailscale SSH off, keys command, sshd -T
@@ -56,7 +67,7 @@ OpenSSH serves `yoho-gate` only to tailnet peers on tailnet addresses (Match dro
 
 ## 3. Member: daily use
 
-Set `access: scoped` on the Destination in the shared Yoho file, or `YOHO_ACCESS=scoped` just for this shell. The CLI connects as `yoho-gate@<host>` with the Member's own key.
+Set `access: scoped` on the Destination in the shared Yoho file, or `YOHO_ACCESS=scoped` just for this shell. The CLI connects as `yoho-gate@<host>` with the Member's own key (with `gate_network: tsnet`, to the Gate's node on tailnet port 7022, no key).
 
 ```sh
 yoho deploy -d production
@@ -72,6 +83,8 @@ yoho ui -d production                     # or yoho tui
 Builds run on the Member's machine with Docker (`builder.location: local`, `builder.engine: docker` on Macs where Apple `container` is the default).
 
 ### CI (GitHub Actions)
+
+On a tsnet Gate, skip keys entirely: store a Tailscale OAuth client secret (`auth_keys` write, limited to `tag:yoho-ci`) or an ephemeral tagged auth key as `TS_OAUTH_SECRET`, add the Member with `--tailscale-tag tag:yoho-ci`, install Yoho in the job and run `yoho deploy -d production` with `env: {TS_AUTHKEY: ${{ secrets.TS_OAUTH_SECRET }}, YOHO_ACCESS: scoped}`. The CLI's node is ephemeral (`yoho-ci`, in-memory state; tags from `YOHO_TSNET_TAGS`, default `tag:yoho-ci`). Example in `docs/site/access-tailscale.md`. The rest of this section is for a key-based Gate.
 
 ```sh
 ssh-keygen -t ed25519 -N '' -C ci-github -f ci-github
