@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -277,26 +278,36 @@ func TestListenAndAdmit(t *testing.T) {
 	}
 	groups := []string{"yoho-gate", "users"}
 	for name, c := range map[string]struct {
-		s    map[string][]string
-		want string
+		s         map[string][]string
+		bad, warn string
 	}{
-		"nothing set":            {set(), ""},
-		"AllowUsers admits":      {set("allowusers", "deploy yoho-gate"), ""},
-		"AllowUsers pattern":     {set("allowusers", "deploy"), "AllowUsers (deploy) does not admit yoho-gate"},
-		"AllowUsers wildcard":    {set("allowusers", "yoho-*"), ""},
-		"AllowUsers CIDR":        {set("allowusers", "yoho-gate@100.64.0.0/10"), ""},
-		"AllowUsers wrong host":  {set("allowusers", "yoho-gate@10.0.0.0/8"), "AllowUsers"},
-		"AllowUsers lines":       {set("allowusers", "deploy", "allowusers", "yoho-gate"), ""},
-		"AllowGroups admits":     {set("allowgroups", "users"), ""},
-		"AllowGroups keeps out":  {set("allowgroups", "sshusers"), "AllowGroups (sshusers) admits none of yoho-gate's groups (yoho-gate users)"},
-		"DenyGroups":             {set("denygroups", "users"), "DenyGroups users denies yoho-gate"},
-		"DenyUsers pattern":      {set("denyusers", "yoho-*"), "DenyUsers yoho-* denies yoho-gate"},
-		"DenyUsers someone else": {set("denyusers", "root"), ""},
+		"nothing set":             {set(), "", ""},
+		"AllowUsers admits":       {set("allowusers", "deploy yoho-gate"), "", ""},
+		"AllowUsers pattern":      {set("allowusers", "deploy"), "AllowUsers (deploy) does not admit yoho-gate", ""},
+		"AllowUsers wildcard":     {set("allowusers", "yoho-*"), "", ""},
+		"AllowUsers address only": {set("allowusers", "yoho-gate@100.64.0.0/10"), "", "AllowUsers admits yoho-gate only from some addresses (yoho-gate@100.64.0.0/10)"},
+		"AllowUsers host, other":  {set("allowusers", "deploy@10.0.0.0/8"), "AllowUsers (deploy@10.0.0.0/8) does not admit yoho-gate", ""},
+		"AllowUsers plain beats":  {set("allowusers", "yoho-gate@10.0.0.1 yoho-gate"), "", ""},
+		"AllowUsers lines":        {set("allowusers", "deploy", "allowusers", "yoho-gate"), "", ""},
+		"AllowGroups admits":      {set("allowgroups", "users"), "", ""},
+		"AllowGroups keeps out":   {set("allowgroups", "sshusers"), "AllowGroups (sshusers) admits none of yoho-gate's groups (yoho-gate users)", ""},
+		"DenyGroups":              {set("denygroups", "users"), "DenyGroups users denies yoho-gate", ""},
+		"DenyUsers pattern":       {set("denyusers", "yoho-*"), "DenyUsers yoho-* denies yoho-gate (a global DenyUsers beats the tailnet Match)", ""},
+		"DenyUsers address":       {set("denyusers", "yoho-gate@100.100.0.0/16"), "", "DenyUsers yoho-gate@100.100.0.0/16 denies yoho-gate from some addresses"},
+		"DenyUsers someone else":  {set("denyusers", "root"), "", ""},
 	} {
-		got := sshdAdmits(c.s, "yoho-gate", groups, checkTailnetPeer)
-		if c.want == "" && got != "" || c.want != "" && !strings.Contains(got, c.want) {
-			t.Errorf("%s: got %q", name, got)
+		bad, warn := sshdAdmits(c.s, "yoho-gate", groups)
+		if bad != c.bad || warn != c.warn {
+			t.Errorf("%s: got %q, %q", name, bad, warn)
 		}
+	}
+	// Address-scoped admission is a warning (doctor and install), not a failure.
+	scoped := map[string]string{"tailnet": okTailnetDump() + "allowusers yoho-gate@100.64.0.0/10\n", "groups": "yoho-gate"}
+	if w := sshdUnverified("yoho-gate", scoped); !strings.HasPrefix(w, "unverified: AllowUsers admits yoho-gate only from some addresses") {
+		t.Fatalf("unverified: %q", w)
+	}
+	if bad := judgeSSHD("yoho-gate", nil, scoped); slices.ContainsFunc(bad, func(b string) bool { return strings.Contains(b, "AllowUsers") }) {
+		t.Fatalf("address-scoped AllowUsers must not fail install: %v", bad)
 	}
 	// judgeSSHD fails install on it, with the Gate user's groups.
 	secs := map[string]string{"tailnet": okTailnetDump() + "allowusers deploy\n", "groups": "yoho-gate", "public": "denyusers yoho-gate", "publiclocal": "denyusers yoho-gate"}
@@ -671,6 +682,82 @@ func TestGateDoctorFindings(t *testing.T) {
 		m["tailnet Gate: tailscale is not installed or tailscaled is not running, so the Gate refuses every Member"] != severityError ||
 		m["tailnet Gate: cannot check sshd's effective configuration without root"] != severityWarning {
 		t.Fatalf("stale: %+v", m)
+	}
+	// Without root, an unknown RunSSH is a warning like the sshd checks.
+	noroot := strings.NewReplacer("@@prefs\n{\"RunSSH\":false}\n", "@@prefs\n", "@@sshd\nok\n", "@@sshd\nnoroot\n").Replace(healthy)
+	m = sev(gateDoctorFindings("primary", "yoho-gate", noroot))
+	if m["tailnet Gate: cannot check whether Tailscale SSH is off without sudo"] != severityWarning {
+		t.Fatalf("noroot RunSSH: %+v", m)
+	}
+	// A Gate older than gate.json is public and still gets the warning.
+	legacy := "@@legacy\n@@status\n{\"BackendState\":\"Running\",\"Self\":{}}\n@@prefs\n{\"RunSSH\":true}\n"
+	m = sev(gateDoctorFindings("primary", "yoho-gate", legacy))
+	if m["Gate: "+publicTailscaleSSHWarning] != severityWarning || m["Gate: public network (Members use restricted OpenSSH keys)"] != severityInfo {
+		t.Fatalf("legacy: %+v", m)
+	}
+	// Address-scoped AllowUsers: a doctor warning, not an error.
+	scoped := strings.Replace(healthy, "@@public\n", "allowusers yoho-gate@100.64.0.0/10\n@@public\n", 1)
+	for msg, s := range sev(gateDoctorFindings("primary", "yoho-gate", scoped)) {
+		if s == severityError || strings.HasPrefix(msg, "tailnet Gate: unverified") != (s == severityWarning) {
+			t.Errorf("scoped: %s %s", s, msg)
+		}
+	}
+}
+
+// TestGateInstallState: the install lock serializes runs, and a first
+// install's pending marker keeps a retry from looking like a legacy Gate.
+func TestGateInstallState(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "etc", "gate.lock.d")
+	run := func(script, stdin string) (string, error) {
+		c := exec.Command("/bin/sh", "-c", script)
+		c.Stdin = strings.NewReader(stdin)
+		out, err := c.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run(gateLockScript(lock, 0), "run one"); err != nil {
+		t.Fatalf("first lock: %v %s", err, out)
+	}
+	out, err := run(gateLockScript(lock, 1), "run two")
+	if err == nil || !strings.Contains(out, "run one") || !strings.Contains(out, "rm -rf") {
+		t.Fatalf("second lock: %v %s", err, out)
+	}
+	os.RemoveAll(lock)
+	if _, err := run(gateLockScript(lock, 0), "run three"); err != nil {
+		t.Fatal("lock after release")
+	}
+
+	conf, pending, sudoers := filepath.Join(dir, "gate.json"), filepath.Join(dir, "gate.pending"), filepath.Join(dir, "sudoers")
+	state := func() string {
+		out, _ := run(gateConfigScriptAt(conf, pending, sudoers, "no-such-user-yoho"), "")
+		return strings.TrimSpace(out)
+	}
+	if got := state(); got != "" {
+		t.Fatalf("fresh: %q", got)
+	}
+	os.WriteFile(sudoers, nil, 0o600)
+	if got := state(); got != "@@legacy" {
+		t.Fatalf("legacy: %q", got)
+	}
+	os.WriteFile(pending, nil, 0o600)
+	if got := state(); got != "" {
+		t.Fatalf("pending first install taken for legacy: %q", got)
+	}
+	os.WriteFile(conf, []byte(`{"network":"tailscale"}`), 0o600)
+	if c, err := parseGateConfig(state()); err != nil || c == nil || c.Network != gate.NetworkTailscale {
+		t.Fatalf("gate.json: %+v %v", c, err)
+	}
+}
+
+func TestTailnetKeyArgsAndBaseline(t *testing.T) {
+	if got := strings.Join(tailnetKeyArgs("/k"), " "); got != "-i /k -o IdentitiesOnly=yes" {
+		t.Fatalf("key args: %q", got)
+	}
+	// The baseline and the after-probe for root use the same connection.
+	s := sshdInstallScript("yoho-gate", "100.64.0.7")
+	if !strings.Contains(s, "laddr='100.64.0.7'\necho '@@baseline'; "+sshdSpec("root", checkTailnetPeer, "$laddr")) ||
+		!strings.Contains(s, "echo '@@other'; "+sshdSpec("root", checkTailnetPeer, "$laddr")) {
+		t.Fatalf("baseline and other differ:\n%s", s)
 	}
 }
 

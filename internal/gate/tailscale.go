@@ -400,9 +400,12 @@ func procPPid(pid int) (int, error) {
 // checkNotTailscaleSSH refuses a request whose process ancestry includes
 // tailscaled: the session came through Tailscale SSH (which ran a shell
 // for the Gate user), not through OpenSSH's forced command or ForceCommand,
-// so its SSH_CONNECTION and arguments cannot be trusted. Ancestry that
-// cannot be read is not a refusal: this is a cheap extra check, and the
-// tailnet Gate's RunSSH guard and the docs' policy rules are the boundary.
+// so its SSH_CONNECTION and arguments cannot be trusted. It is best-effort
+// and can be bypassed: a shell user can reparent a process to init (for
+// example with setsid and a double fork) before running sudo, and ancestry
+// that cannot be read is not a refusal. The only fix on a public Gate is a
+// Tailscale SSH policy that excludes yoho-gate, or Tailscale SSH off; a
+// tailnet Gate requires Tailscale SSH off (tailnetGuard).
 func checkNotTailscaleSSH(o Options) error {
 	anc := o.Ancestors
 	if anc == nil {

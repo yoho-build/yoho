@@ -755,6 +755,15 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	}
 	defer h.Close()
 
+	// Held from reading the recorded network until gate.json is written,
+	// so concurrent installs cannot leave sshd and gate.json disagreeing.
+	unlock, err := lockGate(ctx, h)
+	if err != nil {
+		u.Step(h.Name(), "Gate install lock %s", gateLockDir).Fail(err, "")
+		return &silentError{err}
+	}
+	defer unlock()
+
 	step := u.Step(h.Name(), "Gate network")
 	recorded, err := readGateConfig(ctx, h, user)
 	if err != nil {
@@ -784,6 +793,17 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	}
 	if choice.Switch {
 		a.warnStranded(ctx, h, network)
+	}
+	if recorded == nil {
+		// A first install: mark it, so a retry after a failure below (the
+		// Gate user and sudoers exist, gate.json does not) is not taken
+		// for a Gate older than gate.json.
+		mark := "set -eu\ninstall -d -m 0755 -o root -g root " + remote.Quote(path.Dir(GatePendingPath)) + "\n: > " + remote.Quote(GatePendingPath) + "\n"
+		if err := h.Run(ctx, remote.Cmd{Script: mark, Sudo: true}); err != nil {
+			step := u.Step(h.Name(), "Gate first-install marker %s", GatePendingPath)
+			step.Fail(err, "")
+			return &silentError{err}
+		}
 	}
 
 	step = u.Step(h.Name(), "Install %s", GateBinary)
@@ -874,7 +894,8 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	}
 	script = "set -eu\numask 0022\nd=" + remote.Quote(path.Dir(GateConfigPath)) + "\nf=" + remote.Quote(GateConfigPath) + "\n" +
 		"install -d -m 0755 -o root -g root \"$d\"\n" +
-		"t=\"$f.yoho-new\"\ntrap 'rm -f \"$t\"' EXIT\ncat > \"$t\"\nchown root:root \"$t\"\nchmod 0644 \"$t\"\nmv -f \"$t\" \"$f\"\ntrap - EXIT\n"
+		"t=\"$f.yoho-new\"\ntrap 'rm -f \"$t\"' EXIT\ncat > \"$t\"\nchown root:root \"$t\"\nchmod 0644 \"$t\"\nmv -f \"$t\" \"$f\"\ntrap - EXIT\n" +
+		"rm -f " + remote.Quote(GatePendingPath) + "\n"
 	if err := h.Run(ctx, remote.Cmd{Script: script, Stdin: bytes.NewReader(conf), Sudo: true}); err != nil {
 		step.Fail(err, "")
 		return &silentError{err}

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yoho-build/yoho/internal/gate"
 	"github.com/yoho-build/yoho/internal/remote"
@@ -343,13 +344,64 @@ func (a *app) warnStranded(ctx context.Context, h remote.Host, network string) {
 	}
 }
 
+// GatePendingPath marks a first install that has not written gate.json
+// yet, so a retry after a failure is still a first install, not a Gate
+// older than gate.json.
+const GatePendingPath = "/etc/yoho/gate.pending"
+
+// gateLockDir serializes `yoho access install` runs on a Server, from
+// reading the recorded network until gate.json is written. It is a
+// directory (atomic mkdir) because the install spans several SSH
+// sessions, which an flock held by one script cannot cover.
+const gateLockDir = "/etc/yoho/gate.lock.d"
+
+// gateLegacyCond is a shell condition: no gate.json, but a Gate was
+// installed before gate.json existed (the Gate user or its sudoers rule
+// exists) and not by an unfinished first install (pending marker).
+func gateLegacyCond(user, pending, sudoers string) string {
+	return "{ [ ! -e " + remote.Quote(pending) + " ] && { id -u " + remote.Quote(user) + " >/dev/null 2>&1 || [ -e " + remote.Quote(sudoers) + " ]; }; }"
+}
+
 // gateConfigScript prints @@gate.json with the Gate config, or @@legacy
-// when there is none but a Gate was installed before gate.json existed
-// (the Gate user or its sudoers rule exists), or nothing.
+// for a Gate older than gate.json (gateLegacyCond), or nothing.
 func gateConfigScript(user string) string {
-	return "set -u\nf=" + remote.Quote(GateConfigPath) + "\n" +
+	return gateConfigScriptAt(GateConfigPath, GatePendingPath, sudoersPath, user)
+}
+
+func gateConfigScriptAt(conf, pending, sudoers, user string) string {
+	return "set -u\nf=" + remote.Quote(conf) + "\n" +
 		"if [ -f \"$f\" ]; then echo '@@gate.json'; cat \"$f\"; echo\n" +
-		"elif id -u " + remote.Quote(user) + " >/dev/null 2>&1 || [ -e " + remote.Quote(sudoersPath) + " ]; then echo '@@legacy'\nfi\n"
+		"elif " + gateLegacyCond(user, pending, sudoers) + "; then echo '@@legacy'\nfi\n"
+}
+
+// gateLockScript takes the install lock dir, waiting up to wait seconds,
+// and records the holder from stdin. It is never reclaimed automatically
+// (reclaiming races); the error says how to remove a stale one.
+func gateLockScript(dir string, wait int) string {
+	d := remote.Quote(dir)
+	return "set -eu\nd=" + d + "\n" +
+		"install -d -m 0755 \"$(dirname \"$d\")\"\n" +
+		"waited=0\n" +
+		"until mkdir \"$d\" 2>/dev/null; do\n" +
+		"  waited=$((waited + 1))\n" +
+		"  if [ \"$waited\" -gt " + strconv.Itoa(wait) + " ]; then\n" +
+		"    echo \"another yoho access install holds $d ($(cat \"$d/holder\" 2>/dev/null || true)); if none is running, remove it with: sudo rm -rf $d\" >&2; exit 1\n" +
+		"  fi\n" +
+		"  sleep 1\n" +
+		"done\n" +
+		"cat > \"$d/holder\"\n"
+}
+
+// lockGate takes the Server-wide install lock and returns its release.
+func lockGate(ctx context.Context, h remote.Host) (func(), error) {
+	host, _ := os.Hostname()
+	holder := fmt.Sprintf("%s from %s at %s", "pid "+strconv.Itoa(os.Getpid()), host, time.Now().UTC().Format(time.RFC3339))
+	if err := h.Run(ctx, remote.Cmd{Script: gateLockScript(gateLockDir, 60), Stdin: strings.NewReader(holder), Sudo: true}); err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = h.Run(context.WithoutCancel(ctx), remote.Cmd{Script: "rm -rf " + remote.Quote(gateLockDir), Sudo: true})
+	}, nil
 }
 
 // parseGateConfig reads gateConfigScript output: nil for a first install,
@@ -469,14 +521,16 @@ const doctorLaddr = `"$(tailscale ip 2>/dev/null | head -n 1)"`
 // sshdInstallScript installs the drop-in from stdin, keeping the previous
 // one as .yoho-old until the reload succeeds (sshdReloadScript) or the
 // check fails (sshdRestoreScript). It prints @@baseline (root's effective
-// config before the change, to catch a leaking Match), checks `sshd -t`
+// config before the change, to catch a leaking Match, for the same
+// connection as the @@other section after it), checks `sshd -t`
 // (restoring on failure), and prints the sshdEffectiveScript sections.
 // Without an OpenSSH server it prints only @@absent.
 func sshdInstallScript(user, laddr string) string {
 	return "set -eu\nPATH=\"$PATH:/usr/sbin:/sbin\"\n" +
 		"if ! command -v sshd >/dev/null 2>&1; then cat >/dev/null; echo '@@absent'; exit 0; fi\n" +
 		"f=" + remote.Quote(gateSSHDConfig) + "\n" +
-		"echo '@@baseline'; " + sshdSpec("root", checkTailnetPeer, checkTailnetLocal) +
+		"laddr=" + remote.Quote(laddr) + "\n" +
+		"echo '@@baseline'; " + sshdSpec("root", checkTailnetPeer, "$laddr") +
 		"install -d -m 0755 -o root -g root \"$(dirname \"$f\")\"\n" +
 		"t=\"$f.yoho-new\"\ntrap 'rm -f \"$t\"' EXIT\ncat > \"$t\"\nchown root:root \"$t\"\nchmod 0644 \"$t\"\n" +
 		"rm -f \"$f.yoho-old\" \"$f.yoho-none\"\n" +
@@ -619,27 +673,20 @@ func listensOnTailnet(s map[string][]string, ips []netip.Addr) bool {
 }
 
 // sshdPatternMatch reports whether an sshd AllowUsers/DenyUsers pattern
-// (USER or USER@HOST, with * and ? wildcards; HOST may be a CIDR) selects
-// user connecting from peer.
-func sshdPatternMatch(pattern, user, peer string) bool {
-	u, host, hasHost := strings.Cut(pattern, "@")
-	if ok, _ := path.Match(u, user); !ok {
-		return false
-	}
-	if !hasHost {
-		return true
-	}
-	if p, err := netip.ParsePrefix(host); err == nil {
-		a, err := netip.ParseAddr(peer)
-		return err == nil && p.Contains(a)
-	}
-	ok, _ := path.Match(host, peer)
-	return ok
+// (USER or USER@HOST, with * and ? wildcards) names user, and whether it
+// is scoped to an address (HOST), which install cannot verify: it does
+// not know every Member's tailnet address.
+func sshdPatternMatch(pattern, user string) (match, scoped bool) {
+	u, _, hasHost := strings.Cut(pattern, "@")
+	ok, _ := path.Match(u, user)
+	return ok, hasHost
 }
 
-// sshdAdmits returns why sshd's user and group lists keep user (with
-// groups) out when connecting from peer, or "".
-func sshdAdmits(s map[string][]string, user string, groups []string, peer string) string {
+// sshdAdmits judges sshd's user and group lists for user (with groups).
+// bad is why sshd keeps user out from every address; warn is why it may
+// keep some tailnet peers out (an address-scoped AllowUsers or DenyUsers
+// pattern), which install reports as unverified instead of failing.
+func sshdAdmits(s map[string][]string, user string, groups []string) (bad, warn string) {
 	fields := func(k string) []string {
 		var out []string
 		for _, v := range s[k] {
@@ -657,21 +704,50 @@ func sshdAdmits(s map[string][]string, user string, groups []string, peer string
 		}
 		return ""
 	}
+	var warns []string
 	for _, p := range fields("denyusers") {
-		if sshdPatternMatch(p, user, peer) {
-			return "DenyUsers " + p + " denies " + user + " (a global DenyUsers beats the tailnet Match)"
+		switch m, scoped := sshdPatternMatch(p, user); {
+		case m && !scoped:
+			return "DenyUsers " + p + " denies " + user + " (a global DenyUsers beats the tailnet Match)", ""
+		case m:
+			warns = append(warns, "DenyUsers "+p+" denies "+user+" from some addresses")
 		}
 	}
 	if p := anyGroup(fields("denygroups")); p != "" {
-		return "DenyGroups " + p + " denies " + user
+		return "DenyGroups " + p + " denies " + user, ""
 	}
-	if allow := fields("allowusers"); len(allow) > 0 && !slices.ContainsFunc(allow, func(p string) bool { return sshdPatternMatch(p, user, peer) }) {
-		return "AllowUsers (" + strings.Join(allow, " ") + ") does not admit " + user
+	if allow := fields("allowusers"); len(allow) > 0 {
+		var only []string
+		admitted := false
+		for _, p := range allow {
+			if m, scoped := sshdPatternMatch(p, user); m && !scoped {
+				admitted = true
+			} else if m {
+				only = append(only, p)
+			}
+		}
+		switch {
+		case admitted:
+		case len(only) > 0:
+			warns = append(warns, "AllowUsers admits "+user+" only from some addresses ("+strings.Join(only, " ")+")")
+		default:
+			return "AllowUsers (" + strings.Join(allow, " ") + ") does not admit " + user, ""
+		}
 	}
 	if allow := fields("allowgroups"); len(allow) > 0 && anyGroup(allow) == "" {
-		return "AllowGroups (" + strings.Join(allow, " ") + ") admits none of " + user + "'s groups (" + strings.Join(groups, " ") + ")"
+		return "AllowGroups (" + strings.Join(allow, " ") + ") admits none of " + user + "'s groups (" + strings.Join(groups, " ") + ")", ""
 	}
-	return ""
+	return "", strings.Join(warns, "; ")
+}
+
+// sshdUnverified returns the address-scoped sshd user rules install and
+// doctor cannot check against every Member's tailnet address.
+func sshdUnverified(user string, secs map[string]string) string {
+	_, warn := sshdAdmits(sshdSettings(secs["tailnet"]), user, strings.Fields(secs["groups"]))
+	if warn == "" {
+		return ""
+	}
+	return "unverified: " + warn + "; check that it admits every Member's tailnet address"
 }
 
 // leakKeys are root's settings that the Gate's drop-in must not change.
@@ -709,7 +785,7 @@ func judgeSSHD(user string, ips []netip.Addr, secs map[string]string) []string {
 			bad = append(bad, fmt.Sprintf("tailnet peers: %s is %q, want %q", k, got, want[k]))
 		}
 	}
-	if why := sshdAdmits(tn, user, strings.Fields(secs["groups"]), checkTailnetPeer); why != "" {
+	if why, _ := sshdAdmits(tn, user, strings.Fields(secs["groups"])); why != "" {
 		bad = append(bad, "tailnet peers: "+why)
 	}
 	for _, v := range tn["acceptenv"] {
@@ -797,6 +873,9 @@ func (a *app) installTailnetSSHD(ctx context.Context, h remote.Host, user string
 		err := errors.New("the effective sshd configuration is not what a tailnet Gate needs: " + strings.Join(bad, "; "))
 		step.Fail(err, "sshd must read /etc/ssh/sshd_config.d/*.conf (an `Include` at the top of /etc/ssh/sshd_config), listen on port 22 on the tailnet, admit "+user+" in any AllowUsers/AllowGroups, and the main config must not override the drop-in; the previous drop-in was restored")
 		return &silentError{err}
+	}
+	if w := sshdUnverified(user, secs); w != "" {
+		a.ui.Warn("%s", w)
 	}
 	r, err := h.Output(ctx, remote.Cmd{Script: sshdReloadScript(), Sudo: true})
 	if err != nil || strings.TrimSpace(r) != "reloaded" {

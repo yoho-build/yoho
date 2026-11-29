@@ -19,7 +19,9 @@ func gateDoctorScript(user string) string {
 	k := remote.Quote(gateKeysPath)
 	return "set -u\nPATH=\"$PATH:/usr/sbin:/sbin\"\n" +
 		"f=" + remote.Quote(GateConfigPath) + "\n" +
-		"if [ ! -f \"$f\" ]; then echo '@@absent'; exit 0; fi\n" +
+		"if [ ! -f \"$f\" ]; then\n" +
+		"  if " + gateLegacyCond(user, GatePendingPath, sudoersPath) + "; then echo '@@legacy'\n" + tailscaleProbeScript + "  else echo '@@absent'; fi\n" +
+		"  exit 0\nfi\n" +
 		"echo '@@gate.json'; cat \"$f\"; echo\n" +
 		"echo '@@keys'; if [ -f " + k + " ]; then sha256sum " + k + " | cut -d' ' -f1; fi\n" +
 		"echo '@@ancestors'\n" + ancestorsScript(gateKeysPath) +
@@ -70,15 +72,19 @@ func checkDoctorGate(ctx context.Context, a *app, h plan.NamedHost) []doctorFind
 // forwarding off, listening on the tailnet.
 func gateDoctorFindings(server, user, out string) []doctorFinding {
 	secs := doctorSections(out)
-	if _, ok := secs["gate.json"]; !ok {
+	_, legacy := secs["legacy"]
+	raw, ok := secs["gate.json"]
+	if !ok && !legacy {
 		return nil // no Gate on this Server
 	}
 	f := func(sev, msg, hint string) doctorFinding {
 		return doctorFinding{Check: "gate", Severity: sev, Subject: server, Message: msg, Hint: hint}
 	}
-	var conf GateConfig
-	if err := json.Unmarshal([]byte(secs["gate.json"]), &conf); err != nil {
-		return []doctorFinding{f(severityError, GateConfigPath+" is not valid JSON: "+err.Error(), "run `yoho access install`")}
+	var conf GateConfig // a Gate older than gate.json is public
+	if ok {
+		if err := json.Unmarshal([]byte(raw), &conf); err != nil {
+			return []doctorFinding{f(severityError, GateConfigPath+" is not valid JSON: "+err.Error(), "run `yoho access install`")}
+		}
 	}
 	switch conf.Network {
 	case "", gate.NetworkPublic:
@@ -106,6 +112,8 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 	}
 	switch {
 	case ts == nil:
+	case !ts.RunSSHKnown && strings.TrimSpace(secs["sshd"]) == "noroot":
+		res = append(res, f(severityWarning, "tailnet Gate: cannot check whether Tailscale SSH is off without sudo", "give the deploy user sudo (servers.<name>.sudo: true) or run doctor as root"))
 	case !ts.RunSSHKnown:
 		res = append(res, f(severityError, "tailnet Gate: cannot confirm that Tailscale SSH is off, so the Gate refuses every Member", "run doctor with root (servers.<name>.sudo: true); "+tailscaleSSHHint))
 	case ts.RunSSH:
@@ -135,6 +143,9 @@ func gateDoctorFindings(server, user, out string) []doctorFinding {
 			}
 		} else {
 			res = append(res, f(severityInfo, "tailnet Gate: OpenSSH serves "+user+" only to tailnet peers, with forwarding off", ""))
+		}
+		if w := sshdUnverified(user, secs); w != "" {
+			res = append(res, f(severityWarning, "tailnet Gate: "+w, "an address-scoped AllowUsers or DenyUsers entry may keep some Members out"))
 		}
 	}
 	addr := ts.Address()

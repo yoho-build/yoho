@@ -116,7 +116,7 @@ func (a *app) openGate() (*remote.Gate, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		o.ExtraArgs = append(o.ExtraArgs, "-i", key)
+		o.ExtraArgs = append(o.ExtraArgs, tailnetKeyArgs(key)...)
 	}
 	if gateSSHOptions != nil {
 		o = gateSSHOptions(o)
@@ -858,4 +858,11 @@ func (a *app) scopedDashSource(cmd *cobra.Command, interval time.Duration) (*das
 		Releases: func(context.Context, remote.Host) ([]release.Release, error) { return nil, nil },
 	}
 	return &dash.Live{Src: src, MaxAge: interval * 4 / 5}, func() { g.Close() }, nil
+}
+
+// tailnetKeyArgs offers only Yoho's own key to a tailnet Gate: never agent
+// or default keys, which can exhaust MaxAuthTries or prompt for a
+// hardware key, and carry no authority there anyway.
+func tailnetKeyArgs(key string) []string {
+	return []string{"-i", key, "-o", "IdentitiesOnly=yes"}
 }
