@@ -75,10 +75,18 @@ func (t *TsnetGateConfig) validate() error {
 		return err
 	}
 	if t.ControlURL != "" {
-		u, err := url.Parse(t.ControlURL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return fmt.Errorf("tsnet control URL %q must be an http(s) URL", t.ControlURL)
+		if err := validControlURL(t.ControlURL); err != nil {
+			return fmt.Errorf("tsnet control URL: %w", err)
 		}
+	}
+	return nil
+}
+
+// validControlURL checks a coordination server URL (http or https).
+func validControlURL(s string) error {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("%q must be an http(s) URL", s)
 	}
 	return nil
 }
@@ -107,7 +115,7 @@ func gateCmd(_ *globals) *cobra.Command {
 				return err
 			}
 			if rollout != "" && conf.Network == gate.NetworkTsnet {
-				if err := gate.RolloutCallerCheck(os.Getenv); err != nil {
+				if err := gate.RootCallerCheck(os.Getenv, "a tsnet Gate rollout worker"); err != nil {
 					return err
 				}
 			}

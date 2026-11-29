@@ -184,6 +184,8 @@ func TestTsnetScriptsAgainstFakes(t *testing.T) {
 	state := filepath.Join(root, "var", "lib", "yoho-gate-tsnet")
 	unit := filepath.Join(root, "etc", "systemd", "system", gate.TsnetUnit)
 	key := filepath.Join(root, "etc", "yoho", "gate-tsnet.authkey")
+	conf := filepath.Join(root, "etc", "yoho", "gate-tsnet.json")
+	sd := t.TempDir() // a running systemd
 
 	// The state dir is made 0700, and an existing one is tightened.
 	out, err := runScript(t, bin, tsnetPrepareScriptAt(state, gate.TsnetUnit, false), "")
@@ -240,14 +242,15 @@ func TestTsnetScriptsAgainstFakes(t *testing.T) {
 	os.MkdirAll(filepath.Dir(unit), 0o755)
 	os.RemoveAll(state)
 	os.Remove(key)
-	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, false), ""); strings.TrimSpace(out) != "none" {
+	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, false), ""); strings.TrimSpace(out) != "none" {
 		t.Fatalf("remove nothing: %s", out)
 	}
 	os.WriteFile(unit, []byte(tsnetUnitFile()), 0o644)
 	os.WriteFile(key, []byte(secret), 0o600)
+	os.WriteFile(conf, []byte("{}"), 0o600)
 	os.MkdirAll(state, 0o700)
 	os.Remove(log)
-	out, err = runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, false), "")
+	out, err = runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, false), "")
 	if err != nil || strings.TrimSpace(out) != "removed" {
 		t.Fatalf("remove: %v %s", err, out)
 	}
@@ -257,16 +260,19 @@ func TestTsnetScriptsAgainstFakes(t *testing.T) {
 	if _, err := os.Stat(key); err == nil {
 		t.Fatal("key kept")
 	}
+	if _, err := os.Stat(conf); err == nil {
+		t.Fatal("node config kept")
+	}
 	if _, err := os.Stat(state); err != nil {
 		t.Fatal("state removed without purge")
 	}
 	if b, _ := os.ReadFile(log); !strings.Contains(string(b), "systemctl disable --now yoho-gate-tsnet.service") || !strings.Contains(string(b), "daemon-reload") {
 		t.Fatalf("calls: %s", b)
 	}
-	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, false), ""); strings.TrimSpace(out) != "none" {
+	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, false), ""); strings.TrimSpace(out) != "none" {
 		t.Fatalf("remove again: %s", out)
 	}
-	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); strings.TrimSpace(out) != "removed" {
+	if out, _ := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, true), ""); strings.TrimSpace(out) != "removed" {
 		t.Fatalf("purge: %s", out)
 	}
 	if _, err := os.Stat(state); err == nil {
@@ -757,39 +763,51 @@ func TestMemberHostname(t *testing.T) {
 	}
 }
 
-func TestTsnetClientConfigExplicitMeansEmbedded(t *testing.T) {
-	for _, k := range []string{"TS_AUTHKEY", "YOHO_TSNET", "YOHO_TSNET_TAGS", "TS_CONTROL_URL"} {
+func TestTsnetClientConfig(t *testing.T) {
+	for _, k := range []string{"TS_AUTHKEY", "YOHO_TSNET_TAGS", "TS_CONTROL_URL"} {
 		t.Setenv(k, "")
 	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	a := tsnetApp(config.Destination{})
-	if s := a.tsnetClientConfig(); s.Explicit || s.Err != nil {
+	s := a.tsnetClientConfig()
+	if s.Err != nil || s.Ephemeral || s.ControlURL != "" || !strings.HasPrefix(s.Hostname, "yoho-member") || !strings.HasSuffix(s.StateDir, filepath.Join("yoho", "tsnet")) {
 		t.Fatalf("plain: %+v", s)
 	}
-	t.Setenv("TS_CONTROL_URL", "https://hs.example.com")
-	if s := a.tsnetClientConfig(); !s.Explicit {
-		t.Fatal("TS_CONTROL_URL did not ask for the embedded node")
+	// The control server reaches the node's config: gate_tsnet_control_url,
+	// with TS_CONTROL_URL taking precedence (a headscale key never goes to
+	// Tailscale's control plane).
+	a = tsnetApp(config.Destination{GateTsnetControlURL: "https://hs.example.com"})
+	if c := tsnodeConfig(a.tsnetClientConfig(), "/state"); c.ControlURL != "https://hs.example.com" || c.Dir != "/state" {
+		t.Fatalf("yoho file control URL: %+v", c)
+	}
+	t.Setenv("TS_CONTROL_URL", "https://hs2.example.com")
+	if c := tsnodeConfig(a.tsnetClientConfig(), "/state"); c.ControlURL != "https://hs2.example.com" {
+		t.Fatalf("TS_CONTROL_URL: %+v", c)
+	}
+	t.Setenv("TS_CONTROL_URL", "ftp://x")
+	if s := a.tsnetClientConfig(); s.Err == nil {
+		t.Fatal("bad control URL accepted")
 	}
 	t.Setenv("TS_CONTROL_URL", "")
 	t.Setenv("YOHO_TSNET_TAGS", "tag:yoho-ci")
-	if s := a.tsnetClientConfig(); !s.Explicit || s.Tags[0] != "tag:yoho-ci" {
+	if s := a.tsnetClientConfig(); s.Tags[0] != "tag:yoho-ci" {
 		t.Fatal("YOHO_TSNET_TAGS")
 	}
-	t.Setenv("YOHO_TSNET", "host")
-	if s := a.tsnetClientConfig(); s.Err == nil {
-		t.Fatal("host mode with embedded settings accepted")
-	}
-	t.Setenv("YOHO_TSNET", "")
 	t.Setenv("YOHO_TSNET_TAGS", "")
 	t.Setenv("TS_AUTHKEY", "tskey-client-x")
-	if s := a.tsnetClientConfig(); !s.Explicit || !s.Ephemeral || s.Hostname != "yoho-ci" || s.Tags[0] != "tag:yoho-ci" {
+	if s := a.tsnetClientConfig(); !s.Ephemeral || s.Hostname != "yoho-ci" || s.Tags[0] != "tag:yoho-ci" {
 		t.Fatalf("CI: %+v", s)
 	}
-	// Without a config dir only the embedded, non-ephemeral node fails.
+	if c := tsnodeConfig(a.tsnetClientConfig(), "/tmp/x"); !c.Ephemeral || !c.Memory || c.AuthKey != "tskey-client-x" {
+		t.Fatalf("CI node: %+v", c)
+	}
+	// Without a config dir only a node that keeps state fails, and only
+	// when it starts.
 	t.Setenv("TS_AUTHKEY", "")
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
-	if s := a.tsnetClientConfig(); s.Err != nil {
-		t.Fatalf("no config dir broke host mode: %v", s.Err)
+	if s := a.tsnetClientConfig(); s.Err != nil || s.StateErr == nil {
+		t.Fatalf("no config dir: %+v", s)
 	}
 }
 
@@ -799,13 +817,14 @@ func TestTsnetRemoveRefusesARunningUnit(t *testing.T) {
 	bin, _ := fakeSystemBin(t)
 	root := t.TempDir()
 	unit, key, state := filepath.Join(root, "unit"), filepath.Join(root, "key"), filepath.Join(root, "state")
+	conf, sd := filepath.Join(root, "gate-tsnet.json"), t.TempDir()
 	os.WriteFile(unit, []byte("x"), 0o644)
 	os.WriteFile(key, []byte("x"), 0o600)
 	os.MkdirAll(state, 0o700)
 	active := filepath.Join(root, "active")
 	os.WriteFile(active, []byte("active\n"), 0o644)
 	t.Setenv("FAKE_ACTIVE_FILE", active)
-	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err == nil || !strings.Contains(out, "did not stop") {
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, true), ""); err == nil || !strings.Contains(out, "did not stop") {
 		t.Fatalf("remove: %v %s", err, out)
 	}
 	if _, err := runScript(t, bin, tsnetPrepareScriptAt(state, gate.TsnetUnit, true), ""); err == nil {
@@ -818,7 +837,7 @@ func TestTsnetRemoveRefusesARunningUnit(t *testing.T) {
 	}
 	// The stop command's error is reported, not discarded.
 	t.Setenv("FAKE_STOP_FAIL", "1")
-	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err == nil || !strings.Contains(out, "Job for unit failed") || !strings.Contains(out, "ActiveState=active") {
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, true), ""); err == nil || !strings.Contains(out, "Job for unit failed") || !strings.Contains(out, "ActiveState=active") {
 		t.Fatalf("stop error: %v %s", err, out)
 	}
 	t.Setenv("FAKE_STOP_FAIL", "")
@@ -826,7 +845,7 @@ func TestTsnetRemoveRefusesARunningUnit(t *testing.T) {
 	os.WriteFile(active, []byte("inactive\n"), 0o644)
 	for _, show := range []string{"fail", "empty"} {
 		t.Setenv("FAKE_SHOW", show)
-		if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err == nil || !strings.Contains(out, "did not stop") {
+		if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, true), ""); err == nil || !strings.Contains(out, "did not stop") {
 			t.Fatalf("show %s: remove %v %s", show, err, out)
 		}
 		if _, err := runScript(t, bin, tsnetPrepareScriptAt(state, gate.TsnetUnit, true), ""); err == nil {
@@ -837,16 +856,16 @@ func TestTsnetRemoveRefusesARunningUnit(t *testing.T) {
 		}
 	}
 	t.Setenv("FAKE_SHOW", "")
-	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, true), ""); err != nil || strings.TrimSpace(out) != "removed" {
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, true), ""); err != nil || strings.TrimSpace(out) != "removed" {
 		t.Fatalf("stopped: %v %s", err, out)
 	}
 	// No unit file, but systemd still runs the unit: not "none".
 	os.WriteFile(active, []byte("active\n"), 0o644)
-	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, false), ""); err == nil || !strings.Contains(out, "did not stop") {
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, false), ""); err == nil || !strings.Contains(out, "did not stop") {
 		t.Fatalf("loaded without a file: %v %s", err, out)
 	}
 	os.WriteFile(active, []byte("failed\n"), 0o644)
-	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, state, false), ""); err != nil || strings.TrimSpace(out) != "none" {
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, sd, false), ""); err != nil || strings.TrimSpace(out) != "none" {
 		t.Fatalf("failed unit, no files: %v %s", err, out)
 	}
 	// Retiring the OpenSSH Gate is idempotent.
@@ -966,10 +985,12 @@ func TestInstallTsnetRetiresSudoersBeforeSSHD(t *testing.T) {
 	tsnetPollInterval = time.Millisecond
 	t.Cleanup(func() { tsnetPollInterval = old })
 	conf := &TsnetGateConfig{Hostname: "yoho-gate-web-1", Tag: "tag:yoho-gate"}
-	up := runningStatus()
-	up.BinarySHA256, up.ConfigSHA256 = "b1", "c1"
-	sums := map[string]string{"sums": "b1  " + GateBinary + "\nc1  " + GateConfigPath}
 	a := tsnetApp(config.Destination{})
+	sc, _ := json.Marshal(tsnetServeConfig{Root: a.root(), TsnetGateConfig: *conf})
+	c1 := fmt.Sprintf("%x", sha256.Sum256(sc))
+	up := runningStatus()
+	up.BinarySHA256, up.ConfigSHA256 = "b1", c1
+	sums := map[string]string{"sums": "b1  " + GateBinary + "\n" + c1 + "  " + gate.TsnetConfigPath}
 	var buf bytes.Buffer
 	a.ui = ui.New(&buf, ui.Human, false)
 	recorded := &GateConfig{Root: a.root(), Network: "tsnet", Tsnet: conf}
@@ -978,9 +999,17 @@ func TestInstallTsnetRetiresSudoersBeforeSSHD(t *testing.T) {
 		t.Fatalf("%v\n%s", err, buf.String())
 	}
 	retireMark := retireOpenSSHGateScript(sudoersPath, gateKeysPath)
-	sud, sshd := h.index(retireMark), h.index("reload_sshd")
+	gateJSON := "f=" + remote.Quote(GateConfigPath)
+	sud, sshd, sw := h.index(retireMark), h.index("reload_sshd"), h.index(gateJSON)
 	if sud < 0 || sshd < 0 || sud > sshd {
 		t.Fatalf("sudoers at %d, sshd at %d", sud, sshd)
+	}
+	// gate.json says tsnet only once the node serves, before the retiring.
+	if sw < 0 || sw > sud || h.index("@@tsnet-status") > sw {
+		t.Fatalf("gate.json switched at %d (retire %d)", sw, sud)
+	}
+	if h.index("f="+remote.Quote(gate.TsnetConfigPath)) >= 0 {
+		t.Fatal("rewrote an unchanged node config")
 	}
 	if !strings.Contains(buf.String(), "sshd could not be reloaded") || !strings.Contains(buf.String(), "yoho doctor") {
 		t.Fatalf("no reload warning:\n%s", buf.String())
@@ -993,26 +1022,29 @@ func TestInstallTsnetRetiresSudoersBeforeSSHD(t *testing.T) {
 	// An interrupted reinstall left a new binary that the running process
 	// did not start from: this run restarts it.
 	stale := runningStatus()
-	stale.BinarySHA256, stale.ConfigSHA256 = "b0", "c1"
+	stale.BinarySHA256, stale.ConfigSHA256 = "b0", c1
 	h = &installHost{probe: probeOutput("active", stale, sums), retire: "none\n", sshd: "none\n"}
 	buf.Reset()
 	a.installTsnetGate(context.Background(), h, recorded, conf, tsnetInstallFlags{LoginTimeout: 10 * time.Millisecond}, false)
 	if h.index("[ 1 = 1 ]; then systemctl restart") < 0 || !strings.Contains(buf.String(), "not "+GateBinary+" as installed") {
 		t.Fatalf("stale binary not restarted:\n%s", buf.String())
 	}
+	if strings.Contains(buf.String(), "Retire the OpenSSH Gate") {
+		t.Fatalf("a retire step with nothing to retire:\n%s", buf.String())
+	}
 
 	// A node without its tag is not ready: no success, and the OpenSSH
 	// Gate stays.
 	untagged := runningStatus()
 	untagged.Tags = nil
-	untagged.BinarySHA256, untagged.ConfigSHA256 = "b1", "c1"
+	untagged.BinarySHA256, untagged.ConfigSHA256 = "b1", c1
 	h = &installHost{probe: probeOutput("active", untagged, sums), retire: "removed\n", sshd: "removed\n"}
 	buf.Reset()
 	err := a.installTsnetGate(context.Background(), h, recorded, conf, tsnetInstallFlags{LoginTimeout: 20 * time.Millisecond}, false)
-	if err == nil || h.index(retireMark) >= 0 || h.index("reload_sshd") >= 0 || strings.Contains(buf.String(), "tsnet Gate installed") {
+	if err == nil || h.index(retireMark) >= 0 || h.index("reload_sshd") >= 0 || h.index(gateJSON) >= 0 || strings.Contains(buf.String(), "tsnet Gate installed") {
 		t.Fatalf("untagged node: %v\n%s", err, buf.String())
 	}
-	if !strings.Contains(buf.String(), "tagOwners") || !strings.Contains(buf.String(), "does not carry tag:yoho-gate") {
+	if !strings.Contains(buf.String(), "tagOwners") || !strings.Contains(buf.String(), "does not carry tag:yoho-gate") || !strings.Contains(buf.String(), "was not switched to tsnet") {
 		t.Fatalf("tag hint:\n%s", buf.String())
 	}
 }
@@ -1020,7 +1052,7 @@ func TestInstallTsnetRetiresSudoersBeforeSSHD(t *testing.T) {
 func TestTsnetStaleReason(t *testing.T) {
 	up := runningStatus()
 	up.BinarySHA256, up.ConfigSHA256 = "b1", "c1"
-	sums := "b1  " + GateBinary + "\nc1  " + GateConfigPath
+	sums := "b1  " + GateBinary + "\nc1  " + gate.TsnetConfigPath
 	for name, c := range map[string]struct {
 		active string
 		st     func(*tsnetServeStatus)
@@ -1058,7 +1090,17 @@ func TestTsnetRetireSSHDScript(t *testing.T) {
 	if out, err := runScript(t, bin, tsnetRetireSSHDScript(f, m, false), ""); err != nil || strings.TrimSpace(out) != "none" {
 		t.Fatalf("none: %v %s", err, out)
 	}
+	// The marker is written before the drop-in goes: a script that cannot
+	// write it leaves the drop-in in place.
 	os.WriteFile(f, []byte("Match User yoho-gate\n"), 0o644)
+	blocked := filepath.Join(root, "blocked")
+	os.WriteFile(blocked, nil, 0o644)
+	if _, err := runScript(t, bin, tsnetRetireSSHDScript(f, filepath.Join(blocked, "pending"), false), ""); err == nil {
+		t.Fatal("marker under a file accepted")
+	}
+	if _, err := os.Stat(f); err != nil {
+		t.Fatal("drop-in removed before the marker was written")
+	}
 	t.Setenv("FAKE_RELOAD_FAIL", "1")
 	if out, err := runScript(t, bin, tsnetRetireSSHDScript(f, m, false), ""); err != nil || strings.TrimSpace(out) != "noreload" {
 		t.Fatalf("noreload: %v %s", err, out)
@@ -1087,5 +1129,67 @@ func TestTsnetRetireSSHDScript(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("doctor does not flag a pending sshd reload")
+	}
+}
+
+// A Server with systemctl but no running systemd (a container): removing
+// a tsnet Gate that was never there is a no-op, so public and tailscale
+// installs work; tsnet files there fail with a hint, nothing deleted.
+func TestTsnetRemoveWithoutSystemd(t *testing.T) {
+	bin, log := fakeSystemBin(t)
+	root := t.TempDir()
+	unit, key, conf, state := filepath.Join(root, "unit"), filepath.Join(root, "key"), filepath.Join(root, "gate-tsnet.json"), filepath.Join(root, "state")
+	noSystemd := filepath.Join(root, "no-systemd")
+	if out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, noSystemd, false), ""); err != nil || strings.TrimSpace(out) != "none" {
+		t.Fatalf("no files: %v %s", err, out)
+	}
+	if b, _ := os.ReadFile(log); len(b) != 0 {
+		t.Fatalf("systemctl called without systemd: %s", b)
+	}
+	for _, p := range []string{conf, state} {
+		if p == state {
+			os.MkdirAll(state, 0o700)
+		} else {
+			os.WriteFile(p, []byte("{}"), 0o600)
+		}
+		out, err := runScript(t, bin, tsnetRemoveScriptAt(gate.TsnetUnit, unit, key, conf, state, noSystemd, true), "")
+		if err == nil || !strings.Contains(out, "systemd is not running") || !strings.Contains(out, "by hand") {
+			t.Fatalf("%s without systemd: %v %s", p, err, out)
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s deleted", p)
+		}
+		os.RemoveAll(p)
+	}
+}
+
+// A changed node config goes to gate-tsnet.json (never gate.json first).
+func TestInstallTsnetWritesItsOwnConfig(t *testing.T) {
+	old := tsnetPollInterval
+	tsnetPollInterval = time.Millisecond
+	t.Cleanup(func() { tsnetPollInterval = old })
+	conf := &TsnetGateConfig{Hostname: "yoho-gate-web-1", Tag: "tag:yoho-gate"}
+	a := tsnetApp(config.Destination{})
+	untagged := runningStatus()
+	untagged.Tags = nil
+	h := &installHost{probe: probeOutput("active", untagged, nil)}
+	a.installTsnetGate(context.Background(), h, nil, conf, tsnetInstallFlags{LoginTimeout: 10 * time.Millisecond}, false)
+	w := h.index("f=" + remote.Quote(gate.TsnetConfigPath))
+	if w < 0 || h.index("f="+remote.Quote(GateConfigPath)) >= 0 || h.index("[ 1 = 1 ]; then systemctl restart") < w {
+		t.Fatalf("node config at %d; scripts:\n%s", w, strings.Join(h.ran, "\n---\n"))
+	}
+}
+
+func TestSelfNodeIDNeedsTheTag(t *testing.T) {
+	st := &runningStatus().Status
+	if id, err := selfNodeID(st, "tag:yoho-gate"); err != nil || id != "nGate" {
+		t.Fatalf("%s %v", id, err)
+	}
+	if _, err := selfNodeID(st, "tag:edge"); err == nil || !strings.Contains(err.Error(), "does not carry tag:edge") {
+		t.Fatalf("wrong tag: %v", err)
+	}
+	st.BackendState = "NeedsLogin"
+	if _, err := selfNodeID(st, "tag:yoho-gate"); err == nil {
+		t.Fatal("not logged in")
 	}
 }

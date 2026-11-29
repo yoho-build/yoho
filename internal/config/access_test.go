@@ -53,7 +53,8 @@ destinations:
   ts: {servers: [a], access: scoped, gate_network: tailscale, gate_address: web-1.tail1234.ts.net}
   ip: {servers: [a], gate_network: public, gate_address: "100.64.0.7"}
   v6: {servers: [a], gate_address: "[fd7a:115c:a1e0::7]:22"}
-  bad: {servers: [a], gate_network: wireguard, gate_address: "yoho-gate@host;id"}
+  bad: {servers: [a], gate_network: wireguard, gate_address: "yoho-gate@host;id", gate_tsnet_control_url: "ftp://x"}
+  hs: {servers: [a], gate_network: tsnet, gate_tsnet_control_url: "https://headscale.example.com"}
 `), "t")
 	if err != nil {
 		t.Fatal(err)
@@ -66,12 +67,13 @@ destinations:
 	for _, want := range []string{
 		`destinations.bad.gate_network "wireguard" must be tsnet, public or tailscale`,
 		`destinations.bad.gate_address "yoho-gate@host;id" must be a host or host:port`,
+		`destinations.bad.gate_tsnet_control_url "ftp://x" must be an http(s) URL`,
 	} {
 		if !strings.Contains(j, want) {
 			t.Errorf("missing %q in:\n%s", want, j)
 		}
 	}
-	for _, ok := range []string{"destinations.ts", "destinations.ip", "destinations.v6"} {
+	for _, ok := range []string{"destinations.ts", "destinations.ip", "destinations.v6", "destinations.hs"} {
 		if strings.Contains(j, ok) {
 			t.Errorf("%s rejected:\n%s", ok, j)
 		}

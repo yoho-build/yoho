@@ -21,8 +21,9 @@ import (
 )
 
 // The Member side of a tsnet Gate (ADR 0023): a plain TCP connection to
-// yoho-gate-<server>:7022 over the tailnet, through the host's tailscaled
-// when it is up, else through an embedded tsnet node of this CLI.
+// yoho-gate-<server>:7022 over the tailnet, always through this CLI's own
+// embedded tsnet node (its own tailnet device, yoho-member-<host>), never
+// the host's tailscaled or routing table.
 
 // tsnetGate reports whether Members reach the Gate through its own node.
 func (a *app) tsnetGate() bool { return a.dest.GateNetwork == gate.NetworkTsnet }
@@ -78,8 +79,7 @@ func (a *app) openTsnetGate() (*remote.Gate, string, error) {
 	return remote.NewGateDialer(a.dest.Servers[0], addr, dial, a.cfg.App, a.destName), addr + " (tsnet)", nil
 }
 
-// tailnetPath is a way onto the tailnet: this machine's tailscaled or the
-// CLI's own node. Dial connects over the tailnet transport only (never the
+// tailnetPath is the way onto the tailnet: the CLI's own node. Dial connects over the tailnet transport only (never the
 // host's routing table) and the conn names the peer as its remote
 // address; WhoIs asks the same node who owns an address.
 type tailnetPath interface {
@@ -212,20 +212,15 @@ func pickGatePeer(peers []tsnode.Peer, host, tag string) (tsnode.Peer, error) {
 	return tsnode.Peer{}, fmt.Errorf("no node named %s on the tailnet this machine is on (is the Gate's node up, and does the tailnet policy let you see it?)", host)
 }
 
-// tsnetClientSettings is how this CLI joins the tailnet.
+// tsnetClientSettings is how this CLI's own tailnet node joins.
 type tsnetClientSettings struct {
-	// Mode: auto (host tailscaled if running, else embedded), host or
-	// embedded ($YOHO_TSNET). An explicit embedded setting (TS_AUTHKEY,
-	// --tailscale-auth-key-file, YOHO_TSNET_TAGS, TS_CONTROL_URL) makes
-	// auto embedded.
-	Mode      string
-	Explicit  bool
-	AuthKey   string
-	Ephemeral bool
-	Tags      []string
-	StateDir  string
-	// StateErr is why there is no state dir; it matters only for an
-	// embedded node that is not ephemeral.
+	AuthKey    string
+	Ephemeral  bool
+	Tags       []string
+	ControlURL string
+	StateDir   string
+	// StateErr is why there is no state dir; it matters only for a node
+	// that is not ephemeral.
 	StateErr error
 	Hostname string
 	// OnAuthURL prints the login URL of an interactive login (once).
@@ -262,28 +257,30 @@ func memberHostname(host string) string {
 
 // tsnetClientConfig reads the settings: TS_AUTHKEY from the environment
 // (an ephemeral node: CI), else the --tailscale-auth-key-file, else an
-// interactive login whose URL is printed once; state under
+// interactive login whose URL is printed once; the control server from
+// TS_CONTROL_URL, else gate_tsnet_control_url (headscale); state under
 // <user config dir>/yoho/tsnet (0700) unless the node is ephemeral.
 func (a *app) tsnetClientConfig() tsnetClientSettings {
-	s := tsnetClientSettings{Mode: strings.TrimSpace(os.Getenv("YOHO_TSNET"))}
-	switch s.Mode {
-	case "", "auto", "host", "embedded":
-	default:
-		s.Err = fmt.Errorf("YOHO_TSNET=%q must be auto, host or embedded", s.Mode)
-		return s
-	}
+	var s tsnetClientSettings
 	if v := strings.TrimSpace(os.Getenv("TS_AUTHKEY")); v != "" {
-		s.AuthKey, s.Ephemeral, s.Explicit = v, true, true
+		s.AuthKey, s.Ephemeral = v, true
 	} else if p := a.g.tailscaleAuthKeyFile; p != "" {
 		k, err := readAuthKeyFile(p)
 		if err != nil {
 			s.Err = err
 			return s
 		}
-		s.AuthKey, s.Explicit = k, true
+		s.AuthKey = k
 	}
-	if strings.TrimSpace(os.Getenv("TS_CONTROL_URL")) != "" {
-		s.Explicit = true
+	s.ControlURL = strings.TrimSpace(os.Getenv("TS_CONTROL_URL"))
+	if s.ControlURL == "" {
+		s.ControlURL = a.dest.GateTsnetControlURL
+	}
+	if s.ControlURL != "" {
+		if err := validControlURL(s.ControlURL); err != nil {
+			s.Err = fmt.Errorf("TS_CONTROL_URL or gate_tsnet_control_url: %w", err)
+			return s
+		}
 	}
 	for _, t := range strings.Split(os.Getenv("YOHO_TSNET_TAGS"), ",") {
 		if t = strings.TrimSpace(t); t != "" {
@@ -291,12 +288,8 @@ func (a *app) tsnetClientConfig() tsnetClientSettings {
 				s.Err = fmt.Errorf("YOHO_TSNET_TAGS: %w", err)
 				return s
 			}
-			s.Tags, s.Explicit = append(s.Tags, t), true
+			s.Tags = append(s.Tags, t)
 		}
-	}
-	if s.Mode == "host" && s.Explicit {
-		s.Err = errors.New("YOHO_TSNET=host uses this machine's tailscaled, but TS_AUTHKEY, --tailscale-auth-key-file, YOHO_TSNET_TAGS or TS_CONTROL_URL asks for Yoho's own node; unset one of them")
-		return s
 	}
 	// An OAuth client secret mints a key for tagged nodes only.
 	if strings.HasPrefix(s.AuthKey, "tskey-client-") && len(s.Tags) == 0 {
@@ -313,7 +306,7 @@ func (a *app) tsnetClientConfig() tsnetClientSettings {
 	}
 	ui := a.ui
 	s.OnAuthURL = func(u string) {
-		ui.Warn("this machine is not on the tailnet: log Yoho's own tailnet node in at %s (or set TS_AUTHKEY, or start tailscaled)", u)
+		ui.Warn("this machine's Yoho tailnet node is not logged in: log it in at %s (once; it joins the tailnet as %s), or set TS_AUTHKEY", u, s.Hostname)
 	}
 	return s
 }
@@ -344,7 +337,7 @@ type tailnetClient struct {
 	done bool
 }
 
-// path picks the tailnet path once per process.
+// path starts this process's tailnet node once.
 func (c *tailnetClient) path(ctx context.Context, s tsnetClientSettings) (tailnetPath, error) {
 	if s.Err != nil {
 		return nil, s.Err
@@ -360,23 +353,10 @@ func (c *tailnetClient) path(ctx context.Context, s tsnetClientSettings) (tailne
 	return c.p, c.err
 }
 
-// setup picks the host's tailscaled or starts the embedded node.
+// setup starts the CLI's embedded node.
 func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error {
-	if s.Mode == "host" || s.Mode != "embedded" && !s.Explicit {
-		host := tsnode.NewHost()
-		if hostTailscaleRunning(ctx, host) {
-			c.p = hostTailnet{host}
-			return nil
-		}
-		if s.Mode == "host" {
-			if !tsnode.Available {
-				return fmt.Errorf("YOHO_TSNET=host: %w", tsnode.ErrUnavailable)
-			}
-			return errors.New("YOHO_TSNET=host, but this machine's tailscaled is not running and logged in (`tailscale status`)")
-		}
-	}
 	if !tsnode.Available {
-		return fmt.Errorf("%w; start tailscaled on this machine instead", tsnode.ErrUnavailable)
+		return tsnode.ErrUnavailable
 	}
 	dir := s.StateDir
 	if !s.Ephemeral && s.StateErr != nil {
@@ -395,7 +375,7 @@ func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error 
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
-	node, err := tsnode.New(tsnode.Config{Dir: dir, Hostname: s.Hostname, AuthKey: s.AuthKey, Tags: s.Tags, Ephemeral: s.Ephemeral, Memory: s.Ephemeral})
+	node, err := tsnode.New(tsnodeConfig(s, dir))
 	if err != nil {
 		return err
 	}
@@ -407,6 +387,12 @@ func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error 
 	}
 	c.node, c.p = node, node
 	return nil
+}
+
+// tsnodeConfig is the embedded node's configuration for settings s and
+// state dir.
+func tsnodeConfig(s tsnetClientSettings, dir string) tsnode.Config {
+	return tsnode.Config{Dir: dir, Hostname: s.Hostname, AuthKey: s.AuthKey, Tags: s.Tags, Ephemeral: s.Ephemeral, Memory: s.Ephemeral, ControlURL: s.ControlURL}
 }
 
 // close stops the embedded node, if any, and removes an ephemeral node's
@@ -425,21 +411,9 @@ func (c *tailnetClient) close() {
 	c.p, c.done, c.err = nil, false, nil
 }
 
-// hostTailnet is this machine's tailscaled, over its LocalAPI: peers,
-// WhoIs and dials (through tailscaled's own transport, as `tailscale nc`).
-type hostTailnet struct{ *tsnode.Host }
-
-// hostTailscaleRunning reports a local tailscaled that is up and logged in.
-func hostTailscaleRunning(ctx context.Context, h *tsnode.Host) bool {
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	st, err := h.Status(cctx)
-	return err == nil && st.Running()
-}
-
 // tsnetGateHint is the step hint when a tsnet Gate cannot be reached.
 func (a *app) tsnetGateHint(addr string) string {
 	return "check that the Gate's node is up (`yoho doctor` for the operator), that the tailnet policy grants you tcp:" + strconv.Itoa(gate.DefaultTsnetPort) +
 		" on the Gate's tag (" + a.tsnetTag() + "), and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); the CLI dials " + addr +
-		" through this machine's tailscaled, or its own node (TS_AUTHKEY, --tailscale-auth-key-file or a login URL)"
+		" through its own tailnet node (yoho-member-<host>: a login URL once, or TS_AUTHKEY / --tailscale-auth-key-file)"
 }

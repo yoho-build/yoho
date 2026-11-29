@@ -41,6 +41,10 @@ const (
 	// TsnetAuthKeyPath holds the auth key for the node's first login,
 	// root-owned 0600; `yoho gate serve` removes it once the node is up.
 	TsnetAuthKeyPath = "/etc/yoho/gate-tsnet.authkey"
+	// TsnetConfigPath is `yoho gate serve`'s own settings (Yoho root,
+	// hostname, port, tag, control URL). gate.json switches to tsnet only
+	// once the node serves, so an OpenSSH Gate keeps working meanwhile.
+	TsnetConfigPath = "/etc/yoho/gate-tsnet.json"
 	// TsnetUnit is the systemd unit running `yoho gate serve`.
 	TsnetUnit = "yoho-gate-tsnet.service"
 	// TsnetHostnamePrefix starts the node's default hostname.
@@ -600,22 +604,23 @@ func RunGateProcess(exe string, args []string, conn net.Conn, h *TsnetHandoff, s
 	return waitErr
 }
 
-// RolloutCallerCheck guards `yoho gate --rollout` on a tsnet Gate. There
-// the worker is only ever started by a Gate process (forked by `yoho gate
-// serve`, root, with a clean environment): it must run as root with root
-// as its real user, and not through sudo. A leftover sudoers rule from an
-// OpenSSH Gate cannot start one.
-func RolloutCallerCheck(getenv func(string) string) error {
-	return checkRolloutCaller(getenv, os.Getuid(), os.Geteuid())
+// RootCallerCheck guards the tsnet Gate's root entry points that nothing
+// but root itself starts: `yoho gate serve` (the systemd unit) and `yoho
+// gate --rollout` (started by a Gate process with a clean environment).
+// The real and effective user must be root, and not through sudo, so a
+// sudoers rule left from an OpenSSH Gate cannot start either. what names
+// the entry point in the error.
+func RootCallerCheck(getenv func(string) string, what string) error {
+	return checkRootCaller(getenv, os.Getuid(), os.Geteuid(), what)
 }
 
-func checkRolloutCaller(getenv func(string) string, uid, euid int) error {
+func checkRootCaller(getenv func(string) string, uid, euid int, what string) error {
 	if uid != 0 || euid != 0 {
-		return errors.New("a tsnet Gate rollout worker must run as root, started by the Gate")
+		return errors.New(what + " must run as root (real and effective user)")
 	}
 	for _, k := range []string{"SUDO_USER", "SUDO_UID", "SUDO_COMMAND"} {
 		if getenv(k) != "" {
-			return errors.New("a tsnet Gate rollout worker is started only by the Gate, not through sudo")
+			return errors.New(what + " refuses to run through sudo (" + k + " is set)")
 		}
 	}
 	return nil

@@ -113,7 +113,7 @@ func TestTsnetGateIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &gate.TsnetServer{Peer: tsnetPeer{gateNode}, Listener: ln, Logf: t.Logf,
+	srv := &gate.TsnetServer{Peer: tsnetPeer{n: gateNode, tag: "tag:yoho-gate"}, Listener: ln, Logf: t.Logf,
 		Handle: func(ctx context.Context, conn net.Conn, h *gate.TsnetHandoff) {
 			defer conn.Close()
 			gate.Serve(ctx, gate.Options{
@@ -142,7 +142,7 @@ func TestTsnetGateIntegration(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if g.Target() != "yoho-gate-web-1:7022" {
+		if g.Target() != a.tsnetGateAddr() {
 			t.Fatalf("target %s", g.Target())
 		}
 		var h gate.HelloResult
@@ -199,6 +199,20 @@ func TestTsnetGateIntegration(t *testing.T) {
 	// refused before any Gate process starts.
 	if _, err = hello(mixedPath{peers: userNode, dial: gateNode}, dest); !errors.As(err, &ge) || !strings.Contains(ge.Message, "came from the Gate's own node") {
 		t.Fatalf("own node: %v", err)
+	}
+
+	// A serve whose node lacks its configured tag refuses every
+	// connection (here a second listener configured for tag:wrong).
+	ln2, err := gateNode.Listen(":7023")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := &gate.TsnetServer{Peer: tsnetPeer{n: gateNode, tag: "tag:wrong"}, Listener: ln2, Logf: t.Logf}
+	go srv2.Serve(sctx)
+	other := dest
+	other.GateAddress = "yoho-gate-web-1:7023"
+	if _, err = hello(userNode, other); !errors.As(err, &ge) || !strings.Contains(ge.Message, "does not carry tag:wrong") {
+		t.Fatalf("untagged serve: %v", err)
 	}
 
 	b, err := os.ReadFile(gate.AuditPath("shop", "production"))

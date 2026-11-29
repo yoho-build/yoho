@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -74,21 +75,20 @@ type tsnetServeStatus struct {
 func runGateServe(ctx context.Context) error {
 	// Writes to a client that went away must fail, not kill the server.
 	signal.Ignore(syscall.SIGPIPE, syscall.SIGHUP)
-	if os.Geteuid() != 0 {
-		return errors.New("yoho gate serve must run as root (it is the " + gate.TsnetUnit + " systemd unit)")
-	}
-	confSum := fileSHA256(GateConfigPath)
-	conf, err := loadGateConfig(GateConfigPath)
-	if err != nil {
+	// Before any state is opened: root as the real user, not through sudo
+	// (a leftover OpenSSH Gate sudoers rule must not start a node).
+	if err := gate.RootCallerCheck(os.Getenv, "yoho gate serve (the "+gate.TsnetUnit+" systemd unit)"); err != nil {
 		return err
 	}
-	if conf.Network != gate.NetworkTsnet {
-		return fmt.Errorf("%s says network %s, not tsnet; run `yoho access install --network tsnet`", GateConfigPath, conf.Network)
+	confSum := fileSHA256(gate.TsnetConfigPath)
+	sc, err := loadTsnetServeConfig(gate.TsnetConfigPath)
+	if err != nil {
+		return err
 	}
 	if !tsnode.Available {
 		return tsnode.ErrUnavailable
 	}
-	release.Root = conf.Root
+	release.Root = sc.Root
 	gate.StartRolloutWorker = gate.StartDetachedProcess
 	logf := func(format string, args ...any) {
 		fmt.Fprintln(os.Stderr, "yoho gate serve: "+secrets.RedactTailscaleKeys(fmt.Sprintf(format, args...)))
@@ -100,7 +100,7 @@ func runGateServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ts := conf.Tsnet
+	ts := &sc.TsnetGateConfig
 	node, err := tsnode.New(tsnode.Config{
 		Dir: gate.TsnetStateDir, Hostname: ts.Hostname, AuthKey: authKey,
 		Tags: []string{ts.Tag}, ControlURL: ts.ControlURL, Logf: logf,
@@ -125,7 +125,7 @@ func runGateServe(ctx context.Context) error {
 	st.Listening = true
 	logf("serving the Gate on %s of node %s (tag %s)", listen, ts.Hostname, ts.Tag)
 	go tsnetStatusLoop(ctx, node, st, logf)
-	srv := &gate.TsnetServer{Peer: tsnetPeer{node}, Listener: ln, Logf: logf}
+	srv := &gate.TsnetServer{Peer: tsnetPeer{n: node, tag: ts.Tag}, Listener: ln, Logf: logf}
 	return srv.Serve(ctx)
 }
 
@@ -257,8 +257,37 @@ func readTsnetAuthKey(p string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// tsnetPeer adapts a tsnode.Node to gate.TsnetPeer.
-type tsnetPeer struct{ n *tsnode.Node }
+// tsnetServeConfig is gate-tsnet.json: what `yoho gate serve` runs.
+type tsnetServeConfig struct {
+	Root string `json:"root"`
+	TsnetGateConfig
+}
+
+// loadTsnetServeConfig reads and checks gate-tsnet.json.
+func loadTsnetServeConfig(p string) (*tsnetServeConfig, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("%w; run `yoho access install --network tsnet`", err)
+	}
+	var c tsnetServeConfig
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if !filepath.IsAbs(c.Root) {
+		return nil, fmt.Errorf("%s: root %q must be an absolute path", p, c.Root)
+	}
+	if err := c.TsnetGateConfig.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return &c, nil
+}
+
+// tsnetPeer adapts a tsnode.Node to gate.TsnetPeer. The node must carry
+// tag: while it does not, every connection is refused (fail closed).
+type tsnetPeer struct {
+	n   *tsnode.Node
+	tag string
+}
 
 func (p tsnetPeer) WhoIs(ctx context.Context, remoteAddr string) (*gate.TailscaleIdentity, error) {
 	id, err := p.n.WhoIs(ctx, remoteAddr)
@@ -273,8 +302,16 @@ func (p tsnetPeer) SelfNodeID(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return selfNodeID(st, p.tag)
+}
+
+// selfNodeID is the Gate node's ID once it is logged in and carries tag.
+func selfNodeID(st *tsnode.Status, tag string) (string, error) {
 	if !st.Running() {
 		return "", fmt.Errorf("the node is %s", st.BackendState)
+	}
+	if tag != "" && !slices.Contains(st.Tags, tag) {
+		return "", fmt.Errorf("the node does not carry %s (tags: %s)", tag, strings.Join(orNone(st.Tags), ","))
 	}
 	return st.NodeID, nil
 }

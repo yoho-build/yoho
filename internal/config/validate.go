@@ -129,6 +129,11 @@ func Validate(c *Config) []error {
 		if d.GateTsnetTag != "" && !tsnetTagRe.MatchString(d.GateTsnetTag) {
 			add("destinations.%s.gate_tsnet_tag %q must be a Tailscale tag like tag:yoho-gate", n, d.GateTsnetTag)
 		}
+		if u := d.GateTsnetControlURL; u != "" {
+			if pu, err := url.Parse(u); err != nil || (pu.Scheme != "https" && pu.Scheme != "http") || pu.Host == "" {
+				add("destinations.%s.gate_tsnet_control_url %q must be an http(s) URL", n, u)
+			}
+		}
 		if d.GateTsnetHostname != "" && !tsnetHostnameRe.MatchString(d.GateTsnetHostname) {
 			add("destinations.%s.gate_tsnet_hostname %q must be one DNS label (lowercase letters, digits, dashes)", n, d.GateTsnetHostname)
 		}

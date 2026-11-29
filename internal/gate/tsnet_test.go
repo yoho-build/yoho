@@ -462,11 +462,25 @@ func TestTsnetServer(t *testing.T) {
 	}
 	peer.mu.Unlock()
 
-	c1 := dial()
-	defer c1.Close()
+	// The last refusal may still hold the one slot: retry a busy c1.
 	line, _ := remote.EncodeGateRequest("shop", "production", VerbHello, nil)
-	c1.Write(line)
-	h := <-handled
+	var c1 net.Conn
+	var h *TsnetHandoff
+	for range 100 {
+		c1 = dial()
+		c1.Write(line)
+		select {
+		case h = <-handled:
+		case <-time.After(200 * time.Millisecond):
+			c1.Close()
+			continue
+		}
+		break
+	}
+	if h == nil {
+		t.Fatal("c1 never handled")
+	}
+	defer c1.Close()
 	if h.Version != handoffVersion || h.Client != "127.0.0.1" || h.Identity.Login != "alice@example.com" || h.Identity.NodeID != "nA" {
 		t.Fatalf("handoff %+v", h)
 	}
@@ -554,9 +568,9 @@ func TestCopyWithProgressStall(t *testing.T) {
 	}
 }
 
-func TestRolloutCallerCheck(t *testing.T) {
+func TestRootCallerCheck(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if err := checkRolloutCaller(env(nil), 0, 0); err != nil {
+	if err := checkRootCaller(env(nil), 0, 0, "yoho gate serve"); err != nil {
 		t.Fatalf("detached worker: %v", err)
 	}
 	for name, c := range map[string]struct {
@@ -568,8 +582,10 @@ func TestRolloutCallerCheck(t *testing.T) {
 		"not root":    {nil, 1000, 1000},
 		"setuid euid": {nil, 1000, 0},
 	} {
-		if err := checkRolloutCaller(env(c.env), c.uid, c.euid); err == nil {
-			t.Errorf("%s: allowed", name)
+		for _, what := range []string{"yoho gate serve", "a tsnet Gate rollout worker"} {
+			if err := checkRootCaller(env(c.env), c.uid, c.euid, what); err == nil || !strings.HasPrefix(err.Error(), what) {
+				t.Errorf("%s, %s: %v", name, what, err)
+			}
 		}
 	}
 }

@@ -39,14 +39,3 @@ func (*Node) Close() error { return nil }
 
 // Peers returns ErrUnavailable.
 func (*Node) Peers(context.Context) ([]Peer, error) { return nil, ErrUnavailable }
-
-// Host is this machine's tailscaled; unavailable without tsnet.
-type Host struct{}
-
-// NewHost returns a Host whose calls return ErrUnavailable.
-func NewHost() *Host { return &Host{} }
-
-func (*Host) Status(context.Context) (*Status, error)          { return nil, ErrUnavailable }
-func (*Host) Peers(context.Context) ([]Peer, error)            { return nil, ErrUnavailable }
-func (*Host) WhoIs(context.Context, string) (*Identity, error) { return nil, ErrUnavailable }
-func (*Host) Dial(context.Context, string) (net.Conn, error)   { return nil, ErrUnavailable }

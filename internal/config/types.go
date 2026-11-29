@@ -130,6 +130,10 @@ type Destination struct {
 	// tag:yoho-gate. `yoho access install` advertises it, and Members
 	// connect only to a tailnet peer that carries it.
 	GateTsnetTag string `json:"gate_tsnet_tag,omitempty" jsonschema:"pattern=^tag:[A-Za-z0-9][A-Za-z0-9-]{0,63}$"`
+	// Coordination server of the tailnet a tsnet Gate is on, for the
+	// Member CLI's own node (headscale); default Tailscale's.
+	// TS_CONTROL_URL takes precedence.
+	GateTsnetControlURL string `json:"gate_tsnet_control_url,omitempty" jsonschema:"example=https://headscale.example.com"`
 	// How the CLI reaches the Destination's Server when it has no direct
 	// SSH address, e.g. through a Cloudflare Tunnel. Applies to the operator
 	// and the scoped path.
