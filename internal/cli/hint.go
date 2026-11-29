@@ -87,7 +87,7 @@ func unsafePathHint(err error) string {
 	}
 	msg := err.Error()
 	if strings.Contains(msg, "unsafe Backup path") || strings.Contains(msg, "unsafe audit log path") || strings.Contains(msg, "unsafe operation") {
-		return "every directory in the path must be owned by root or the connecting SSH user and not group- or other-writable; if the Server was set up for a deploy user (e.g. yoho) while servers.<name>.ssh connects as root, switch servers.<name>.ssh to <user>@<host> (or align ownership under " + release.Root + ")"
+		return "every directory in the path must be owned by root or the connecting SSH user and not group- or other-writable; connect as setup.user (servers.<name>.ssh: <setup.user>@<host>) and, if files under " + release.Root + " belong to another user, run `sudo chown -R <setup.user> " + release.Root + "` or re-run `yoho setup` (never chown it to root unless setup.user is root); `yoho doctor` names the failing directory"
 	}
 	return ""
 }

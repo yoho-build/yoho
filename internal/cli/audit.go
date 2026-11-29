@@ -238,7 +238,7 @@ func (r *auditRun) append(ctx context.Context, rec audit.Record) {
 		r.dead = true
 		msg := firstLine(r.red.String(err.Error()))
 		if strings.Contains(err.Error(), "unsafe audit log path") {
-			msg += " (check that servers.<name>.ssh uses the user that owns " + release.Root + ")"
+			msg += " (connect as setup.user, which owns " + release.Root + "; `yoho doctor` names the failing directory)"
 		}
 		r.a.ui.Warn("audit log not written (the command goes on): %s", msg)
 	}

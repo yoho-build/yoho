@@ -759,7 +759,7 @@ func TestDrillFailsWhereRestoreRefuses(t *testing.T) {
 	r := newRestoreRig(t, "compose", false)
 	o := DrillOptions{App: "shop", Destination: "production", Host: r.h, Services: r.o.Services}
 	run := func() error {
-		return restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, []string{"db"}, []string{"pgdata"}, nil)
+		return restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, []string{"db"}, []volumeRef{{"db", "pgdata"}}, nil)
 	}
 	if err := run(); err != nil {
 		t.Fatalf("safe App refused: %v", err)

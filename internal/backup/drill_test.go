@@ -312,7 +312,7 @@ volumes:
 		t.Fatalf("drill compose leaked external volume:\n%s", drillYAML)
 	}
 
-	extVols, err := parseExternalVolumes([]byte(extCompose))
+	deployed, err := parseDeployedVolumes([]byte(extCompose))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,11 +329,18 @@ volumes:
 		App: "shop", Destination: "production", Host: h,
 		Services: map[string]config.ServiceBackup{"db": {Volumes: []string{"blobs"}}},
 	}
-	if err := restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, nil, []string{"blobs"}, extVols); err != nil {
+	if err := restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, nil, []volumeRef{{"db", "blobs"}}, deployed); err != nil {
 		t.Fatalf("restoreWouldRefuse failed for external volume: %v", err)
 	}
 	if !strings.Contains(h.scripts(), "docker volume inspect -f '{{.Name}}' 'legacy_blobs'") {
 		t.Fatalf("did not inspect external volume:\n%s", h.scripts())
+	}
+	// The drill preflight shares the restore rule: a Service that does not
+	// mount the external volume cannot claim it.
+	o.Services = map[string]config.ServiceBackup{"cache": {Volumes: []string{"blobs"}}}
+	if err := restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"cache"}, nil, []volumeRef{{"cache", "blobs"}}, deployed); err == nil ||
+		!strings.Contains(err.Error(), RestoreRefusedPrefix) || !strings.Contains(err.Error(), "not mounted by Service cache") {
+		t.Fatalf("drill preflight accepted a detached external volume: %v", err)
 	}
 }
 

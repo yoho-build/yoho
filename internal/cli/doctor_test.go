@@ -967,14 +967,15 @@ func TestDoctorAutoEngineOnAppleSilicon(t *testing.T) {
 func TestDoctorRootOwnershipCheck(t *testing.T) {
 	a := makeDoctorApp(t, "services:\n  web: {image: nginx}\n", nil)
 	h := &doctorFakeHost{out: func(c remote.Cmd) (string, error) {
-		if strings.Contains(c.Script, "find \"$r\" -prune") {
-			return "mismatch\troot\tyoho\n", nil
+		if strings.Contains(c.Script, "yoho_check yoho_path") {
+			return "mismatch\troot\tyoho\t/var/lib/yoho\n", nil
 		}
 		return "", nil
 	}}
 	fs := checkDoctorRootOwnership(context.Background(), a, plan.NamedHost{Name: "primary", Host: h, Server: config.Server{SSH: "root@203.0.113.10"}})
 	if len(fs) != 1 || fs[0].Check != "root" || fs[0].Severity != severityError ||
-		!strings.Contains(fs[0].Message, "owned by yoho") || !strings.Contains(fs[0].Hint, "yoho@203.0.113.10") {
+		!strings.Contains(fs[0].Message, "owner yoho") || !strings.Contains(fs[0].Hint, "yoho@203.0.113.10") ||
+		!strings.Contains(fs[0].Hint, "chown -R yoho") || strings.Contains(fs[0].Hint, "chown -R root") {
 		t.Fatalf("unexpected root ownership findings: %+v", fs)
 	}
 	hOK := &doctorFakeHost{}
@@ -1002,5 +1003,72 @@ func TestDoctorRootOwnershipCheck(t *testing.T) {
 		if !strings.Contains(hstr, "owned by root or the connecting SSH user") {
 			t.Errorf("%s: missing ownership hint: %q", name, hstr)
 		}
+	}
+}
+
+func TestRootOwnershipHintNeverChownsToRootForNonRootSetupUser(t *testing.T) {
+	h := rootOwnershipHint("primary", "root@203.0.113.10:2222", "root", "yoho", "/var/lib/yoho", "yoho")
+	if !strings.Contains(h, "servers.primary.ssh to yoho@203.0.113.10:2222") || strings.Contains(h, "chown -R root") || !strings.Contains(h, "Do not chown") {
+		t.Fatalf("hint = %q", h)
+	}
+	// Connected as setup.user, a subdirectory still owned by an old user.
+	h = rootOwnershipHint("primary", "deploy@203.0.113.10", "deploy", "olduser", "/var/lib/yoho/audit", "deploy")
+	if !strings.Contains(h, "/var/lib/yoho/audit is owned by olduser") || !strings.Contains(h, "chown -R deploy") {
+		t.Fatalf("hint = %q", h)
+	}
+	// setup.user root: chown to root is what setup would do.
+	h = rootOwnershipHint("primary", "yoho@203.0.113.10", "yoho", "yoho", "/var/lib/yoho", "root")
+	if !strings.Contains(h, "root@203.0.113.10") || strings.Contains(h, "chown -R yoho") {
+		t.Fatalf("hint = %q", h)
+	}
+	if uh := unsafePathHint(errors.New("unsafe Backup path: /var/lib/yoho")); strings.Contains(uh, "chown -R root") || !strings.Contains(uh, "setup.user") {
+		t.Fatalf("unsafe path hint = %q", uh)
+	}
+}
+
+// TestDoctorRootOwnershipScript runs the real check script: symlinks are
+// resolved like safepath does and subdirectories are checked, not only <root>.
+func TestDoctorRootOwnershipScript(t *testing.T) {
+	a := makeDoctorApp(t, "services:\n  web: {image: nginx}\n", nil)
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := release.Root
+	t.Cleanup(func() { release.Root = old })
+	run := func() []doctorFinding {
+		return checkDoctorRootOwnership(context.Background(), a, plan.NamedHost{Name: "primary", Host: &remote.Local{}, Server: config.Server{SSH: "yoho@203.0.113.10"}})
+	}
+
+	real := filepath.Join(base, "real")
+	for _, d := range []string{"apps", "audit", "backups"} {
+		if err := os.MkdirAll(filepath.Join(real, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release.Root = real
+	if fs := run(); len(fs) != 0 {
+		t.Fatalf("clean root reported: %+v", fs)
+	}
+
+	// A group-writable subdirectory fails even though <root> itself is fine.
+	if err := os.Chmod(filepath.Join(real, "audit"), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, filepath.Join(real, "audit")) {
+		t.Fatalf("subdirectory not checked: %+v", fs)
+	}
+	if err := os.Chmod(filepath.Join(real, "audit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// A <root> symlink not owned by root is refused, as safepath refuses it.
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	release.Root = link
+	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, link) {
+		t.Fatalf("symlinked root not refused: %+v", fs)
 	}
 }

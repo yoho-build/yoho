@@ -16,6 +16,8 @@ x-yoho:
     verify: ["psql", "-U", "postgres", "-tAc", "select count(*) from orders"]   # optional; backup drill only
 ```
 
+A volume in `backup.volumes` may be an `external: true` volume (its Docker name from `name:`). Backups and restores take that name from the deployed Release's `current/compose.yaml`, and only when the Service mounts that volume there: a declared external volume the Service no longer mounts is refused, so a restore never wipes data nothing uses. Other volumes resolve through Compose/Swarm labels, so before the first deploy (no `current/compose.yaml`) they still work. If `current/compose.yaml` fails the path checks, Yoho does not read it: label lookup still finds Compose-managed volumes, and only a volume labels cannot find (it may be external) fails with the path error.
+
 ## Targets and jobs (yoho.yml)
 
 ```yaml

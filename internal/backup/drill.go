@@ -644,15 +644,15 @@ func Drill(ctx context.Context, o DrillOptions) (res *DrillResult, err error) {
 	// The drill strips ports, networks and routes, so it would pass where a
 	// real restore of this Backup onto the running App refuses. Run the same
 	// read-only isolation preflight against the App first.
-	volKeys := make([]string, 0, len(vols))
+	volRefs := make([]volumeRef, 0, len(vols))
 	for _, v := range vols {
-		volKeys = append(volKeys, v.key)
+		volRefs = append(volRefs, volumeRef{svc: v.svc, key: v.key})
 	}
-	extVols, err := parseExternalVolumes(compiled)
+	deployed, err := parseDeployedVolumes(compiled)
 	if err != nil {
 		return nil, fmt.Errorf("drill: %w", err)
 	}
-	if err := restoreWouldRefuse(ctx, o, appProject, rt, services, dumps, volKeys, extVols); err != nil {
+	if err := restoreWouldRefuse(ctx, o, appProject, rt, services, dumps, volRefs, deployed); err != nil {
 		return nil, err
 	}
 	drillYAML, err := DrillCompose(compiled, o.App, o.Destination, project, services)
@@ -788,7 +788,10 @@ const RestoreRefusedPrefix = "a real restore would refuse: "
 // restoreWouldRefuse runs the real restore's ownership and isolation
 // preflight against the deployed App, report-only: nothing is stopped,
 // started or written.
-func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string, services, dumps, volKeys []string, extVols map[string]string) error {
+// volumeRef is one Backup volume key of one Service.
+type volumeRef struct{ svc, key string }
+
+func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string, services, dumps []string, vols []volumeRef, deployed *deployedVolumes) error {
 	refused := func(err error) error { return fmt.Errorf("%s%w", RestoreRefusedPrefix, err) }
 	var hookRoots []string
 	for _, svc := range services {
@@ -796,9 +799,9 @@ func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string,
 			hookRoots = append(hookRoots, svc)
 		}
 	}
-	volumes := make([]string, 0, len(volKeys))
-	for _, key := range volKeys {
-		dn, err := volumeName(ctx, o.Host, project, key, rt, extVols)
+	volumes := make([]string, 0, len(vols))
+	for _, v := range vols {
+		dn, err := deployed.volumeName(ctx, o.Host, project, v.svc, v.key, rt)
 		if err != nil {
 			return refused(fmt.Errorf("%w (deploy the App before restoring)", err))
 		}
