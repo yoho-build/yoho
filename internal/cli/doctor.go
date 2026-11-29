@@ -182,6 +182,7 @@ func runDoctor(cmd *cobra.Command, g *globals, opts doctorOptions) error {
 				findings = append(findings, doctorFinding{Check: "roles", Severity: severityError, Subject: h.Name, Message: e.Error(), Hint: "run yoho apply to reconcile private port bindings and Docker firewall rules"})
 			}
 		}
+		findings = append(findings, checkDoctorRootOwnership(ctx, a, h)...)
 		findings = append(findings, checkDoctorFirewall(ctx, a, h)...)
 		findings = append(findings, checkDoctorPublishedPorts(ctx, a, h)...)
 		findings = append(findings, checkDoctorDisk(ctx, a, h)...)
@@ -535,6 +536,46 @@ func checkDoctorBackups(ctx context.Context, a *app, h plan.NamedHost, maxAge ti
 	return out
 }
 
+func checkDoctorRootOwnership(ctx context.Context, a *app, h plan.NamedHost) []doctorFinding {
+	root := release.Root
+	script := "set -eu\n" +
+		"r=" + remote.Quote(root) + "\n" +
+		"[ -e \"$r\" ] || [ -L \"$r\" ] || exit 0\n" +
+		"uid=$(id -u)\n" +
+		"if [ -z \"$(find \"$r\" -prune \\( -user 0 -o -user \"$uid\" \\) -print 2>/dev/null)\" ]; then\n" +
+		"  cur=$(id -un 2>/dev/null || echo \"$uid\")\n" +
+		"  own=$(ls -ld \"$r\" 2>/dev/null | awk '{print $3}')\n" +
+		"  printf 'mismatch\\t%s\\t%s\\n' \"$cur\" \"${own:-unknown}\"\n" +
+		"fi\n"
+	out, err := h.Host.Output(ctx, remote.Cmd{Script: script})
+	if err != nil {
+		return nil
+	}
+	line := strings.TrimSpace(out)
+	if !strings.HasPrefix(line, "mismatch\t") {
+		return nil
+	}
+	parts := strings.Split(line, "\t")
+	cur, owner := "root", "unknown"
+	if len(parts) >= 2 && parts[1] != "" {
+		cur = parts[1]
+	}
+	if len(parts) >= 3 && parts[2] != "" {
+		owner = parts[2]
+	}
+	hint := fmt.Sprintf("switch servers.%s.ssh to the user that owns %s (or chown %s and its contents to %s)", h.Name, root, root, cur)
+	if _, sshHost, sshPort, perr := remote.ParseTarget(h.Server.SSH); perr == nil && sshHost != "" && owner != "unknown" {
+		hint = fmt.Sprintf("switch servers.%s.ssh to %s (or chown %s and its contents to %s)", h.Name, suggestSSHTarget(owner, sshHost, sshPort), root, cur)
+	}
+	return []doctorFinding{{
+		Check:    "root",
+		Severity: severityError,
+		Subject:  h.Name,
+		Message:  fmt.Sprintf("%s is owned by %s, but SSH connects as %s; Backups, audit logs, and operation records refuse paths owned by another user", root, owner, cur),
+		Hint:     hint,
+	}}
+}
+
 func checkDoctorDrill(ctx context.Context, a *app, h plan.NamedHost, now time.Time) doctorFinding {
 	authority, done, err := a.authority(ctx, h)
 	if err != nil {
@@ -543,12 +584,16 @@ func checkDoctorDrill(ctx context.Context, a *app, h plan.NamedHost, now time.Ti
 	defer done()
 	entries, err := audit.ReadCommand(ctx, authority, a.cfg.App, a.destName, "backup drill")
 	if err != nil {
+		hint := fmt.Sprintf("run `yoho backup drill -d %s` to prove Backups restore", a.destName)
+		if uh := unsafePathHint(err); uh != "" {
+			hint = uh
+		}
 		return doctorFinding{
 			Check:    "drill",
 			Severity: severityWarning,
 			Subject:  h.Name,
 			Message:  fmt.Sprintf("could not read audit log for last restore drill: %v", err),
-			Hint:     fmt.Sprintf("run `yoho backup drill -d %s` to prove Backups restore", a.destName),
+			Hint:     hint,
 		}
 	}
 	var last time.Time

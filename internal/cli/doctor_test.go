@@ -963,3 +963,44 @@ func TestDoctorAutoEngineOnAppleSilicon(t *testing.T) {
 		t.Fatalf("auto engine: %+v", fs)
 	}
 }
+
+func TestDoctorRootOwnershipCheck(t *testing.T) {
+	a := makeDoctorApp(t, "services:\n  web: {image: nginx}\n", nil)
+	h := &doctorFakeHost{out: func(c remote.Cmd) (string, error) {
+		if strings.Contains(c.Script, "find \"$r\" -prune") {
+			return "mismatch\troot\tyoho\n", nil
+		}
+		return "", nil
+	}}
+	fs := checkDoctorRootOwnership(context.Background(), a, plan.NamedHost{Name: "primary", Host: h, Server: config.Server{SSH: "root@203.0.113.10"}})
+	if len(fs) != 1 || fs[0].Check != "root" || fs[0].Severity != severityError ||
+		!strings.Contains(fs[0].Message, "owned by yoho") || !strings.Contains(fs[0].Hint, "yoho@203.0.113.10") {
+		t.Fatalf("unexpected root ownership findings: %+v", fs)
+	}
+	hOK := &doctorFakeHost{}
+	if fs := checkDoctorRootOwnership(context.Background(), a, plan.NamedHost{Name: "primary", Host: hOK}); len(fs) != 0 {
+		t.Fatalf("expected no findings when owner matches: %+v", fs)
+	}
+
+	// checkDoctorDrill surfaces ownership hint on unsafe audit log path.
+	hUnsafe := &doctorFakeHost{out: func(c remote.Cmd) (string, error) {
+		return "", errors.New("unsafe audit log path: /var/lib/yoho/audit")
+	}}
+	f := checkDoctorDrill(context.Background(), a, plan.NamedHost{Name: "primary", Host: hUnsafe}, time.Now())
+	if !strings.Contains(f.Hint, "owned by root or the connecting SSH user") {
+		t.Fatalf("expected ownership hint, got %+v", f)
+	}
+
+	// Actionable hints for backup/restore/hintFor.
+	errBackup := errors.New("unsafe Backup path: /var/lib/yoho")
+	errAudit := errors.New("unsafe audit log path: /var/lib/yoho/audit")
+	for name, hstr := range map[string]string{
+		"backupHint":  backupHint(errBackup),
+		"restoreHint": restoreHint(errBackup),
+		"hintFor":     hintFor(errAudit, "default"),
+	} {
+		if !strings.Contains(hstr, "owned by root or the connecting SSH user") {
+			t.Errorf("%s: missing ownership hint: %q", name, hstr)
+		}
+	}
+}

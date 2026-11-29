@@ -306,3 +306,51 @@ func TestConfigCheckWarnsSelfRoutedCloudflareSSH(t *testing.T) {
 		t.Fatalf("warning without ssh.via cloudflare:\n%s", out)
 	}
 }
+
+func TestConfigCheckWarnsOnRootSSHWithNonRootSetupUser(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ssh       string
+		setupUser string
+		wantWarn  string
+	}{
+		{"root with default setup.user", "root@203.0.113.10", "", "yoho@203.0.113.10"},
+		{"root with custom port and user", "root@203.0.113.10:2222", "deploy", "deploy@203.0.113.10:2222"},
+		{"root with setup.user root", "root@203.0.113.10", "root", ""},
+		{"non-root ssh", "yoho@203.0.113.10", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := appDir(t, "compose", "services:\n  web: {image: nginx, restart: unless-stopped}\n")
+			cfg, err := config.Load(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := cfg.Servers["primary"]
+			srv.SSH = tc.ssh
+			cfg.Servers["primary"] = srv
+			cfg.Setup.User = tc.setupUser
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runCheck(t, p, "--offline")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			e := checkEvent(t, out)
+			if e["ok"] != true {
+				t.Fatalf("check failed: %v", e)
+			}
+			if tc.wantWarn != "" {
+				if !strings.Contains(out, tc.wantWarn) || !strings.Contains(out, "setup.user: root") {
+					t.Fatalf("missing root-vs-setup.user warning (%q):\n%s", tc.wantWarn, out)
+				}
+			} else if strings.Contains(out, "connects as root while setup.user") {
+				t.Fatalf("unexpected root-vs-setup.user warning:\n%s", out)
+			}
+		})
+	}
+}

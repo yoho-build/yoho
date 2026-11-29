@@ -449,6 +449,8 @@ func backupHint(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return "wait for the running deploy or Backup to finish"
+	case unsafePathHint(err) != "":
+		return unsafePathHint(err)
 	case strings.Contains(err.Error(), "no running container"):
 		return "deploy the App first (`yoho deploy`), then check `yoho app ps`"
 	case strings.Contains(err.Error(), "restic"):
@@ -849,6 +851,8 @@ func restoreHint(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return "wait for the running deploy or Backup to finish"
+	case unsafePathHint(err) != "":
+		return unsafePathHint(err)
 	case strings.Contains(err.Error(), "isolation cleanup failed"):
 		return "verify and manually stop this App's Services immediately; repair or rerun the restore before resuming (data was not rolled back)"
 	case strings.Contains(err.Error(), "Services left stopped"):

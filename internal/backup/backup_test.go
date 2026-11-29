@@ -1261,3 +1261,124 @@ func TestRestoreVolumeShRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestParseExternalVolumes(t *testing.T) {
+	doc := []byte(`
+volumes:
+  blobs:
+    external: true
+    name: legacy_blobs
+  same:
+    external: true
+  legacy:
+    external:
+      name: old_data
+  managed:
+    name: custom_managed
+  plain: null
+`)
+	got, err := parseExternalVolumes(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got["blobs"] != "legacy_blobs" || got["same"] != "same" || got["legacy"] != "old_data" {
+		t.Fatalf("unexpected external volumes: %v", got)
+	}
+	if _, err := parseExternalVolumes([]byte("volumes:\n  bad:\n    external: true\n    name: 'bad;rm -rf /'\n")); err == nil {
+		t.Fatal("invalid external volume name accepted")
+	}
+}
+
+func TestRunExternalVolume(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	baseResp := dockerResponder(nil)
+	h := &fakeHost{
+		files: map[string][]byte{
+			composeFile: []byte("volumes:\n  blobs:\n    external: true\n    name: legacy_blobs\n"),
+		},
+		respond: func(ctx context.Context, s string) (string, error) {
+			switch {
+			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker volume ls -q --filter"):
+				return "", nil // external volume has no compose labels
+			case strings.Contains(s, "{{range .Mounts}}"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker ps -q --filter 'volume=legacy_blobs'"):
+				return "cid123\n", nil
+			}
+			return baseResp(ctx, s)
+		},
+	}
+	res, err := Run(context.Background(), RunOptions{
+		App: "shop", Destination: "production", Host: h,
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"app": {Volumes: []string{"blobs"}}},
+		Now:      func() time.Time { return time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("backup with external volume failed: %v\n%s", err, h.scripts())
+	}
+	if res == nil || !strings.Contains(h.scripts(), "'legacy_blobs:/data:ro'") {
+		t.Fatalf("did not mount external volume legacy_blobs:\n%s", h.scripts())
+	}
+
+	// Missing external volume fails clearly via docker volume inspect.
+	hMissing := &fakeHost{
+		files: map[string][]byte{
+			composeFile: []byte("volumes:\n  blobs:\n    external: true\n    name: missing_blobs\n"),
+		},
+		respond: dockerResponder(func(s string) (string, error) {
+			if strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'missing_blobs'") {
+				return "", errors.New("Error: No such volume: missing_blobs")
+			}
+			return "", nil
+		}),
+	}
+	if _, err := Run(context.Background(), RunOptions{
+		App: "shop", Destination: "production", Host: hMissing,
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"app": {Volumes: []string{"blobs"}}},
+	}); err == nil || !strings.Contains(err.Error(), "missing_blobs") {
+		t.Fatalf("expected missing external volume error, got %v", err)
+	}
+}
+
+func TestRestoreExternalVolume(t *testing.T) {
+	composeFile := release.AppDir("shop", "production") + "/current/compose.yaml"
+	data := "/var/lib/yoho/backups/shop/production/restore-20261126T120000Z/data"
+	m := Manifest{App: "shop", Destination: "production", Services: map[string]ManifestService{
+		"db": {Volumes: map[string]string{"blobs": "db-blobs.tar.gz"}, Quiesce: "pause"},
+	}}
+	mj, _ := json.Marshal(m)
+	h := &fakeHost{
+		files: map[string][]byte{
+			composeFile:            []byte("volumes:\n  blobs:\n    external: true\n    name: legacy_blobs\n"),
+			data + "/manifest.json": mj,
+		},
+		respond: dockerResponder(func(s string) (string, error) {
+			switch {
+			case strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'"):
+				return "legacy_blobs\n", nil
+			case strings.Contains(s, "docker volume ls -q --filter"):
+				return "", nil
+			case strings.Contains(s, "docker ps -aq --filter 'volume=legacy_blobs'"):
+				return "cid123\n", nil
+			}
+			return "", nil
+		}),
+	}
+	_, err := Restore(context.Background(), RestoreOptions{
+		App: "shop", Destination: "production", Host: h, Confirm: true,
+		ID:       "yoho-shop-production-20261126T120000Z.tar.gz",
+		Target:   config.BackupTarget{Type: "archive", Format: "tar.gz", Repository: "/srv/b"},
+		Services: map[string]config.ServiceBackup{"db": {Volumes: []string{"blobs"}}},
+		Now:      func() time.Time { return time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("restore with external volume failed: %v\n%s", err, h.scripts())
+	}
+	if !strings.Contains(h.scripts(), "'legacy_blobs:/data'") {
+		t.Fatalf("restore did not target legacy_blobs:\n%s", h.scripts())
+	}
+}

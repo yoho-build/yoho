@@ -370,6 +370,21 @@ func Restore(ctx context.Context, o RestoreOptions) (res *RestoreResult, err err
 	type vol struct{ svc, key, file, docker string }
 	var vols []vol
 	var dumps, hookRoots []string
+	var extVols map[string]string
+	needExt := false
+	for _, svc := range services {
+		if ms, ok := m.Services[svc]; ok && len(ms.Volumes) > 0 {
+			needExt = true
+			break
+		}
+	}
+	if needExt {
+		var err error
+		extVols, err = readExternalVolumes(ctx, o.Host, o.App, o.Destination)
+		if err != nil {
+			return nil, fmt.Errorf("read deployed compose volumes: %w", err)
+		}
+	}
 	for _, svc := range services {
 		ms, ok := m.Services[svc]
 		if !ok {
@@ -396,7 +411,7 @@ func Restore(ctx context.Context, o RestoreOptions) (res *RestoreResult, err err
 			if !nameRe.MatchString(file) {
 				return nil, fmt.Errorf("manifest: invalid file name %q", file)
 			}
-			dn, err := volumeName(ctx, o.Host, project, key, rt)
+			dn, err := volumeName(ctx, o.Host, project, key, rt, extVols)
 			if err != nil {
 				return nil, fmt.Errorf("%w (deploy the App before restoring)", err)
 			}

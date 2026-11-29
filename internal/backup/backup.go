@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -25,6 +26,7 @@ import (
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
+	"go.yaml.in/yaml/v3"
 )
 
 // Helper images. Pinned so Backups are reproducible; override in tests or
@@ -204,9 +206,20 @@ func Run(ctx context.Context, o RunOptions) (res *Result, err error) {
 		Version: currentVersion(ctx, o.Host, o.App, o.Destination), CreatedAt: start.UTC(),
 		YohoVersion: o.YohoVersion, Services: map[string]ManifestService{},
 	}
+	var extVols map[string]string
+	for _, sb := range o.Services {
+		if len(sb.Volumes) > 0 {
+			var err error
+			extVols, err = readExternalVolumes(ctx, o.Host, o.App, o.Destination)
+			if err != nil {
+				return nil, fmt.Errorf("read deployed compose volumes: %w", err)
+			}
+			break
+		}
+	}
 	for _, svc := range sortedKeys(o.Services) {
 		o.logf("backing up %s", svc)
-		ms, err := backupService(ctx, o, staging, svc, o.Services[svc])
+		ms, err := backupService(ctx, o, staging, svc, o.Services[svc], extVols)
 		if err != nil {
 			return nil, fmt.Errorf("service %s: %w", svc, err)
 		}
@@ -286,7 +299,7 @@ func (o *RunOptions) validate() error {
 }
 
 // backupService dumps, quiesces and copies the volumes of one Service.
-func backupService(ctx context.Context, o RunOptions, staging, svc string, sb config.ServiceBackup) (ManifestService, error) {
+func backupService(ctx context.Context, o RunOptions, staging, svc string, sb config.ServiceBackup, extVols map[string]string) (ManifestService, error) {
 	ms := ManifestService{Quiesce: "none"}
 	rt, err := normalizeRuntime(o.Runtime)
 	if err != nil {
@@ -312,7 +325,7 @@ func backupService(ctx context.Context, o RunOptions, staging, svc string, sb co
 	}
 	vols := map[string]string{} // compose key -> Docker volume name
 	for _, v := range sb.Volumes {
-		name, err := volumeName(ctx, o.Host, o.project(), v, rt)
+		name, err := volumeName(ctx, o.Host, o.project(), v, rt, extVols)
 		if err != nil {
 			return ms, err
 		}
@@ -513,10 +526,91 @@ func containerID(ctx context.Context, h remote.Host, project, svc, runtime strin
 	return strings.TrimSpace(id), nil
 }
 
+// parseExternalVolumes extracts external volume key -> Docker volume name
+// mappings from a compiled compose file. Non-external volumes are omitted so
+// they continue to resolve via Compose/Swarm labels.
+func parseExternalVolumes(compiled []byte) (map[string]string, error) {
+	var doc struct {
+		Volumes map[string]any `yaml:"volumes"`
+	}
+	if err := yaml.Unmarshal(compiled, &doc); err != nil {
+		return nil, fmt.Errorf("parse deployed compose volumes: %w", err)
+	}
+	var out map[string]string
+	for key, raw := range doc.Volumes {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		var name string
+		isExt := false
+		switch v := m["external"].(type) {
+		case bool:
+			if v {
+				isExt = true
+				name, _ = m["name"].(string)
+			}
+		case map[string]any:
+			isExt = true
+			name, _ = v["name"].(string)
+			if name == "" {
+				name, _ = m["name"].(string)
+			}
+		}
+		if !isExt {
+			continue
+		}
+		if name == "" {
+			name = key
+		}
+		if !nameRe.MatchString(name) {
+			return nil, fmt.Errorf("external volume %s has invalid Docker volume name %q", key, name)
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[key] = name
+	}
+	return out, nil
+}
+
+// readExternalVolumes reads external volume mappings from the Server's verified
+// current/compose.yaml. Returns nil when no compose file exists yet.
+func readExternalVolumes(ctx context.Context, h remote.Host, app, dest string) (map[string]string, error) {
+	appDir := release.AppDir(app, dest)
+	if err := h.Run(ctx, remote.Cmd{Script: appLink(app, dest) + safeCurrentFile(appDir, "compose.yaml")}); err != nil {
+		return nil, err
+	}
+	b, err := h.ReadFile(ctx, path.Join(appDir, "current", "compose.yaml"), false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseExternalVolumes(b)
+}
+
 // volumeName resolves a compose volume key to the Docker volume name.
-// Compose uses compose labels (custom `name:` is honored). Swarm stack
-// volumes are named <project>_<key> and labelled with the stack namespace.
-func volumeName(ctx context.Context, h remote.Host, project, vol, runtime string) (string, error) {
+// External volumes (declared in the deployed compose file) are verified by
+// exact name via `docker volume inspect`. Managed Compose volumes use compose
+// labels (custom `name:` is honored). Swarm stack volumes are named
+// <project>_<key> and labelled with the stack namespace.
+func volumeName(ctx context.Context, h remote.Host, project, vol, runtime string, extVols map[string]string) (string, error) {
+	if ext, ok := extVols[vol]; ok {
+		if !nameRe.MatchString(ext) {
+			return "", fmt.Errorf("external volume %s has invalid Docker volume name %q", vol, ext)
+		}
+		out, err := h.Output(ctx, remote.Cmd{Script: "docker volume inspect -f '{{.Name}}' " + remote.Quote(ext)})
+		if err != nil {
+			return "", fmt.Errorf("external volume %s (%s) of project %s: %w", vol, ext, project, err)
+		}
+		got := strings.TrimSpace(out)
+		if got != ext {
+			return "", fmt.Errorf("external volume %s (%s) of project %s: found %q, want %q", vol, ext, project, got, ext)
+		}
+		return ext, nil
+	}
 	if runtime == "swarm" {
 		out, err := h.Output(ctx, remote.Cmd{Script: "docker volume ls -q --filter " + remote.Quote("label=com.docker.stack.namespace="+project)})
 		if err != nil {

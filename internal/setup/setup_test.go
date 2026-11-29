@@ -885,3 +885,22 @@ func TestReviewProvisioningCallbackRunsAfterDirectories(t *testing.T) {
 		t.Fatal("declined provisioning started an operation")
 	}
 }
+
+func TestDirsStepCheckScript(t *testing.T) {
+	step := dirsStep("root")
+	var script string
+	h := &fakeHost{respond: func(s string) string {
+		script = s
+		return "chown/chmod /var/lib/yoho (currently yoho 700, want root 700)\n"
+	}}
+	needed, detail, err := step.check(context.Background(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needed || !strings.Contains(detail, "currently yoho 700, want root 700") {
+		t.Fatalf("needed=%v detail=%q", needed, detail)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("invalid POSIX sh: %v %s\n%s", err, out, script)
+	}
+}

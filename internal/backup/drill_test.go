@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yoho-build/yoho/internal/config"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -106,7 +107,8 @@ func TestDrillComposeIsolation(t *testing.T) {
 		t.Errorf("service %v", db)
 	}
 	labels := db["labels"].(map[string]any)
-	if labels[LabelDrill] != p || labels["yoho.app"] != nil || labels["yoho.destination"] != nil || len(labels) != 3 {
+	if labels[LabelDrill] != p || labels[LabelDrillApp] != "shop" || labels[LabelDrillDestination] != "production" ||
+		labels["yoho.app"] != "" || labels["yoho.destination"] != "" || labels["yoho.service"] != "" || labels["yoho.version"] != "" || len(labels) != 7 {
 		t.Errorf("labels %v", labels)
 	}
 	nets := db["networks"].(map[string]any)
@@ -121,7 +123,7 @@ func TestDrillComposeIsolation(t *testing.T) {
 		t.Error("drill joins the Proxy network")
 	}
 	vol := doc["volumes"].(map[string]any)["pgdata"].(map[string]any)
-	if len(vol) != 1 || vol["labels"].(map[string]any)[LabelDrill] != p {
+	if len(vol) != 1 || vol["labels"].(map[string]any)[LabelDrill] != p || len(vol["labels"].(map[string]any)) != 3 {
 		t.Errorf("drill volume must be fresh and labelled only: %v", vol)
 	}
 	if !strings.Contains(string(out), "read_only: true") || !strings.Contains(string(out), "create_host_path: false") {
@@ -160,7 +162,8 @@ func TestDrillComposeRefusals(t *testing.T) {
 
 // fakeDocker answers the docker commands of DrillCleanupScript from a table:
 //
-//	c <id> <project> <labels> <volumes,comma>
+//	c <id> <project> <labels> <volumes,comma> [imageID]
+//	i <imageID> <yoho.app|yoho.destination>
 //	v <name> <project> <labels>
 //	n <id> <name> <project> <labels>
 //
@@ -173,7 +176,16 @@ ps) f=$5
   label=com.docker.compose.project=*) p=${f#label=com.docker.compose.project=}; awk -v p="$p" '$1=="c" && $3==p {print $2}' "$db";;
   volume=*) v=${f#volume=}; awk -v v="$v" '$1=="c" && index(","$5",", ","v",") {print $2}' "$db";;
   esac;;
-inspect) awk -v id="$4" '$1=="c" && $2==id {print $4}' "$db";;
+inspect)
+  if [ "$3" = '{{.Image}}' ]; then
+    awk -v id="$4" '$1=="c" && $2==id {print $6}' "$db"
+  else
+    awk -v id="$4" '$1=="c" && $2==id {print $4}' "$db"
+  fi;;
+image)
+  case "$2" in
+  inspect) awk -v id="$5" '$1=="i" && $2==id {print $3}' "$db";;
+  esac;;
 volume)
   case "$2" in
   ls) p=${5#label=com.docker.compose.project=}; awk -v p="$p" '$1=="v" && $3==p {print $2}' "$db";;
@@ -225,9 +237,11 @@ func TestDrillCleanupRemovesOnlyDrillOwnedObjects(t *testing.T) {
 	p := DrillProject("shop", "production", "0a1b2c3d")
 	own := p + "|shop|production||"
 	app := "||||shop|production"
-	real := "c app1 yoho-shop-production " + app + " yoho-shop-production_pgdata\n" +
+	real := "c app1 yoho-shop-production " + app + " yoho-shop-production_pgdata img-app\n" +
+		"i img-app shop|production\n" +
+		"i img-stock |\n" +
 		"v yoho-shop-production_pgdata yoho-shop-production " + app + "\n"
-	drill := "c d1 " + p + " " + own + " " + p + "_pgdata\n" +
+	drill := "c d1 " + p + " " + own + " " + p + "_pgdata img-stock\n" +
 		"v " + p + "_pgdata " + p + " " + own + "\n" +
 		"n net1 " + p + "_default " + p + " " + own + "\n"
 
@@ -240,16 +254,30 @@ func TestDrillCleanupRemovesOnlyDrillOwnedObjects(t *testing.T) {
 		t.Fatalf("removed:\n%s\nwant:\n%s", removed, want)
 	}
 
+	// Leftover pre-fix drill container that inherited yoho.app/yoho.destination from a Yoho-built image is safely removed.
+	inherited := real + "c d2 " + p + " " + p + "|shop|production|shop|production " + p + "_pgdata img-app\n" +
+		"v " + p + "_pgdata " + p + " " + own + "\n" +
+		"n net1 " + p + "_default " + p + " " + own + "\n"
+	removed, err = runCleanup(t, p, inherited)
+	if err != nil {
+		t.Fatalf("cleanup of inherited Yoho-image drill container failed: %v", err)
+	}
+	if want2 := "rm d2\nvolume rm " + p + "_pgdata\nnetwork rm net1\n"; removed != want2 {
+		t.Fatalf("removed:\n%s\nwant:\n%s", removed, want2)
+	}
+
 	for name, table := range map[string]string{
-		"App container in drill project": real + drill + "c app2 " + p + " " + app + " \n",
-		"unlabelled container":           real + drill + "c x " + p + " |||| \n",
-		"other drill's label":            real + drill + "c x " + p + " " + DrillProject("shop", "production", "ffffffff") + "|shop|production|| \n",
-		"App volume in drill project":    real + drill + "v yoho-shop-production_pgdata2 " + p + " " + own + "\n",
-		"foreign-named volume":           real + drill + "v pgdata " + p + " " + own + "\n",
-		"unlabelled volume":              real + drill + "v " + p + "_x " + p + " ||||\n",
-		"volume used by the App":         real + "c d1 " + p + " " + own + " " + p + "_pgdata\nc app9 yoho-shop-production " + app + " " + p + "_pgdata\nv " + p + "_pgdata " + p + " " + own + "\n",
-		"foreign network":                real + drill + "n net2 yoho_default " + p + " " + own + "\n",
-		"unlabelled network":             real + drill + "n net3 " + p + "_x " + p + " ||||\n",
+		"App container in drill project":         real + drill + "c app2 " + p + " " + app + " - img-app\n",
+		"drill labels + App labels on stock img": real + drill + "c spoof " + p + " " + p + "|shop|production|shop|production - img-stock\n",
+		"drill labels + mismatched image labels": real + drill + "c mismatch " + p + " " + p + "|shop|production|other|production - img-app\n",
+		"unlabelled container":                   real + drill + "c x " + p + " |||| - img-stock\n",
+		"other drill's label":                    real + drill + "c x " + p + " " + DrillProject("shop", "production", "ffffffff") + "|shop|production|| - img-stock\n",
+		"App volume in drill project":            real + drill + "v yoho-shop-production_pgdata2 " + p + " " + own + "\n",
+		"foreign-named volume":                   real + drill + "v pgdata " + p + " " + own + "\n",
+		"unlabelled volume":                      real + drill + "v " + p + "_x " + p + " ||||\n",
+		"volume used by the App":                 real + "c d1 " + p + " " + own + " " + p + "_pgdata img-stock\nc app9 yoho-shop-production " + app + " " + p + "_pgdata img-app\nv " + p + "_pgdata " + p + " " + own + "\n",
+		"foreign network":                        real + drill + "n net2 yoho_default " + p + " " + own + "\n",
+		"unlabelled network":                     real + drill + "n net3 " + p + "_x " + p + " ||||\n",
 	} {
 		removed, err := runCleanup(t, p, table)
 		if err == nil {
@@ -258,6 +286,54 @@ func TestDrillCleanupRemovesOnlyDrillOwnedObjects(t *testing.T) {
 		if removed != "" {
 			t.Errorf("%s: removed objects before refusing:\n%s", name, removed)
 		}
+	}
+}
+
+func TestDrillExternalVolumePreflightAndIsolation(t *testing.T) {
+	extCompose := `
+services:
+  db:
+    image: yoho/shop-production-db:v1
+    volumes:
+      - type: volume
+        source: blobs
+        target: /data/blobs
+volumes:
+  blobs:
+    external: true
+    name: legacy_blobs
+`
+	p := DrillProject("shop", "production", "0a1b2c3d")
+	drillYAML, err := DrillCompose([]byte(extCompose), "shop", "production", p, []string{"db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(drillYAML), "external") || strings.Contains(string(drillYAML), "legacy_blobs") {
+		t.Fatalf("drill compose leaked external volume:\n%s", drillYAML)
+	}
+
+	extVols, err := parseExternalVolumes([]byte(extCompose))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{respond: dockerResponder(func(s string) (string, error) {
+		if strings.Contains(s, "docker volume inspect -f '{{.Name}}' 'legacy_blobs'") {
+			return "legacy_blobs\n", nil
+		}
+		if strings.Contains(s, "docker ps -aq --filter 'volume=legacy_blobs'") {
+			return "cid123\n", nil
+		}
+		return "", nil
+	})}
+	o := DrillOptions{
+		App: "shop", Destination: "production", Host: h,
+		Services: map[string]config.ServiceBackup{"db": {Volumes: []string{"blobs"}}},
+	}
+	if err := restoreWouldRefuse(context.Background(), o, "yoho-shop-production", "compose", []string{"db"}, nil, []string{"blobs"}, extVols); err != nil {
+		t.Fatalf("restoreWouldRefuse failed for external volume: %v", err)
+	}
+	if !strings.Contains(h.scripts(), "docker volume inspect -f '{{.Name}}' 'legacy_blobs'") {
+		t.Fatalf("did not inspect external volume:\n%s", h.scripts())
 	}
 }
 

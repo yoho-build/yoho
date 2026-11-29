@@ -62,6 +62,21 @@ func drillLabels(app, dest, project string) map[string]any {
 	return map[string]any{LabelDrill: project, LabelDrillApp: app, LabelDrillDestination: dest}
 }
 
+// drillContainerLabels clears Yoho App ownership labels inherited from
+// Yoho-built images so drill containers are never mistaken for live App
+// containers and always pass DrillCleanupScript.
+func drillContainerLabels(app, dest, project string) map[string]any {
+	return map[string]any{
+		LabelDrill:            project,
+		LabelDrillApp:         app,
+		LabelDrillDestination: dest,
+		"yoho.app":            "",
+		"yoho.destination":    "",
+		"yoho.service":        "",
+		"yoho.version":        "",
+	}
+}
+
 // Service keys copied from the deployed Release into the drill. Everything
 // else is dropped: published ports, networks and network_mode (the drill
 // gets one internal network), Proxy labels, container_name, depends_on,
@@ -156,6 +171,7 @@ func DrillCompose(compiled []byte, app, dest, project string, services []string)
 	inSecrets, _ := in["secrets"].(map[string]any)
 	inConfigs, _ := in["configs"].(map[string]any)
 	labels := drillLabels(app, dest, project)
+	containerLabels := drillContainerLabels(app, dest, project)
 
 	outSvcs := map[string]any{}
 	outVols := map[string]any{}
@@ -178,7 +194,7 @@ func DrillCompose(compiled []byte, app, dest, project string, services []string)
 		if err := drillHarden(name, raw, s); err != nil {
 			return nil, err
 		}
-		s["labels"] = labels
+		s["labels"] = containerLabels
 		s["restart"] = "no"
 		s["networks"] = map[string]any{"default": nil}
 
@@ -344,7 +360,11 @@ bad() { echo "drill cleanup: $1 is not owned by drill $p; nothing removed" >&2; 
 cs=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$p")
 for c in $cs; do
   l=$(docker inspect -f '{{index .Config.Labels "yoho.drill"}}|{{index .Config.Labels "yoho.drill.app"}}|{{index .Config.Labels "yoho.drill.destination"}}|{{index .Config.Labels "yoho.app"}}|{{index .Config.Labels "yoho.destination"}}' "$c")
-  [ "$l" = "$want" ] || bad "container $c"
+  if [ "$l" != "$want" ]; then
+    img=$(docker inspect -f '{{.Image}}' "$c")
+    il=$(docker image inspect -f '{{index .Config.Labels "yoho.app"}}|{{index .Config.Labels "yoho.destination"}}' "$img" 2>/dev/null || true)
+    [ -n "$il" ] && [ "$il" != "|" ] && [ "$l" = "$p|$app|$dest|$il" ] || bad "container $c"
+  fi
 done
 vs=$(docker volume ls -q --filter "label=com.docker.compose.project=$p")
 for v in $vs; do
@@ -628,7 +648,11 @@ func Drill(ctx context.Context, o DrillOptions) (res *DrillResult, err error) {
 	for _, v := range vols {
 		volKeys = append(volKeys, v.key)
 	}
-	if err := restoreWouldRefuse(ctx, o, appProject, rt, services, dumps, volKeys); err != nil {
+	extVols, err := parseExternalVolumes(compiled)
+	if err != nil {
+		return nil, fmt.Errorf("drill: %w", err)
+	}
+	if err := restoreWouldRefuse(ctx, o, appProject, rt, services, dumps, volKeys, extVols); err != nil {
 		return nil, err
 	}
 	drillYAML, err := DrillCompose(compiled, o.App, o.Destination, project, services)
@@ -764,7 +788,7 @@ const RestoreRefusedPrefix = "a real restore would refuse: "
 // restoreWouldRefuse runs the real restore's ownership and isolation
 // preflight against the deployed App, report-only: nothing is stopped,
 // started or written.
-func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string, services, dumps, volKeys []string) error {
+func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string, services, dumps, volKeys []string, extVols map[string]string) error {
 	refused := func(err error) error { return fmt.Errorf("%s%w", RestoreRefusedPrefix, err) }
 	var hookRoots []string
 	for _, svc := range services {
@@ -774,7 +798,7 @@ func restoreWouldRefuse(ctx context.Context, o DrillOptions, project, rt string,
 	}
 	volumes := make([]string, 0, len(volKeys))
 	for _, key := range volKeys {
-		dn, err := volumeName(ctx, o.Host, project, key, rt)
+		dn, err := volumeName(ctx, o.Host, project, key, rt, extVols)
 		if err != nil {
 			return refused(fmt.Errorf("%w (deploy the App before restoring)", err))
 		}
@@ -866,7 +890,7 @@ func drillVolume(ctx context.Context, h remote.Host, app, dest, project, key str
 	if !ValidDrillProject(app, dest, project) {
 		return "", fmt.Errorf("drill: invalid project %q", project)
 	}
-	name, err := volumeName(ctx, h, project, key, "compose")
+	name, err := volumeName(ctx, h, project, key, "compose", nil)
 	if err != nil {
 		return "", fmt.Errorf("drill: %w", err)
 	}

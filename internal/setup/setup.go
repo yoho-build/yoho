@@ -495,8 +495,9 @@ func dirsStep(user string) *Step {
 	return &Step{
 		ID: "dirs", Needs: []string{"user"}, Title: "Yoho directories under " + root + " (owner " + user + ", 0700)",
 		check: func(ctx context.Context, h remote.Host) (bool, string, error) {
-			out, err := h.Output(ctx, remote.Cmd{Script: "for d in " + remote.QuoteArgs(dirs...) + `; do s=$(stat -c '%U %a' "$d" 2>/dev/null || true); [ "$s" = ` +
-				remote.Quote(user+" 700") + ` ] || echo "create $d"; done`, Sudo: true})
+			want := user + " 700"
+			out, err := h.Output(ctx, remote.Cmd{Script: "for d in " + remote.QuoteArgs(dirs...) + `; do if [ ! -e "$d" ] && [ ! -L "$d" ]; then echo "create $d"; continue; fi; s=$(stat -c '%U %a' "$d" 2>/dev/null || true); [ "$s" = ` +
+				remote.Quote(want) + ` ] || echo "chown/chmod $d (currently $s, want ` + want + `)"; done`, Sudo: true})
 			if err != nil {
 				return false, "", err
 			}
