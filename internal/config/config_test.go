@@ -536,7 +536,10 @@ func TestServiceProxyPathPrefixes(t *testing.T) {
 		want bool
 	}{
 		{"tls non-root rejected", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}, TLS: true}, false},
-		{"ssl non-root rejected", func() ServiceProxy { v := true; return ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}, SSL: &v} }(), false},
+		{"ssl non-root rejected", func() ServiceProxy {
+			v := true
+			return ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}, SSL: &v}
+		}(), false},
 		{"custom_domains non-root rejected", ServiceProxy{PathPrefixes: []string{"/v1"}, TLS: true, CustomDomains: &CustomDomains{Allow: "/allow"}}, false},
 		{"tls with root and prefix allowed", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/", "/v1"}, TLS: true}, true},
 		{"no tls with non-root allowed", ServiceProxy{Hosts: []string{"app.example.com"}, PathPrefixes: []string{"/v1"}}, true},
