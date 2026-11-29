@@ -1400,7 +1400,7 @@ func isLiveMountProbe(s string) bool {
 }
 
 // isCurrentProbe matches readDeployedVolumes' existence probe of current/.
-func isCurrentProbe(s string) bool { return strings.Contains(s, "then echo present; fi") }
+func isCurrentProbe(s string) bool { return strings.Contains(s, "then echo present; exit 0; fi") }
 
 // extComposeFile is a deployed compose file where svc mounts the external
 // volume key blobs (Docker name name).
@@ -1510,7 +1510,7 @@ func TestRestoreRefusesDetachedExternalVolume(t *testing.T) {
 
 func TestRestoreWithoutDeployedComposeUsesLabels(t *testing.T) {
 	// No current/: managed volumes still resolve by labels (pre-external behaviour).
-	h, err := restoreOneVolume(t, "pgdata", nil, "", false, "yoho-shop-production_pgdata")
+	h, err := restoreOneVolume(t, "pgdata", nil, "missing\n", false, "yoho-shop-production_pgdata")
 	if err != nil {
 		t.Fatalf("restore without deployed compose failed: %v\n%s", err, h.scripts())
 	}
@@ -1586,25 +1586,115 @@ func (u *unreadableHost) ReadFile(ctx context.Context, p string, sudo bool) ([]b
 
 // TestLiveServiceMountsScript runs the Compose check against a fake docker.
 func TestLiveServiceMountsScript(t *testing.T) {
+	// The fake lists regular containers only when asked to exclude one-offs
+	// (oneoff=False); oneoffs are listed otherwise. So a one-off-only Service
+	// proves nothing and the filter must be passed.
 	for name, tc := range map[string]struct {
-		ids, mounts string
-		want        string
+		regular, oneoff, mounts string
+		want                    string
 	}{
-		"mounted":   {"c1 c2", "legacy_blobs other", ""},
-		"replaced":  {"c1", "other", "does not mount it"},
-		"no object": {"", "", "no container"},
+		"mounted":         {"c1 c2", "", "legacy_blobs other", ""},
+		"replaced":        {"c1", "", "other", "does not mount it"},
+		"no object":       {"", "", "", "no deployed container"},
+		"only a one-off":  {"", "o1", "legacy_blobs", "no deployed container"},
+		"one-off ignored": {"c1", "o1", "legacy_blobs", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bin := t.TempDir()
-			fake := "#!/bin/sh\ncase \"$1\" in ps) echo " + remote.Quote(tc.ids) + " | tr ' ' '\\n' | sed '/^$/d';; inspect) echo " + remote.Quote(tc.mounts) + ";; esac\n"
+			fake := "#!/bin/sh\ncase \"$1\" in ps) case \"$*\" in *com.docker.compose.oneoff=False*) l=" + remote.Quote(tc.regular) + ";; *) l=" + remote.Quote(tc.regular+" "+tc.oneoff) + ";; esac; echo \"$l\" | tr ' ' '\\n' | sed '/^$/d';; inspect) echo " + remote.Quote(tc.mounts) + ";; esac\n"
 			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-			err := liveServiceMounts(context.Background(), &remote.Local{}, "yoho-shop-production", "db", "compose", "legacy_blobs")
+			err := liveServiceMounts(context.Background(), &remote.Local{}, "yoho-shop-production", "db", "legacy_blobs")
 			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSwarmExternalVolumeRefused(t *testing.T) {
+	d, err := parseDeployedVolumes(extComposeFile("db", "legacy_blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{}
+	if _, err := d.volumeName(context.Background(), h, "yoho-shop-production", "db", "blobs", "swarm"); err == nil || !strings.Contains(err.Error(), "not supported for Swarm") {
+		t.Fatalf("swarm external volume not refused: %v", err)
+	}
+	if len(h.cmds) != 0 {
+		t.Fatalf("ran commands before refusing: %v", h.scripts())
+	}
+}
+
+// TestReadDeployedVolumesProbe runs the real current/ probe: missing is
+// "not deployed", an unsearchable parent is a kept, unread error.
+func TestReadDeployedVolumesProbe(t *testing.T) {
+	base := privateTemp(t)
+	old := release.Root
+	release.Root = filepath.Join(base, "yoho")
+	t.Cleanup(func() { release.Root = old })
+	appDir := release.AppDir("shop", "production")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := readDeployedVolumes(context.Background(), &remote.Local{}, "shop", "production")
+	if err != nil || d != nil {
+		t.Fatalf("missing current/: d=%+v err=%v", d, err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can search any directory")
+	}
+	if err := os.Chmod(filepath.Dir(appDir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Dir(appDir), 0o700) })
+	d, err = readDeployedVolumes(context.Background(), &remote.Local{}, "shop", "production")
+	if err != nil || d == nil || d.unread == nil || !strings.Contains(d.unread.Error(), "not searchable") {
+		t.Fatalf("unsearchable parent: d=%+v err=%v", d, err)
+	}
+}
+
+func TestComposeRestoreChecksSwarmSpecs(t *testing.T) {
+	spec := `{"ID":"other_web","Labels":{"yoho.app":"","yoho.destination":"","com.docker.stack.namespace":"other"},"Mounts":[{"Type":"volume","Source":"legacy_blobs"}]}`
+	for name, tc := range map[string]struct {
+		state string
+		want  string
+	}{
+		"manager with foreign spec": {"active|true", "foreign Swarm Service other_web"},
+		"worker":                    {"active|false", "cannot be checked"},
+		"no swarm":                  {"inactive|false", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &fakeHost{respond: func(_ context.Context, s string) (string, error) {
+				switch {
+				case strings.Contains(s, "docker info -f"):
+					return tc.state, nil
+				case strings.Contains(s, "docker service ls -q"):
+					return "sid1", nil
+				case strings.Contains(s, "docker service inspect"):
+					return spec, nil
+				}
+				return "", nil
+			}}
+			err := checkRestoreVolumeUsers(context.Background(), h, "legacy_blobs", "yoho-shop-production", "shop", "production", "compose")
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegularObjectsDropsOneOffs(t *testing.T) {
+	objs := []restoreObject{
+		{ID: "o1", Labels: map[string]string{"com.docker.compose.oneoff": "True"}},
+		{ID: "c1", Labels: map[string]string{"com.docker.compose.oneoff": "False"}},
+	}
+	if got := regularObjects(objs); len(got) != 1 || got[0].ID != "c1" {
+		t.Fatalf("regular = %+v", got)
+	}
+	if got := regularObjects(objs[:1]); len(got) != 0 {
+		t.Fatalf("one-off counted as deployed: %+v", got)
 	}
 }

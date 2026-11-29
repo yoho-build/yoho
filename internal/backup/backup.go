@@ -652,12 +652,24 @@ func parseDeployedVolumes(compiled []byte) (*deployedVolumes, error) {
 func readDeployedVolumes(ctx context.Context, h remote.Host, app, dest string) (*deployedVolumes, error) {
 	appDir := release.AppDir(app, dest)
 	current := path.Join(appDir, "current")
-	out, err := h.Output(ctx, remote.Cmd{Script: "set -eu\nc=" + remote.Quote(current) + "\nif [ -e \"$c\" ] || [ -L \"$c\" ]; then echo present; fi\n"})
+	// "missing" only when every existing directory on the way is searchable,
+	// so a permission problem (EACCES) is never mistaken for "not deployed".
+	out, err := h.Output(ctx, remote.Cmd{Script: "set -eu\nc=" + remote.Quote(current) + "\n" +
+		"if [ -e \"$c\" ] || [ -L \"$c\" ]; then echo present; exit 0; fi\n" +
+		"d=${c%/*}\nwhile [ -n \"$d\" ]; do\n" +
+		"  if [ -e \"$d\" ]; then [ -x \"$d\" ] || { echo \"inaccessible $d\"; exit 0; }; fi\n" +
+		"  d=${d%/*}\ndone\necho missing\n"})
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(out) != "present" {
+	switch f := strings.Fields(out); {
+	case len(f) == 1 && f[0] == "present":
+	case len(f) == 1 && f[0] == "missing":
 		return nil, nil
+	case len(f) >= 2 && f[0] == "inaccessible":
+		return &deployedVolumes{unread: fmt.Errorf("cannot check %s: %s is not searchable by the SSH user", current, f[1])}, nil
+	default:
+		return &deployedVolumes{unread: fmt.Errorf("cannot check %s: unexpected output %q", current, strings.TrimSpace(out))}, nil
 	}
 	if err := h.Run(ctx, remote.Cmd{Script: appLink(app, dest) + safeCurrentFile(appDir, "compose.yaml")}); err != nil {
 		return &deployedVolumes{unread: err}, nil
@@ -685,6 +697,11 @@ func readDeployedVolumes(ctx context.Context, h remote.Host, app, dest string) (
 func (d *deployedVolumes) volumeName(ctx context.Context, h remote.Host, project, svc, key, runtime string) (string, error) {
 	if d != nil {
 		if ext, ok := d.external[key]; ok {
+			if runtime == "swarm" {
+				// A Swarm spec only proves a volume name; node-local volumes of
+				// that name can exist on several nodes. Fail closed.
+				return "", fmt.Errorf("external volume %s (%s) of Service %s: external volumes are not supported for Swarm Backups and restores (node-local copies cannot be told apart); back it up from the node that owns it, or use a stack-managed volume", key, ext, svc)
+			}
 			if !d.mounts[svc][key] {
 				return "", fmt.Errorf("external volume %s (%s) is not mounted by Service %s in the deployed Release; refusing to use it", key, ext, svc)
 			}
@@ -694,7 +711,7 @@ func (d *deployedVolumes) volumeName(ctx context.Context, h remote.Host, project
 			}
 			// current/ can lag the runtime: a failed deploy may have replaced
 			// the Service without the mount. Only the live runtime proves use.
-			if err := liveServiceMounts(ctx, h, project, svc, runtime, name); err != nil {
+			if err := liveServiceMounts(ctx, h, project, svc, name); err != nil {
 				return "", fmt.Errorf("external volume %s (%s): %w", key, name, err)
 			}
 			return name, nil
@@ -707,24 +724,18 @@ func (d *deployedVolumes) volumeName(ctx context.Context, h remote.Host, project
 	return name, err
 }
 
-// liveServiceMounts proves from the runtime that Service svc of project
-// mounts Docker volume name: every Compose container of the Service (running
-// or stopped), or the Swarm Service spec. No container or spec is no proof.
-func liveServiceMounts(ctx context.Context, h remote.Host, project, svc, runtime, name string) error {
-	var script string
-	if runtime == "swarm" {
-		script = "set -eu\nwant=" + remote.Quote(name) + "\n" +
-			"m=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Type \"volume\"}}{{.Source}} {{end}}{{end}}' " + remote.Quote(project+"_"+svc) + " 2>/dev/null) || { echo none; exit 0; }\n" +
-			"case \" $m \" in *\" $want \"*) echo ok;; *) echo missing " + remote.Quote(project+"_"+svc) + ";; esac\n"
-	} else {
-		script = "set -eu\nwant=" + remote.Quote(name) + "\n" +
-			"ids=$(docker ps -aq --no-trunc --filter " + remote.Quote("label=com.docker.compose.project="+project) + " --filter " + remote.Quote("label=com.docker.compose.service="+svc) + ")\n" +
-			"[ -n \"$ids\" ] || { echo none; exit 0; }\n" +
-			"for c in $ids; do\n" +
-			"  m=$(docker inspect -f '{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}' \"$c\")\n" +
-			"  case \" $m \" in *\" $want \"*) ;; *) echo \"missing $c\"; exit 0;; esac\n" +
-			"done\necho ok\n"
-	}
+// liveServiceMounts proves from the runtime that Compose Service svc of
+// project mounts Docker volume name: it needs at least one regular container
+// and every regular container (running or stopped) must mount it. `docker
+// compose run` one-offs (com.docker.compose.oneoff=True) prove nothing.
+func liveServiceMounts(ctx context.Context, h remote.Host, project, svc, name string) error {
+	script := "set -eu\nwant=" + remote.Quote(name) + "\n" +
+		"ids=$(docker ps -aq --no-trunc --filter " + remote.Quote("label=com.docker.compose.project="+project) + " --filter " + remote.Quote("label=com.docker.compose.service="+svc) + " --filter " + remote.Quote("label=com.docker.compose.oneoff=False") + ")\n" +
+		"[ -n \"$ids\" ] || { echo none; exit 0; }\n" +
+		"for c in $ids; do\n" +
+		"  m=$(docker inspect -f '{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}' \"$c\")\n" +
+		"  case \" $m \" in *\" $want \"*) ;; *) echo \"missing $c\"; exit 0;; esac\n" +
+		"done\necho ok\n"
 	out, err := h.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
 		return fmt.Errorf("check which containers of Service %s mount it: %w", svc, err)
@@ -733,7 +744,7 @@ func liveServiceMounts(ctx context.Context, h remote.Host, project, svc, runtime
 	case len(f) == 1 && f[0] == "ok":
 		return nil
 	case len(f) >= 1 && f[0] == "none":
-		return fmt.Errorf("Service %s has no container or Service spec to prove it uses this volume; refusing (deploy the App first)", svc)
+		return fmt.Errorf("Service %s has no deployed container (one-off `run` containers do not count) to prove it uses this volume; refusing (deploy the App first)", svc)
 	case len(f) >= 2 && f[0] == "missing":
 		return fmt.Errorf("Service %s (%s) does not mount it on the Server, though the deployed Release does; a failed deploy may have replaced it; refusing (deploy again first)", svc, f[1])
 	default:

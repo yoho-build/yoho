@@ -44,7 +44,7 @@ type restoreObject struct {
 
 // Docker inspect uses missingkey=error; optional JSON keys must use index.
 const restoreImageHealthFormat = `{{with index .Config "Healthcheck"}}{{with index . "Test"}}{{if ne (index . 0) "NONE"}}true{{else}}false{{end}}{{else}}false{{end}}{{else}}false{{end}}`
-const restoreContainerFormat = `{"ID":{{json .Id}},"Service":{{json (index .Config.Labels "com.docker.compose.service")}},"Labels":{"yoho.app":{{json (index .Config.Labels "yoho.app")}},"yoho.destination":{{json (index .Config.Labels "yoho.destination")}},"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}}},"Status":{{json .State.Status}},"HasHealthcheck":` + restoreImageHealthFormat + `,"Ports":{{json (index .HostConfig "PortBindings")}},"NetworkMode":{{json .HostConfig.NetworkMode}},"Networks":{{json (index .NetworkSettings "Networks")}}}`
+const restoreContainerFormat = `{"ID":{{json .Id}},"Service":{{json (index .Config.Labels "com.docker.compose.service")}},"Labels":{"yoho.app":{{json (index .Config.Labels "yoho.app")}},"yoho.destination":{{json (index .Config.Labels "yoho.destination")}},"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},"com.docker.compose.oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}}},"Status":{{json .State.Status}},"HasHealthcheck":` + restoreImageHealthFormat + `,"Ports":{{json (index .HostConfig "PortBindings")}},"NetworkMode":{{json .HostConfig.NetworkMode}},"Networks":{{json (index .NetworkSettings "Networks")}}}`
 const restoreServiceFormat = `{"ID":{{json .Spec.Name}},"Service":{{json (index .Spec.Labels "yoho.service")}},"Labels":{"yoho.app":{{json (index .Spec.Labels "yoho.app")}},"yoho.destination":{{json (index .Spec.Labels "yoho.destination")}},"com.docker.stack.namespace":{{json (index .Spec.Labels "com.docker.stack.namespace")}}},"Replicas":{{json .Spec.Mode.Replicated.Replicas}},"Attachments":{{json .Spec.TaskTemplate.Networks}},"Published":{{json .Spec.EndpointSpec.Ports}},"HasHealthcheck":{{if .Spec.TaskTemplate.ContainerSpec.Healthcheck}}{{if .Spec.TaskTemplate.ContainerSpec.Healthcheck.Test}}{{if ne (index .Spec.TaskTemplate.ContainerSpec.Healthcheck.Test 0) "NONE"}}true{{else}}false{{end}}{{else}}false{{end}}{{else}}false{{end}},"Constraints":{{if .Spec.TaskTemplate.Placement}}{{json .Spec.TaskTemplate.Placement.Constraints}}{{else}}null{{end}},"Image":{{json .Spec.TaskTemplate.ContainerSpec.Image}},"HealthcheckMode":{{if .Spec.TaskTemplate.ContainerSpec.Healthcheck}}{{if .Spec.TaskTemplate.ContainerSpec.Healthcheck.Test}}{{if eq (index .Spec.TaskTemplate.ContainerSpec.Healthcheck.Test 0) "NONE"}}"disabled"{{else}}"enabled"{{end}}{{else}}"inherit"{{end}}{{else}}"inherit"{{end}}}`
 
 const restoreVolumeServiceFormat = `{"ID":{{json .Spec.Name}},"Labels":{"yoho.app":{{json (index .Spec.Labels "yoho.app")}},"yoho.destination":{{json (index .Spec.Labels "yoho.destination")}},"com.docker.stack.namespace":{{json (index .Spec.Labels "com.docker.stack.namespace")}}},"Mounts":[{{range $i,$m := .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},"Source":{{json $m.Source}}}{{end}}]}`
@@ -227,7 +227,9 @@ func snapshotRestoreState(ctx context.Context, h remote.Host, project, app, dest
 		s.Objects = append(s.Objects, o)
 	}
 	for _, svc := range selected {
-		if len(s.service(svc)) == 0 {
+		// `docker compose run` one-offs stay in the inventory (they are
+		// stopped like any App container) but do not prove a deployed Service.
+		if len(regularObjects(s.service(svc))) == 0 {
 			return nil, fmt.Errorf("restore isolation: no deployed Service %s; deploy the App before restoring", svc)
 		}
 	}
@@ -390,7 +392,23 @@ func restorePreflight(ctx context.Context, h remote.Host, project, app, dest, rt
 // even when those containers are currently stopped. Never stop foreign users
 // just to make a destructive restore possible.
 func checkRestoreVolumeUsers(ctx context.Context, h remote.Host, volume, project, app, dest, runtime string) error {
-	if runtime == "swarm" {
+	swarmSpecs := runtime == "swarm"
+	if !swarmSpecs {
+		// A Compose App on a Swarm node: a Swarm Service may mount the same
+		// volume name. Inventory specs on a manager; a worker cannot, so refuse.
+		out, err := h.Output(ctx, remote.Cmd{Script: "set -eu; docker info -f " + remote.Quote("{{.Swarm.LocalNodeState}}|{{.Swarm.ControlAvailable}}")})
+		if err != nil {
+			return fmt.Errorf("restore isolation: inspect Swarm state: %w", err)
+		}
+		switch state := strings.TrimSpace(out); {
+		case state == "active|true":
+			swarmSpecs = true
+		case state == "" || strings.HasPrefix(state, "inactive|"):
+		default:
+			return fmt.Errorf("restore isolation: Swarm state %q on this Server (worker, pending or locked), so Swarm Services that may mount volume %s cannot be checked; refusing to change shared data (restore on a manager or leave the Swarm)", state, volume)
+		}
+	}
+	if swarmSpecs {
 		// Local docker ps cannot see remote tasks or zero-replica Services.
 		// Inventory every Service spec on the manager before touching data.
 		ids, err := h.Output(ctx, remote.Cmd{Script: "set -eu; docker service ls -q"})
@@ -438,6 +456,17 @@ func checkRestoreVolumeUsers(ctx context.Context, h remote.Host, volume, project
 		}
 	}
 	return nil
+}
+
+// regularObjects drops Compose one-off containers (com.docker.compose.oneoff=True).
+func regularObjects(objects []restoreObject) []restoreObject {
+	var out []restoreObject
+	for _, o := range objects {
+		if !strings.EqualFold(o.Labels["com.docker.compose.oneoff"], "true") {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 func (s *restoreState) service(name string) []restoreObject {

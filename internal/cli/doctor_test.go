@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1016,10 +1017,19 @@ func TestRootOwnershipHintNeverChownsToRootForNonRootSetupUser(t *testing.T) {
 	if !strings.Contains(h, "servers.primary.ssh to yoho@203.0.113.10:2222") || strings.Contains(h, "chown -R") || !strings.Contains(h, "Do not chown") {
 		t.Fatalf("hint = %q", h)
 	}
-	// SSH as root, a subdirectory owned by an old user: chown to setup.user only.
-	h = rootOwnershipHint("primary", "root@203.0.113.10", pr("root", "olduser", r+"/audit", "owner"), "yoho")
-	if !strings.Contains(h, "chown -R yoho "+r) || strings.Contains(h, "chown -R root") {
-		t.Fatalf("hint = %q", h)
+	// SSH as root, whatever the owner or place: connect as setup.user first,
+	// never chown (not even outside <root>, such as the deploy user's home).
+	for _, path := range []string{r + "/audit", "/home/yoho"} {
+		h = rootOwnershipHint("primary", "root@203.0.113.10", pr("root", "olduser", path, "owner"), "yoho")
+		if !strings.Contains(h, "connect as setup.user") || strings.Contains(h, "chown -R") || strings.Contains(h, "owned by root") {
+			t.Fatalf("hint = %q", h)
+		}
+	}
+	// The App directory link is never chowned to root.
+	for _, kind := range []string{"applink", "applink-owner"} {
+		if h = rootOwnershipHint("primary", "yoho@h", pr("yoho", "yoho", r+"/apps/shop/production", kind), "yoho"); strings.Contains(h, "chown -h root") || !strings.Contains(h, "never") {
+			t.Fatalf("%s hint = %q", kind, h)
+		}
 	}
 	// Connected as setup.user, a subdirectory still owned by an old user.
 	h = rootOwnershipHint("primary", "deploy@203.0.113.10", pr("deploy", "olduser", r+"/audit", "owner"), "deploy")
@@ -1055,7 +1065,11 @@ func TestRootOwnershipHintNeverChownsToRootForNonRootSetupUser(t *testing.T) {
 // TestDoctorRootOwnershipScript runs the real check script: the same paths
 // in the same role as the real operations, mode vs owner vs link problems.
 func TestDoctorRootOwnershipScript(t *testing.T) {
-	a := makeDoctorApp(t, "services:\n  web: {image: nginx}\n", nil)
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := makeDoctorApp(t, "services:\n  web: {image: nginx}\n", func(c *config.Config) { c.Setup.User = me.Username })
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o700); err != nil {
 		t.Fatal(err)
@@ -1092,8 +1106,19 @@ func TestDoctorRootOwnershipScript(t *testing.T) {
 		}
 	}
 	chmod(filepath.Join(real, "audit"), 0o770)
-	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, filepath.Join(real, "audit")+" is group- or other-writable") || !strings.Contains(fs[0].Hint, "chmod go-w") {
+	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, filepath.Join(real, "audit")+" is group- or other-writable (drwxrwx---") || !strings.Contains(fs[0].Hint, "chmod go-w") {
 		t.Fatalf("mode problem: %+v", fs)
+	}
+
+	// The raw output is one line of exactly seven fields (printf format and
+	// arguments agree; a mismatch makes printf repeat the format).
+	raw, err := (&remote.Local{}).Output(context.Background(), remote.Cmd{Script: rootOwnershipScript(a)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = strings.TrimSpace(raw)
+	if f := strings.Split(raw, "\t"); strings.Contains(raw, "\n") || len(f) != 7 || f[4] != "mode" || f[6] == "" {
+		t.Fatalf("raw output %q", raw)
 	}
 	chmod(filepath.Join(real, "audit"), 0o700)
 
@@ -1104,6 +1129,39 @@ func TestDoctorRootOwnershipScript(t *testing.T) {
 	}
 	chmod(backupDir, 0o700)
 
+	// <root> not searchable: everything below is hidden, so report it.
+	if os.Geteuid() != 0 {
+		chmod(real, 0o600)
+		if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, real+" (drw-------") || !strings.Contains(fs[0].Message, "not accessible") {
+			t.Fatalf("unsearchable root: %+v", fs)
+		}
+		chmod(real, 0o700)
+	}
+
+	// The canonical App link: its target's problem is reported, not the link.
+	target := filepath.Join(base, "appdir")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	chmod(target, 0o770)
+	appLink := release.AppDir(a.cfg.App, a.destName)
+	if err := os.MkdirAll(filepath.Dir(appLink), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, appLink); err != nil {
+		t.Fatal(err)
+	}
+	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, target+" is group- or other-writable") || strings.Contains(fs[0].Hint, "chown -h root") {
+		t.Fatalf("app_dir link target: %+v", fs)
+	}
+	chmod(target, 0o700)
+	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, "App directory link "+appLink) || strings.Contains(fs[0].Hint, "chown -h root") {
+		t.Fatalf("app_dir link without marker: %+v", fs)
+	}
+	if err := os.Remove(appLink); err != nil {
+		t.Fatal(err)
+	}
+
 	// A <root> symlink not owned by root is refused, as safepath refuses it
 	// (root-owned links are accepted as ancestors), and never chown -R'd.
 	link := filepath.Join(base, "link")
@@ -1113,5 +1171,17 @@ func TestDoctorRootOwnershipScript(t *testing.T) {
 	release.Root = link
 	if fs := run(); len(fs) != 1 || !strings.Contains(fs[0].Message, link+" is a symlink") || strings.Contains(fs[0].Hint, "chown -R") {
 		t.Fatalf("symlinked root: %+v", fs)
+	}
+}
+
+func TestRestoreHintKeepsEmergencyGuidanceFirst(t *testing.T) {
+	err := errors.New("unsafe Backup path: /var/lib/yoho/x; isolation cleanup failed: ssh lost; verify and manually stop this App's Services immediately")
+	h := restoreHint(err)
+	if !strings.HasPrefix(h, "verify and manually stop") || !strings.Contains(h, "owned by root or the connecting SSH user") {
+		t.Fatalf("hint = %q", h)
+	}
+	err = errors.New("unsafe Backup path: /var/lib/yoho/x (Services left stopped; no data rollback)")
+	if h = restoreHint(err); !strings.HasPrefix(h, "Services stay stopped") || !strings.Contains(h, "also:") {
+		t.Fatalf("hint = %q", h)
 	}
 }
