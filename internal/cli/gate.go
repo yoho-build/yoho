@@ -106,6 +106,11 @@ func gateCmd(_ *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if rollout != "" && conf.Network == gate.NetworkTsnet {
+				if err := gate.RolloutCallerCheck(os.Getenv); err != nil {
+					return err
+				}
+			}
 			release.Root = conf.Root
 			gate.StartRolloutWorker = gate.StartDetachedProcess
 			opts := gate.Options{Member: member, Key: key, Version: Version, In: os.Stdin, Out: os.Stdout, Network: conf.Network, Via: via}

@@ -599,3 +599,24 @@ func RunGateProcess(exe string, args []string, conn net.Conn, h *TsnetHandoff, s
 	}
 	return waitErr
 }
+
+// RolloutCallerCheck guards `yoho gate --rollout` on a tsnet Gate. There
+// the worker is only ever started by a Gate process (forked by `yoho gate
+// serve`, root, with a clean environment): it must run as root with root
+// as its real user, and not through sudo. A leftover sudoers rule from an
+// OpenSSH Gate cannot start one.
+func RolloutCallerCheck(getenv func(string) string) error {
+	return checkRolloutCaller(getenv, os.Getuid(), os.Geteuid())
+}
+
+func checkRolloutCaller(getenv func(string) string, uid, euid int) error {
+	if uid != 0 || euid != 0 {
+		return errors.New("a tsnet Gate rollout worker must run as root, started by the Gate")
+	}
+	for _, k := range []string{"SUDO_USER", "SUDO_UID", "SUDO_COMMAND"} {
+		if getenv(k) != "" {
+			return errors.New("a tsnet Gate rollout worker is started only by the Gate, not through sudo")
+		}
+	}
+	return nil
+}

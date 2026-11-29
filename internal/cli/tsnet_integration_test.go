@@ -165,6 +165,20 @@ func TestTsnetGateIntegration(t *testing.T) {
 	if err != nil || h.Member != "alice" || len(h.Verbs) != 4 {
 		t.Fatalf("alice: %+v %v", h, err)
 	}
+	// The embedded node never dials outside its own network stack: an
+	// address that is not a tailnet peer's is refused, not dialed on the
+	// host's routing table.
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	if c, err := userNode.Dial(ctx, local.Addr().String()); err == nil || !strings.Contains(err.Error(), "own network stack") {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("non-tailnet dial: %v", err)
+	}
 	ciNode, _ := testNode(t, ctx, controlURL, "yoho-ci", "tag:yoho-ci")
 	if h, err = hello(ciNode, dest); err != nil || h.Member != "ci" {
 		t.Fatalf("ci: %+v %v", h, err)
@@ -208,4 +222,7 @@ type mixedPath struct{ peers, dial *tsnode.Node }
 func (m mixedPath) Peers(ctx context.Context) ([]tsnode.Peer, error) { return m.peers.Peers(ctx) }
 func (m mixedPath) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	return m.dial.Dial(ctx, addr)
+}
+func (m mixedPath) WhoIs(ctx context.Context, addr string) (*tsnode.Identity, error) {
+	return m.dial.WhoIs(ctx, addr)
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // GateProtocol is the version of the Gate wire format. The Gate refuses
@@ -192,12 +193,21 @@ func (g *Gate) callConn(ctx context.Context, verb string, line []byte, payload i
 	}
 	defer conn.Close()
 	dec := &frameDecoder{accepted: g.OnAccepted, out: out, final: make(chan struct{})}
+	// When the call ends (the Gate is done, the connection dropped, or ctx
+	// was cancelled), the payload source is closed too: a writer blocked
+	// reading a pipe whose producer stalled must not hold the call open.
+	var ended atomic.Bool
+	endCall := func() {
+		ended.Store(true)
+		conn.Close()
+		closePayload(payload)
+	}
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		select {
 		case <-ctx.Done():
-			conn.Close()
+			endCall()
 		case <-done:
 		}
 	}()
@@ -212,14 +222,14 @@ func (g *Gate) callConn(ctx context.Context, verb string, line []byte, payload i
 		}
 		if payload != nil {
 			pr := &errReader{r: payload}
-			if err := writeChunks(conn, pr); err != nil && pr.err != nil {
+			if err := writeChunks(conn, pr); err != nil && pr.err != nil && !ended.Load() {
 				payloadErr = pr.err
 				conn.Close()
 			}
 		}
 	}()
 	_, readErr := io.Copy(dec, conn)
-	conn.Close() // the Gate is done: a writer still sending fails now
+	endCall() // the Gate is done: a writer still sending or reading fails now
 	<-writerDone
 	if payloadErr != nil {
 		return fmt.Errorf("gate %s: payload: %w", verb, payloadErr)
@@ -246,6 +256,21 @@ func (g *Gate) callConn(ctx context.Context, verb string, line []byte, payload i
 		msg = readErr.Error()
 	}
 	return &DisconnectError{Host: g.Name(), Code: 255, Stderr: msg, conn: true}
+}
+
+// errCallEnded closes a pipe payload whose call is over.
+var errCallEnded = errors.New("the Gate call ended")
+
+// closePayload closes a payload source that can be closed (a pipe reader
+// with errCallEnded), so a goroutine reading it returns.
+func closePayload(r io.Reader) {
+	switch c := r.(type) {
+	case nil:
+	case interface{ CloseWithError(error) error }:
+		c.CloseWithError(errCallEnded)
+	case io.Closer:
+		c.Close()
+	}
 }
 
 // errReader remembers a read error, to tell a failing payload from a

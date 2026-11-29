@@ -95,7 +95,8 @@ yoho app logs web -f -d production
 
 The CLI connects to `<gate_address, else gate_tsnet_hostname, else yoho-gate-<server>>:7022` with a plain TCP connection over the tailnet:
 
-- When this machine's tailscaled is up (`tailscale status` says Running, including the macOS app), the CLI dials through it.
+- When this machine's tailscaled is up (logged in and Running, including the macOS app), the CLI dials through tailscaled itself, as `tailscale nc` does, never through the host's routing table.
+- Either way the CLI picks the Gate's node by name and tag, dials its tailnet address, and checks with WhoIs, before and after connecting and before it sends anything, that the address belongs to that node and the node carries the Gate tag. Anything else is refused.
 - Either way, it first finds the Gate in the tailnet's peer list: the one node with that name (or address) that carries the Gate tag, `gate_tsnet_tag` (default `tag:yoho-gate`). It dials that node's tailnet address, so a DNS answer from elsewhere never receives a request, and it refuses an untagged node with the Gate's name. Set `gate_tsnet_tag` when the operator used another `--tailscale-advertise-tag`.
 - Otherwise the CLI starts its own tailnet node, `yoho-member-<host>`, with its state in `~/.config/yoho/tsnet` (on macOS, `~/Library/Application Support/yoho/tsnet`), mode 0700. It logs in with `TS_AUTHKEY`, else `--tailscale-auth-key-file`, else it prints a login URL once and waits up to 5 minutes. After the first login the node keeps its state.
 - `YOHO_TSNET=host` or `YOHO_TSNET=embedded` forces one of the two (default `auto`; setting `TS_AUTHKEY`, `--tailscale-auth-key-file`, `YOHO_TSNET_TAGS` or `TS_CONTROL_URL` means the CLI's own node). `TS_CONTROL_URL` points the CLI's own node at headscale.

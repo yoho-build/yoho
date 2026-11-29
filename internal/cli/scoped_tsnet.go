@@ -1,15 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -82,16 +79,23 @@ func (a *app) openTsnetGate() (*remote.Gate, string, error) {
 }
 
 // tailnetPath is a way onto the tailnet: this machine's tailscaled or the
-// CLI's own node.
+// CLI's own node. Dial connects over the tailnet transport only (never the
+// host's routing table) and the conn names the peer as its remote
+// address; WhoIs asks the same node who owns an address.
 type tailnetPath interface {
 	Peers(ctx context.Context) ([]tsnode.Peer, error)
 	Dial(ctx context.Context, addr string) (net.Conn, error)
+	WhoIs(ctx context.Context, addr string) (*tsnode.Identity, error)
 }
 
 // tsnetPathOverride, when set, replaces the tailnet path; tests use it.
 var tsnetPathOverride tailnetPath
 
-// dialTsnetGate finds the Gate's peer and dials its tailnet address.
+// dialTsnetGate finds the Gate's peer and dials its tailnet address. The
+// connection is bound to that peer: before dialing and again on the
+// connected remote address, before any request byte is sent, the node
+// must say the address belongs to the selected node and that node carries
+// the Gate tag. Anything else fails closed.
 func dialTsnetGate(ctx context.Context, path tailnetPath, addr, tag string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -107,6 +111,35 @@ func dialTsnetGate(ctx context.Context, path tailnetPath, addr, tag string) (net
 	if err != nil {
 		return nil, err
 	}
+	ip := gatePeerIP(peer, host)
+	target := net.JoinHostPort(ip, port)
+	if err := confirmGatePeer(pctx, path, target, peer, tag); err != nil {
+		return nil, err
+	}
+	dctx, cancel2 := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel2()
+	conn, err := path.Dial(dctx, target)
+	if err != nil {
+		return nil, err
+	}
+	remoteAddr := conn.RemoteAddr().String()
+	if ra, err := netip.ParseAddrPort(remoteAddr); err != nil || ra.Addr().Unmap().String() != netip.MustParseAddr(ip).Unmap().String() {
+		conn.Close()
+		return nil, fmt.Errorf("the connection to the Gate %s came back from %s, not %s; refused", peer.DNSName, remoteAddr, target)
+	}
+	if err := confirmGatePeer(dctx, path, remoteAddr, peer, tag); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// gatePeerIP is the address to dial: an IP literal in gate_address as
+// given (IPv6 stays IPv6), else the peer's IPv4 address if it has one.
+func gatePeerIP(peer tsnode.Peer, host string) string {
+	if a, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return a.Unmap().String()
+	}
 	ip := peer.IPs[0]
 	for _, p := range peer.IPs {
 		if a, err := netip.ParseAddr(p); err == nil && a.Is4() {
@@ -114,9 +147,26 @@ func dialTsnetGate(ctx context.Context, path tailnetPath, addr, tag string) (net
 			break
 		}
 	}
-	dctx, cancel2 := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel2()
-	return path.Dial(dctx, net.JoinHostPort(ip, port))
+	return ip
+}
+
+// confirmGatePeer asks the tailnet node who owns addr: it must be the
+// selected peer (same stable node ID) and carry the Gate tag.
+func confirmGatePeer(ctx context.Context, path tailnetPath, addr string, peer tsnode.Peer, tag string) error {
+	if peer.NodeID == "" {
+		return fmt.Errorf("the tailnet node %s has no node ID, so it cannot be confirmed as the Gate; refused", peer.DNSName)
+	}
+	id, err := path.WhoIs(ctx, addr)
+	if err != nil {
+		return fmt.Errorf("cannot confirm that %s is the Gate %s (WhoIs: %v); refused", addr, peer.DNSName, err)
+	}
+	if id.NodeID != peer.NodeID {
+		return fmt.Errorf("%s belongs to tailnet node %s (%s), not the Gate %s (%s); refused", addr, id.Node, id.NodeID, peer.DNSName, peer.NodeID)
+	}
+	if !slices.Contains(id.Tags, tag) {
+		return fmt.Errorf("the tailnet node at %s does not carry %s (tags: %s); refused", addr, tag, strings.Join(orNone(id.Tags), ","))
+	}
+	return nil
 }
 
 // pickGatePeer returns the one tailnet peer named host (its MagicDNS
@@ -313,11 +363,15 @@ func (c *tailnetClient) path(ctx context.Context, s tsnetClientSettings) (tailne
 // setup picks the host's tailscaled or starts the embedded node.
 func (c *tailnetClient) setup(ctx context.Context, s tsnetClientSettings) error {
 	if s.Mode == "host" || s.Mode != "embedded" && !s.Explicit {
-		if bin := tailscaleCLI(); bin != "" && hostTailscaleRunning(ctx, bin) {
-			c.p = hostTailnet{bin: bin}
+		host := tsnode.NewHost()
+		if hostTailscaleRunning(ctx, host) {
+			c.p = hostTailnet{host}
 			return nil
 		}
 		if s.Mode == "host" {
+			if !tsnode.Available {
+				return fmt.Errorf("YOHO_TSNET=host: %w", tsnode.ErrUnavailable)
+			}
 			return errors.New("YOHO_TSNET=host, but this machine's tailscaled is not running and logged in (`tailscale status`)")
 		}
 	}
@@ -371,66 +425,16 @@ func (c *tailnetClient) close() {
 	c.p, c.done, c.err = nil, false, nil
 }
 
-// hostTailnet is this machine's tailscaled.
-type hostTailnet struct{ bin string }
-
-func (h hostTailnet) Peers(ctx context.Context) ([]tsnode.Peer, error) {
-	out, err := exec.CommandContext(ctx, h.bin, "status", "--json").Output()
-	if err != nil && len(bytes.TrimSpace(out)) == 0 {
-		return nil, fmt.Errorf("tailscale status: %v", err)
-	}
-	return parseHostPeers(out)
-}
-
-func (hostTailnet) Dial(ctx context.Context, addr string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", addr)
-}
-
-// parseHostPeers reads the Peer map of `tailscale status --json`.
-func parseHostPeers(b []byte) ([]tsnode.Peer, error) {
-	var st struct {
-		Peer map[string]struct {
-			ID           string
-			HostName     string
-			DNSName      string
-			TailscaleIPs []string
-			Tags         []string
-		}
-	}
-	if err := json.Unmarshal(b, &st); err != nil {
-		return nil, fmt.Errorf("tailscale status: %w", err)
-	}
-	var out []tsnode.Peer
-	for _, p := range st.Peer {
-		out = append(out, tsnode.Peer{HostName: p.HostName, DNSName: strings.TrimSuffix(p.DNSName, "."), NodeID: p.ID, IPs: p.TailscaleIPs, Tags: p.Tags})
-	}
-	return out, nil
-}
+// hostTailnet is this machine's tailscaled, over its LocalAPI: peers,
+// WhoIs and dials (through tailscaled's own transport, as `tailscale nc`).
+type hostTailnet struct{ *tsnode.Host }
 
 // hostTailscaleRunning reports a local tailscaled that is up and logged in.
-func hostTailscaleRunning(ctx context.Context, bin string) bool {
+func hostTailscaleRunning(ctx context.Context, h *tsnode.Host) bool {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, bin, "status", "--json", "--peers=false").Output()
-	if err != nil && len(bytes.TrimSpace(out)) == 0 {
-		return false
-	}
-	var st struct{ BackendState string }
-	return json.Unmarshal(out, &st) == nil && st.BackendState == "Running"
-}
-
-// tailscaleCLI finds the tailscale CLI, including the macOS app's.
-func tailscaleCLI() string {
-	if p, err := exec.LookPath("tailscale"); err == nil {
-		return p
-	}
-	for _, p := range []string{"/Applications/Tailscale.app/Contents/MacOS/Tailscale"} {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p
-		}
-	}
-	return ""
+	st, err := h.Status(cctx)
+	return err == nil && st.Running()
 }
 
 // tsnetGateHint is the step hint when a tsnet Gate cannot be reached.

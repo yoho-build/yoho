@@ -2,9 +2,12 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/signal"
@@ -61,6 +64,11 @@ type tsnetServeStatus struct {
 	Version   string    `json:"version"`
 	Updated   time.Time `json:"updated"`
 	Error     string    `json:"error,omitempty"`
+	// BinarySHA256 and ConfigSHA256 are what this process started from
+	// (its executable and gate.json); install restarts the unit when the
+	// files on disk differ, so an interrupted reinstall is finished.
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
+	ConfigSHA256 string `json:"config_sha256,omitempty"`
 }
 
 func runGateServe(ctx context.Context) error {
@@ -69,6 +77,7 @@ func runGateServe(ctx context.Context) error {
 	if os.Geteuid() != 0 {
 		return errors.New("yoho gate serve must run as root (it is the " + gate.TsnetUnit + " systemd unit)")
 	}
+	confSum := fileSHA256(GateConfigPath)
 	conf, err := loadGateConfig(GateConfigPath)
 	if err != nil {
 		return err
@@ -105,7 +114,8 @@ func runGateServe(ctx context.Context) error {
 	}
 	defer node.Close()
 	listen := fmt.Sprintf(":%d", ts.port())
-	st := &tsnetServeStatus{Hostname: ts.Hostname, WantTag: ts.Tag, Listen: listen, PID: os.Getpid(), Version: Version}
+	st := &tsnetServeStatus{Hostname: ts.Hostname, WantTag: ts.Tag, Listen: listen, PID: os.Getpid(), Version: Version,
+		BinarySHA256: selfSHA256(), ConfigSHA256: confSum}
 	ln, err := node.Listen(listen)
 	if err != nil {
 		st.Error = "listen " + listen + ": " + err.Error()
@@ -117,6 +127,32 @@ func runGateServe(ctx context.Context) error {
 	go tsnetStatusLoop(ctx, node, st, logf)
 	srv := &gate.TsnetServer{Peer: tsnetPeer{node}, Listener: ln, Logf: logf}
 	return srv.Serve(ctx)
+}
+
+// fileSHA256 is the hex sha256 of a file's contents, "" if unreadable.
+func fileSHA256(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// selfSHA256 is the sha256 of the running executable: /proc/self/exe
+// still reads the binary this process started from after it was replaced.
+func selfSHA256() string {
+	if s := fileSHA256("/proc/self/exe"); s != "" {
+		return s
+	}
+	if exe, err := os.Executable(); err == nil {
+		return fileSHA256(exe)
+	}
+	return ""
 }
 
 // secretsSafe redacts any auth key an error might quote.

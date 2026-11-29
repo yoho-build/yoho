@@ -131,3 +131,48 @@ func TestGateDialerPayloadError(t *testing.T) {
 		t.Fatalf("tsnet disconnect mentions keys: %v", err)
 	}
 }
+
+// A payload pipe whose producer stalls must not hold the call open once
+// the Gate answered, or once ctx is cancelled: the call closes the pipe.
+func TestGateDialerClosesStalledPayload(t *testing.T) {
+	g := pipeGate(func(conn net.Conn) {
+		defer conn.Close()
+		bufio.NewReader(conn).ReadString('\n')
+		NewFrameWriter(conn).Result(map[string]string{"member": "alice"})
+	})
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	done := make(chan error, 1)
+	go func() { done <- g.Call(context.Background(), "deploy", nil, pr, nil, nil) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("result: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call waited for a stalled payload after the Gate answered")
+	}
+	if _, err := pw.Write([]byte("x")); !errors.Is(err, errCallEnded) {
+		t.Fatalf("producer write after the call: %v", err)
+	}
+
+	// Cancelled while the Gate waits for the payload.
+	g = pipeGate(func(conn net.Conn) {
+		defer conn.Close()
+		io.Copy(io.Discard, conn)
+	})
+	pr2, pw2 := io.Pipe()
+	defer pw2.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { done <- g.Call(ctx, "deploy", nil, pr2, nil, nil) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call ignored ctx while a payload read was blocked")
+	}
+}

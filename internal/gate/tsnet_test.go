@@ -422,9 +422,18 @@ func TestTsnetServer(t *testing.T) {
 	}
 	refused := func(name, want string) {
 		t.Helper()
-		c := dial()
-		defer c.Close()
-		f := gateClient(t, c, VerbHello)
+		// The previous refusal may still hold the one slot for a moment
+		// after its client read the answer: "busy" is retried.
+		var f remote.GateFrame
+		for range 100 {
+			c := dial()
+			f = gateClient(t, c, VerbHello)
+			c.Close()
+			if f.Error == nil || !strings.Contains(f.Error.Message, "busy") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		if f.Error == nil || f.Error.Code != "denied" || !strings.Contains(f.Error.Message, want) {
 			t.Errorf("%s: %+v", name, f)
 		}
@@ -542,5 +551,25 @@ func TestCopyWithProgressStall(t *testing.T) {
 	var ne net.Error
 	if !errors.As(err, &ne) || !ne.Timeout() {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRolloutCallerCheck(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	if err := checkRolloutCaller(env(nil), 0, 0); err != nil {
+		t.Fatalf("detached worker: %v", err)
+	}
+	for name, c := range map[string]struct {
+		env       map[string]string
+		uid, euid int
+	}{
+		"sudo":        {map[string]string{"SUDO_USER": "yoho-gate"}, 0, 0},
+		"sudo uid":    {map[string]string{"SUDO_UID": "998"}, 0, 0},
+		"not root":    {nil, 1000, 1000},
+		"setuid euid": {nil, 1000, 0},
+	} {
+		if err := checkRolloutCaller(env(c.env), c.uid, c.euid); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
 	}
 }

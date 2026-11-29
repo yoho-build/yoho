@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/tsnet"
@@ -147,6 +150,10 @@ func (n *Node) Peers(ctx context.Context) ([]Peer, error) {
 	if err != nil {
 		return nil, err
 	}
+	return convertPeers(st), nil
+}
+
+func convertPeers(st *ipnstate.Status) []Peer {
 	var out []Peer
 	for _, p := range st.Peer {
 		if p == nil {
@@ -161,7 +168,7 @@ func (n *Node) Peers(ctx context.Context) ([]Peer, error) {
 		}
 		out = append(out, pe)
 	}
-	return out, nil
+	return out
 }
 
 // Listen listens for TCP on addr (":7022") on the node's tailnet
@@ -171,10 +178,24 @@ func (n *Node) Listen(addr string) (net.Listener, error) {
 	return n.s.Listen("tcp", addr)
 }
 
-// Dial connects to addr ("host:port", a MagicDNS name or tailnet address)
-// through the node.
+// Dial connects to addr ("ip:port" of a tailnet peer) through the node's
+// own network stack. tsnet dials a known peer's address in its netstack
+// and anything else through the host's sockets; a connection that did not
+// come from the netstack is refused, so a Gate request never leaves on the
+// host's routing table.
 func (n *Node) Dial(ctx context.Context, addr string) (net.Conn, error) {
-	return n.s.Dial(ctx, "tcp", addr)
+	if _, err := netip.ParseAddrPort(addr); err != nil {
+		return nil, fmt.Errorf("tsnode: dial needs ip:port, not %q", addr)
+	}
+	c, err := n.s.Dial(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := c.(*gonet.TCPConn); !ok {
+		c.Close()
+		return nil, fmt.Errorf("%s is not a peer this tailnet node can reach in its own network stack (tsnet would dial it through the host); refused", addr)
+	}
+	return c, nil
 }
 
 // WhoIs asks the node who owns remoteAddr ("ip:port" of a connection
@@ -188,6 +209,10 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (*Identity, error) 
 	if err != nil {
 		return nil, err
 	}
+	return identityFrom(r)
+}
+
+func identityFrom(r *apitype.WhoIsResponse) (*Identity, error) {
 	if r == nil || r.Node == nil {
 		return nil, errors.New("no node for this address")
 	}
