@@ -1,0 +1,91 @@
+package remote
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pipeGate is a tsnet Gate whose server side runs serve on each connection.
+func pipeGate(serve func(conn net.Conn)) *Gate {
+	return NewGateDialer("web-1", "yoho-gate-web-1:7022", func(context.Context) (net.Conn, error) {
+		c, s := net.Pipe()
+		go serve(s)
+		return c, nil
+	}, "shop", "production")
+}
+
+func TestGateDialerCall(t *testing.T) {
+	var gotReq *GateRequest
+	var gotPayload []byte
+	g := pipeGate(func(conn net.Conn) {
+		defer conn.Close()
+		req, br, err := ReadGateRequest(conn)
+		if err != nil {
+			return
+		}
+		gotReq = req
+		gotPayload, _ = io.ReadAll(GatePayload(br))
+		fw := NewFrameWriter(conn)
+		fw.Accepted()
+		io.WriteString(fw, "working\n")
+		fw.Result(map[string]string{"member": "alice"})
+	})
+	if g.Name() != "web-1" || g.Target() != "yoho-gate-web-1:7022" || g.Close() != nil {
+		t.Fatal("names")
+	}
+	accepted := false
+	g.OnAccepted = func() { accepted = true }
+	var out bytes.Buffer
+	var res struct{ Member string }
+	if err := g.Call(context.Background(), "deploy", map[string]int{"n": 1}, strings.NewReader("image bytes"), &out, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Member != "alice" || !accepted || out.String() != "working\n" || gotReq.Verb != "deploy" || gotReq.App != "shop" || string(gotPayload) != "image bytes" {
+		t.Fatalf("res %+v accepted %v out %q req %+v payload %q", res, accepted, out.String(), gotReq, gotPayload)
+	}
+}
+
+func TestGateDialerErrorsAndDisconnects(t *testing.T) {
+	g := pipeGate(func(conn net.Conn) {
+		defer conn.Close()
+		bufio.NewReader(conn).ReadString('\n')
+		NewFrameWriter(conn).Fail(&GateError{Message: "nope", Hint: "ask", Code: "denied"})
+	})
+	var ge *GateError
+	if err := g.Call(context.Background(), "hello", nil, nil, nil, nil); !errors.As(err, &ge) || ge.Code != "denied" || ge.Hint != "ask" {
+		t.Fatalf("refusal: %v", err)
+	}
+	// The server goes away without a final frame: a disconnect, so a
+	// rollout client reattaches.
+	g = pipeGate(func(conn net.Conn) {
+		bufio.NewReader(conn).ReadString('\n')
+		conn.Write([]byte(`{"accepted":true}` + "\n"))
+		conn.Close()
+	})
+	if err := g.Call(context.Background(), "deploy", nil, nil, nil, nil); !IsDisconnect(err) {
+		t.Fatalf("drop: %v", err)
+	}
+	// It cannot be reached at all.
+	g = NewGateDialer("web-1", "x:7022", func(context.Context) (net.Conn, error) { return nil, errors.New("no route") }, "shop", "production")
+	err := g.Call(context.Background(), "hello", nil, nil, nil, nil)
+	if !IsDisconnect(err) || !strings.Contains(err.Error(), "cannot reach the Gate of web-1: no route") {
+		t.Fatalf("dial: %v", err)
+	}
+	// A cancelled context ends a call that would wait forever (logs -f).
+	g = pipeGate(func(conn net.Conn) {
+		bufio.NewReader(conn).ReadString('\n')
+		time.Sleep(time.Hour)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := g.Call(ctx, "logs", nil, nil, nil, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancel: %v", err)
+	}
+}

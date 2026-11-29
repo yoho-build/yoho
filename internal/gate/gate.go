@@ -46,13 +46,18 @@ type Options struct {
 	// BlobStore provides read-only containerd content store access for
 	// layer-aware uploads. Default: containerdBlobStore{}.
 	BlobStore BlobStore
-	// Network is the Gate's network from gate.json: NetworkPublic ("" too)
-	// or NetworkTailscale (ADR 0022).
+	// Network is the Gate's network from gate.json: NetworkPublic ("" too),
+	// NetworkTailscale (ADR 0022) or NetworkTsnet (ADR 0023).
 	Network string
 	// Via is ViaTailscale when sshd's tailnet ForceCommand started this
 	// run: Member comes from the tailnet identity of the peer instead of a
-	// forced command naming it.
+	// forced command naming it. ViaTsnet when `yoho gate serve` forked it
+	// for one connection to its embedded node, with Tailscale already set
+	// from the identity it handed over on a pipe (ReadHandoff).
 	Via string
+	// Client is the peer address for the audit log when there is no
+	// SSH_CONNECTION (a tsnet Gate).
+	Client string
 	// Self describes the Server's own tailnet node (default
 	// TailscaleSelf): its addresses, node ID and whether Tailscale SSH is on.
 	Self SelfFunc
@@ -168,6 +173,9 @@ func Serve(ctx context.Context, o Options) int {
 	if f := strings.Fields(o.Getenv("SSH_CONNECTION")); len(f) > 0 {
 		entry.Client = f[0]
 	}
+	if o.Client != "" {
+		entry.Client = o.Client
+	}
 	result, err := any(nil), checkNetwork(o)
 	if err == nil {
 		err = checkNotTailscaleSSH(o)
@@ -183,8 +191,21 @@ func Serve(ctx context.Context, o Options) int {
 			entry.Member = o.Member
 		}
 	}
+	if err == nil && o.Network == NetworkTsnet && o.Via == ViaTsnet {
+		// `yoho gate serve` asked its node who the peer is and refused the
+		// Server's own node; the Member is the one whose selector matches.
+		if o.Tailscale == nil {
+			err = denied("no tailnet identity was handed over for this connection", "the operator checks `yoho doctor` on the Server")
+		} else {
+			o.Member, snapshot, err = matchTailnetMember(o.Tailscale, req)
+			entry.Member = o.Member
+		}
+	}
 	if o.Tailscale != nil {
 		entry.Via, entry.Tailscale = ViaTailscale, o.Tailscale
+		if o.Network == NetworkTsnet {
+			entry.Via = ViaTsnet
+		}
 	}
 	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel, members: snapshot}
 	if err == nil {
@@ -234,12 +255,16 @@ func Serve(ctx context.Context, o Options) int {
 // worker is started by the Gate itself.
 func checkNetwork(o Options) error {
 	switch {
-	case o.Via != "" && o.Via != ViaTailscale:
+	case o.Via != "" && o.Via != ViaTailscale && o.Via != ViaTsnet:
 		return invalid(fmt.Sprintf("unknown --via %q", o.Via))
 	case o.Via == ViaTailscale && o.Network != NetworkTailscale:
 		return denied("this Gate is not a tailnet Gate", "the operator runs `yoho access install --network tailscale`")
+	case o.Via == ViaTsnet && o.Network != NetworkTsnet:
+		return denied("this Gate is not a tsnet Gate", "the operator runs `yoho access install --network tsnet`")
 	case o.Via == "" && o.Network == NetworkTailscale && !o.RolloutWorker:
 		return denied("this Gate accepts Members only from the tailnet", "connect to the Server's tailnet name as the Gate user (set gate_network: tailscale)")
+	case o.Via != ViaTsnet && o.Network == NetworkTsnet && !o.RolloutWorker:
+		return denied("this Gate accepts Members only through its own tailnet node", "set gate_network: tsnet; the CLI connects to yoho-gate-<server>:7022 over the tailnet")
 	}
 	return nil
 }

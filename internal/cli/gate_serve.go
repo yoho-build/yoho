@@ -1,0 +1,229 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/yoho-build/yoho/internal/gate"
+	"github.com/yoho-build/yoho/internal/release"
+	"github.com/yoho-build/yoho/internal/secrets"
+	"github.com/yoho-build/yoho/internal/tsnode"
+)
+
+// gateServeCmd is the resident tsnet Gate (ADR 0023), run by the
+// yoho-gate-tsnet systemd unit as root.
+func gateServeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "serve",
+		Short:  "Run the tsnet Gate: an embedded tailnet node that serves Gate requests (systemd unit " + gate.TsnetUnit + ")",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runGateServe(cmd.Context())
+		},
+	}
+}
+
+// tsnetServeStatus is gate.TsnetStatusPath: what install and doctor read.
+type tsnetServeStatus struct {
+	tsnode.Status
+	Hostname  string    `json:"hostname"`
+	WantTag   string    `json:"want_tag"`
+	Listen    string    `json:"listen"`
+	Listening bool      `json:"listening"`
+	PID       int       `json:"pid"`
+	Version   string    `json:"version"`
+	Updated   time.Time `json:"updated"`
+	Error     string    `json:"error,omitempty"`
+}
+
+func runGateServe(ctx context.Context) error {
+	// Writes to a client that went away must fail, not kill the server.
+	signal.Ignore(syscall.SIGPIPE, syscall.SIGHUP)
+	if os.Geteuid() != 0 {
+		return errors.New("yoho gate serve must run as root (it is the " + gate.TsnetUnit + " systemd unit)")
+	}
+	conf, err := loadGateConfig(GateConfigPath)
+	if err != nil {
+		return err
+	}
+	if conf.Network != gate.NetworkTsnet {
+		return fmt.Errorf("%s says network %s, not tsnet; run `yoho access install --network tsnet`", GateConfigPath, conf.Network)
+	}
+	if !tsnode.Available {
+		return tsnode.ErrUnavailable
+	}
+	release.Root = conf.Root
+	gate.StartRolloutWorker = gate.StartDetachedProcess
+	logf := func(format string, args ...any) {
+		fmt.Fprintln(os.Stderr, "yoho gate serve: "+secrets.RedactTailscaleKeys(fmt.Sprintf(format, args...)))
+	}
+	if err := ensureTsnetStateDir(gate.TsnetStateDir); err != nil {
+		return err
+	}
+	authKey, err := readTsnetAuthKey(gate.TsnetAuthKeyPath)
+	if err != nil {
+		return err
+	}
+	ts := conf.Tsnet
+	node, err := tsnode.New(tsnode.Config{
+		Dir: gate.TsnetStateDir, Hostname: ts.Hostname, AuthKey: authKey,
+		Tags: []string{ts.Tag}, ControlURL: ts.ControlURL, Logf: logf,
+	})
+	if err != nil {
+		return err
+	}
+	authKey = ""
+	if err := node.Start(); err != nil {
+		return secretsSafe(err)
+	}
+	defer node.Close()
+	listen := fmt.Sprintf(":%d", ts.port())
+	st := &tsnetServeStatus{Hostname: ts.Hostname, WantTag: ts.Tag, Listen: listen, PID: os.Getpid(), Version: Version}
+	ln, err := node.Listen(listen)
+	if err != nil {
+		st.Error = "listen " + listen + ": " + err.Error()
+		writeTsnetStatus(gate.TsnetStatusPath, st)
+		return fmt.Errorf("listen on the tailnet node at %s: %w", listen, err)
+	}
+	st.Listening = true
+	logf("serving the Gate on %s of node %s (tag %s)", listen, ts.Hostname, ts.Tag)
+	go tsnetStatusLoop(ctx, node, st, logf)
+	srv := &gate.TsnetServer{Peer: tsnetPeer{node}, Listener: ln, Logf: logf}
+	return srv.Serve(ctx)
+}
+
+// secretsSafe redacts any auth key an error might quote.
+func secretsSafe(err error) error {
+	return errors.New(secrets.RedactTailscaleKeys(err.Error()))
+}
+
+// tsnetStatusLoop keeps the status file current: every 2 seconds until the
+// node is up (install waits on it and prints the login URL), then every 30.
+// Once the node is up it removes the auth key file: the key is needed only
+// for the first login, and the node's state now holds its identity.
+func tsnetStatusLoop(ctx context.Context, node *tsnode.Node, st *tsnetServeStatus, logf func(string, ...any)) {
+	removed := false
+	for {
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		s, err := node.Status(sctx)
+		cancel()
+		if err != nil {
+			st.Error = err.Error()
+		} else {
+			st.Status, st.Error = *s, ""
+		}
+		st.Updated = time.Now().UTC()
+		writeTsnetStatus(gate.TsnetStatusPath, st)
+		every := 2 * time.Second
+		if st.Running() {
+			every = 30 * time.Second
+			if !removed {
+				removed = true
+				if err := os.Remove(gate.TsnetAuthKeyPath); err == nil {
+					logf("node is up; removed the auth key file %s", gate.TsnetAuthKeyPath)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+	}
+}
+
+// writeTsnetStatus replaces the status file (0600, in the 0700 state dir).
+func writeTsnetStatus(p string, st *tsnetServeStatus) {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
+}
+
+// ensureTsnetStateDir creates the node's state directory root-owned 0700,
+// tightens its mode, and refuses a symlink or a directory another user owns.
+func ensureTsnetStateDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s must be a directory, not a symlink or file", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("%s must be owned by root (uid %d owns it)", dir, st.Uid)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return os.Chmod(dir, 0o700)
+	}
+	return nil
+}
+
+// readTsnetAuthKey reads the auth key file: absent is no key (interactive
+// login, or the node already has state); it must be a root-owned regular
+// file no one else can read.
+func readTsnetAuthKey(p string) (string, error) {
+	fi, err := os.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("%s must be a regular file readable only by root (mode 0600)", p)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+		return "", fmt.Errorf("%s must be owned by root", p)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// tsnetPeer adapts a tsnode.Node to gate.TsnetPeer.
+type tsnetPeer struct{ n *tsnode.Node }
+
+func (p tsnetPeer) WhoIs(ctx context.Context, remoteAddr string) (*gate.TailscaleIdentity, error) {
+	id, err := p.n.WhoIs(ctx, remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &gate.TailscaleIdentity{Login: id.Login, Node: id.Node, NodeID: id.NodeID, Tags: id.Tags}, nil
+}
+
+func (p tsnetPeer) SelfNodeID(ctx context.Context) (string, error) {
+	st, err := p.n.Status(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !st.Running() {
+		return "", fmt.Errorf("the node is %s", st.BackendState)
+	}
+	return st.NodeID, nil
+}

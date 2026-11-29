@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -27,9 +28,59 @@ const GateConfigPath = "/etc/yoho/gate.json"
 type GateConfig struct {
 	// Root is the Yoho root the Gate serves (default release.DefaultRoot).
 	Root string `json:"root,omitempty"`
-	// Network: public (default, OpenSSH keys) or tailscale (OpenSSH only
-	// from the tailnet, the tailnet identity is the credential; ADR 0022).
+	// Network: public (default, OpenSSH keys), tailscale (OpenSSH only
+	// from the tailnet, the tailnet identity is the credential; ADR 0022) or
+	// tsnet (`yoho gate serve` with its own embedded node; ADR 0023).
 	Network string `json:"network,omitempty"`
+	// Tsnet configures the embedded node of a tsnet Gate.
+	Tsnet *TsnetGateConfig `json:"tsnet,omitempty"`
+}
+
+// TsnetGateConfig is the embedded node of a tsnet Gate.
+type TsnetGateConfig struct {
+	// Hostname on the tailnet (default yoho-gate-<server>).
+	Hostname string `json:"hostname"`
+	// Port the node accepts Gate connections on (default 7022).
+	Port int `json:"port,omitempty"`
+	// Tag the node advertises (default tag:yoho-gate); never empty.
+	Tag string `json:"tag"`
+	// ControlURL is the coordination server (headscale); empty is
+	// Tailscale's.
+	ControlURL string `json:"control_url,omitempty"`
+}
+
+// port is the Gate port, defaulted.
+func (t *TsnetGateConfig) port() int {
+	if t == nil || t.Port == 0 {
+		return gate.DefaultTsnetPort
+	}
+	return t.Port
+}
+
+// validate checks a tsnet node configuration.
+func (t *TsnetGateConfig) validate() error {
+	if t == nil {
+		return errors.New("network tsnet needs a tsnet section")
+	}
+	if err := gate.ValidTsnetHostname(t.Hostname); err != nil {
+		return err
+	}
+	if t.Port < 0 || t.Port > 65535 {
+		return fmt.Errorf("tsnet port %d is out of range", t.Port)
+	}
+	if t.Tag == "" {
+		return errors.New("a tsnet Gate needs an advertise tag (e.g. tag:yoho-gate)")
+	}
+	if err := gate.ValidTailscaleTag(t.Tag); err != nil {
+		return err
+	}
+	if t.ControlURL != "" {
+		u, err := url.Parse(t.ControlURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("tsnet control URL %q must be an http(s) URL", t.ControlURL)
+		}
+	}
+	return nil
 }
 
 // gateCmd is the Server side of scoped access (ADR 0011). sshd runs it from
@@ -45,6 +96,9 @@ func gateCmd(_ *globals) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if via == gate.ViaTsnet && (member != "" || key != "" || tsIdentity != "" || rollout != "") {
+				return errors.New("--via tsnet takes no --member, --key, --tailscale-identity or --rollout: the identity comes only from `yoho gate serve`")
+			}
 			// A client that goes away closes the pipes: writes must fail
 			// (and deploys finish and unlock), not kill the Gate.
 			signal.Ignore(syscall.SIGPIPE, syscall.SIGHUP)
@@ -55,6 +109,16 @@ func gateCmd(_ *globals) *cobra.Command {
 			release.Root = conf.Root
 			gate.StartRolloutWorker = gate.StartDetachedProcess
 			opts := gate.Options{Member: member, Key: key, Version: Version, In: os.Stdin, Out: os.Stdout, Network: conf.Network, Via: via}
+			if via == gate.ViaTsnet {
+				// The identity comes only from `yoho gate serve`, on
+				// descriptor 3; --member and --tailscale-identity cannot
+				// name one.
+				h, err := gate.ReadHandoff(os.NewFile(gate.HandoffFD, "handoff"))
+				if err != nil {
+					return fmt.Errorf("yoho gate --via tsnet: %w", err)
+				}
+				opts.Tailscale, opts.Client = &h.Identity, h.Client
+			}
 			if tsIdentity != "" {
 				if rollout == "" {
 					return errors.New("--tailscale-identity is only for rollout workers")
@@ -87,13 +151,14 @@ func gateCmd(_ *globals) *cobra.Command {
 	c.Flags().StringVar(&key, "key", "", "Fingerprint of the key, for the audit log")
 	c.Flags().StringVar(&rollout, "rollout", "", "app/destination of a detached deploy or rollback")
 	c.Flags().MarkHidden("rollout")
-	c.Flags().StringVar(&via, "via", "", "tailscale: identify the Member from the tailnet peer (sshd's ForceCommand on a tailnet Gate)")
+	c.Flags().StringVar(&via, "via", "", "tailscale: identify the Member from the tailnet peer (sshd's ForceCommand on a tailnet Gate); tsnet: forked by `yoho gate serve` with the identity on descriptor 3")
 	c.Flags().StringVar(&tsIdentity, "tailscale-identity", "", "Tailscale identity of a detached rollout's Member (JSON)")
 	c.Flags().MarkHidden("tailscale-identity")
 	// Older forced commands passed --root; the root now comes only from
 	// GateConfigPath, so the flag is accepted and ignored.
 	c.Flags().StringVar(&root, "root", "", "ignored (see "+GateConfigPath+")")
 	c.Flags().MarkHidden("root")
+	c.AddCommand(gateServeCmd())
 	return c
 }
 
@@ -140,8 +205,12 @@ func loadGateConfig(p string) (GateConfig, error) {
 	case "":
 		c.Network = gate.NetworkPublic
 	case gate.NetworkPublic, gate.NetworkTailscale:
+	case gate.NetworkTsnet:
+		if err := c.Tsnet.validate(); err != nil {
+			return GateConfig{}, fmt.Errorf("%s: %w", p, err)
+		}
 	default:
-		return GateConfig{}, fmt.Errorf("%s: network %q must be public or tailscale", p, c.Network)
+		return GateConfig{}, fmt.Errorf("%s: network %q must be public, tailscale or tsnet", p, c.Network)
 	}
 	return c, nil
 }

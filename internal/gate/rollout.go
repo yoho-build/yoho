@@ -73,7 +73,11 @@ type rolloutState struct {
 	Version string `json:"version"`
 	Member  string `json:"member"`
 	Key     string `json:"key,omitempty"`
-	PID     int    `json:"pid"`
+	// Tailscale is the tailnet identity of the Member on a tailnet or tsnet
+	// Gate. The worker takes Member, Key and Tailscale from here (a
+	// root-owned file the Gate wrote), not from its arguments.
+	Tailscale *TailscaleIdentity `json:"tailscale,omitempty"`
+	PID       int                `json:"pid"`
 	// Start is the pid's start time (/proc/<pid>/stat), so a reused pid
 	// does not keep a dead rollout alive.
 	Start   string          `json:"start,omitempty"`
@@ -161,6 +165,11 @@ func RunWorker(ctx context.Context, o Options, app, dest string) int {
 	}
 	defer log.Close()
 	o.In, o.Out = req, log
+	// The identity comes from the state the Gate recorded before starting
+	// this worker, so arguments cannot change who the audit names.
+	if st, err := readRolloutState(app, dest); err == nil && st.Member != "" {
+		o.Member, o.Key, o.Tailscale = st.Member, st.Key, st.Tailscale
+	}
 	updateRolloutState(app, dest, func(st *rolloutState) {
 		st.PID, st.Start = os.Getpid(), procStart(os.Getpid())
 		if o.Boot != "" {
@@ -385,7 +394,7 @@ func (c *call) prepareRollout(verb, version, id string) (string, error) {
 		id = rand.Text()
 	}
 	st := &rolloutState{
-		ID: id, Verb: verb, Version: version, Member: c.o.Member, Key: c.o.Key,
+		ID: id, Verb: verb, Version: version, Member: c.o.Member, Key: c.o.Key, Tailscale: c.o.Tailscale,
 		PID: os.Getpid(), Start: procStart(os.Getpid()), Boot: c.o.Boot,
 		Started: c.o.Now().UTC(), Status: rolloutStatusPreparing,
 	}
@@ -449,7 +458,7 @@ func (c *call) startRollout(verb, version, id string, args any) (string, error) 
 		return "", err
 	}
 	st := &rolloutState{
-		ID: id, Verb: verb, Version: version, Member: c.o.Member, Key: c.o.Key,
+		ID: id, Verb: verb, Version: version, Member: c.o.Member, Key: c.o.Key, Tailscale: c.o.Tailscale,
 		Boot: c.o.Boot, Started: c.o.Now().UTC(), Status: rolloutStatusRunning,
 		// This Gate stands in until the worker's pid is recorded, so an
 		// attach polling meanwhile does not take the rollout for dead.

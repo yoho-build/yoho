@@ -490,7 +490,8 @@ func TestPickGateNetwork(t *testing.T) {
 		{"unknown", "wireguard", "", nil, running, "", false, true},
 	}
 	for _, c := range cases {
-		got, err := pickGateNetwork(c.flag, c.conf, c.recorded, c.st)
+		// Without systemd: ADR 0022's detection, unchanged.
+		got, err := pickGateNetwork(gateNetworkInputs{Flag: c.flag, Configured: c.conf, Recorded: c.recorded, Tailscale: c.st})
 		if (err != nil) != c.err || err == nil && (got.Network != c.want || got.Switch != c.sw || got.Why == "") {
 			t.Errorf("%s: got %+v %v", c.name, got, err)
 		}
@@ -499,8 +500,45 @@ func TestPickGateNetwork(t *testing.T) {
 			t.Errorf("%s: no hint: %v", c.name, err)
 		}
 	}
+	tsnet := &GateConfig{Network: "tsnet", Tsnet: &TsnetGateConfig{Hostname: "yoho-gate-web", Tag: "tag:yoho-gate"}}
+	sysCases := []struct {
+		name string
+		in   gateNetworkInputs
+		want string
+		sw   bool
+		err  string
+	}{
+		{"first install defaults to tsnet", gateNetworkInputs{Tailscale: running, Systemd: true}, "tsnet", false, ""},
+		{"first install without tailscale defaults to tsnet", gateNetworkInputs{Systemd: true}, "tsnet", false, ""},
+		{"first install without systemd detects", gateNetworkInputs{Tailscale: running}, "tailscale", false, ""},
+		{"retry keeps the marker's network", gateNetworkInputs{Pending: true, PendingNetwork: "public", Systemd: true}, "public", false, ""},
+		{"retry of a tsnet first install", gateNetworkInputs{Pending: true, PendingNetwork: "tsnet", Systemd: true}, "tsnet", false, ""},
+		{"retry with an older marker detects", gateNetworkInputs{Pending: true, Tailscale: running, Systemd: true}, "tailscale", false, ""},
+		{"existing public Gate keeps public", gateNetworkInputs{Recorded: pub, Systemd: true}, "public", false, ""},
+		{"Gate older than gate.json keeps public", gateNetworkInputs{Recorded: legacy, Systemd: true}, "public", false, ""},
+		{"existing tailnet Gate keeps tailscale", gateNetworkInputs{Recorded: ts, Tailscale: running, Systemd: true}, "tailscale", false, ""},
+		{"existing tsnet Gate keeps tsnet", gateNetworkInputs{Recorded: tsnet, Systemd: true}, "tsnet", false, ""},
+		{"explicit switch to tsnet", gateNetworkInputs{Flag: "tsnet", Recorded: pub, Systemd: true}, "tsnet", true, ""},
+		{"gate_network tsnet switches a tailnet Gate", gateNetworkInputs{Configured: "tsnet", Recorded: ts, Systemd: true}, "tsnet", true, ""},
+		{"opt out of tsnet", gateNetworkInputs{Flag: "public", Recorded: tsnet, Systemd: true}, "public", true, ""},
+		{"opt out on a first install", gateNetworkInputs{Flag: "public", Systemd: true}, "public", false, ""},
+		{"tsnet needs systemd", gateNetworkInputs{Flag: "tsnet"}, "", false, "does not run systemd"},
+		{"recorded tsnet without systemd", gateNetworkInputs{Recorded: tsnet}, "", false, "does not run systemd"},
+	}
+	for _, c := range sysCases {
+		got, err := pickGateNetwork(c.in)
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%s: got %+v %v", c.name, got, err)
+			}
+			continue
+		}
+		if err != nil || got.Network != c.want || got.Switch != c.sw || got.Why == "" {
+			t.Errorf("%s: got %+v %v", c.name, got, err)
+		}
+	}
 	for _, st := range []*tailscaleSelf{hijacked, unknown} {
-		if _, err := pickGateNetwork("tailscale", "", nil, st); err == nil || !strings.Contains(err.(*hintError).hint, "tailscale set --ssh=false") {
+		if _, err := pickGateNetwork(gateNetworkInputs{Flag: "tailscale", Tailscale: st}); err == nil || !strings.Contains(err.(*hintError).hint, "tailscale set --ssh=false") {
 			t.Fatalf("hijack hint: %v", err)
 		}
 	}
@@ -740,8 +778,19 @@ func TestGateInstallState(t *testing.T) {
 		t.Fatalf("legacy: %q", got)
 	}
 	os.WriteFile(pending, nil, 0o600)
-	if got := state(); got != "" {
+	if got := state(); got != "@@pending" {
 		t.Fatalf("pending first install taken for legacy: %q", got)
+	}
+	if st, err := parseGateState(state()); err != nil || st.Recorded != nil || !st.Pending || st.PendingNetwork != "" {
+		t.Fatalf("older marker: %+v %v", st, err)
+	}
+	os.WriteFile(pending, []byte("tsnet\n"), 0o600)
+	if st, err := parseGateState(state()); err != nil || st.Recorded != nil || !st.Pending || st.PendingNetwork != "tsnet" {
+		t.Fatalf("tsnet marker: %+v %v", st, err)
+	}
+	os.WriteFile(pending, []byte("bogus\n"), 0o600)
+	if st, _ := parseGateState(state()); !st.Pending || st.PendingNetwork != "" {
+		t.Fatalf("bogus marker: %+v", st)
 	}
 	os.WriteFile(conf, []byte(`{"network":"tailscale"}`), 0o600)
 	if c, err := parseGateConfig(state()); err != nil || c == nil || c.Network != gate.NetworkTailscale {

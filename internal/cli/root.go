@@ -33,6 +33,10 @@ type globals struct {
 	activeUI    *ui.UI
 	// secretsRetries is --secrets-retries; negative means unset.
 	secretsRetries int
+	// tailscaleAuthKeyFile is --tailscale-auth-key-file: a Tailscale auth
+	// key for the tsnet Gate's node (access install) or this CLI's own node
+	// (scoped access to a tsnet Gate).
+	tailscaleAuthKeyFile string
 }
 
 // Execute runs the CLI and returns the process exit code.
@@ -42,6 +46,7 @@ func Execute() int {
 
 	ctx, cancel := signalContext()
 	defer cancel()
+	defer memberTailnet.close()
 	if err := root.ExecuteContext(ctx); err != nil {
 		var silent *silentError
 		if !g.json && !errors.As(err, &silent) {
@@ -390,6 +395,7 @@ kamal-proxy, keeps secrets in your password manager, and backs up volumes.`,
 	pf.StringVarP(&g.destination, "destination", "d", "", "Destination (default: $YOHO_DESTINATION, then production, then the only one)")
 	pf.BoolVar(&g.json, "json", g.json, "Emit NDJSON events instead of human output")
 	pf.BoolVarP(&g.verbose, "verbose", "v", false, "Stream remote command output")
+	pf.StringVar(&g.tailscaleAuthKeyFile, "tailscale-auth-key-file", "", "File with a Tailscale auth key: for the tsnet Gate's node (`yoho access install`) or this CLI's own tailnet node (scoped access to a tsnet Gate; TS_AUTHKEY works too)")
 	pf.IntVar(&g.secretsRetries, "secrets-retries", -1, "Times to rerun a secrets provider call whose approval prompt timed out (default: $YOHO_SECRETS_RETRIES, then 1 on a terminal, else 0)")
 
 	root.AddCommand(

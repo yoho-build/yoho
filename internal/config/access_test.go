@@ -64,7 +64,7 @@ destinations:
 	}
 	j := strings.Join(all, "\n")
 	for _, want := range []string{
-		`destinations.bad.gate_network "wireguard" must be public or tailscale`,
+		`destinations.bad.gate_network "wireguard" must be tsnet, public or tailscale`,
 		`destinations.bad.gate_address "yoho-gate@host;id" must be a host or host:port`,
 	} {
 		if !strings.Contains(j, want) {

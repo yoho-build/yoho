@@ -1,8 +1,173 @@
 # Team access over Tailscale
 
-If your team already uses [Tailscale](https://tailscale.com) (or [headscale](https://headscale.net)), the Gate can be reachable only inside the tailnet, and a Member's tailnet identity becomes the credential. There is no public SSH for `yoho-gate`, no per-Member key to manage and no Access Token. Everything else in [Sharing one App with a team](team-access.md) still applies: the same verbs, the same deploy policy, the same `members.yml` grants. See [ADR 0022](https://github.com/yoho-build/yoho/blob/main/docs/adr/0022-tailnet-gate.md) for the design.
+If your team already uses [Tailscale](https://tailscale.com) (or [headscale](https://headscale.net)), the Gate can be reachable only inside the tailnet, and a Member's tailnet identity becomes the credential. There is no public SSH for the Gate, no per-Member key to manage and no Access Token. Everything else in [Sharing one App with a team](team-access.md) still applies: the same verbs, the same deploy policy, the same `members.yml` grants.
 
-## How it works
+There are two ways to do it:
+
+- **tsnet Gate** (`--network tsnet`, recommended, and the default for a first `yoho access install` on a Server with systemd). The Gate is its own tailnet node. The Server needs no tailscaled and no sshd change, and Members need no SSH key and no `known_hosts`. See [ADR 0023](https://github.com/yoho-build/yoho/blob/main/docs/adr/0023-tsnet-gate.md).
+- **OpenSSH tailnet Gate** (`--network tailscale`). OpenSSH serves the `yoho-gate` user only to tailnet peers, through the Server's own tailscaled. See [below](#alternative-openssh-tailnet-gate) and [ADR 0022](https://github.com/yoho-build/yoho/blob/main/docs/adr/0022-tailnet-gate.md).
+
+## tsnet Gate (recommended)
+
+### How it works
+
+- `yoho access install --network tsnet` installs `/usr/local/bin/yoho` and a root systemd unit, `yoho-gate-tsnet.service`, that runs `yoho gate serve`. That process embeds a Tailscale node (`tailscale.com/tsnet`) named `yoho-gate-<server>`, tagged `tag:yoho-gate`, with its state in `/var/lib/yoho-gate-tsnet` (root, 0700).
+- The node listens on TCP port 7022 on its own tailnet addresses only. Nothing listens on the Server's own interfaces, and sshd, the firewall and any tailscaled on the Server are not touched.
+- For each connection `yoho gate serve` asks its node who the peer is (WhoIs, from the node's map of the tailnet). It refuses the Gate's own node and a peer with neither a user nor tags, then starts one Gate process for the connection, with the identity handed over on a pipe. Arguments and environment variables cannot name an identity.
+- The identity selects one Member: a person by their tailnet login (`--tailscale alice@example.com`), a tagged node such as a CI runner by its tag (`--tailscale-tag tag:yoho-ci`). No match, or more than one, is refused.
+- `audit.log` records `"via": "tsnet"`, the Tailscale login, node name, node ID and tags, and the client's tailnet address of every request.
+- At most 32 connections are served at once; more get "the Gate is busy".
+
+### Operator: set up once
+
+1. Let Members and CI reach the Gate's tag on port 7022 in the tailnet policy file. This is a plain network grant, not an `ssh` rule:
+
+   ```json
+   "tagOwners": {
+     "tag:yoho-gate": ["autogroup:admin"],
+     "tag:yoho-ci":   ["autogroup:admin"]
+   },
+   "grants": [
+     {"src": ["alice@example.com", "bob@example.com", "tag:yoho-ci"], "dst": ["tag:yoho-gate"], "ip": ["tcp:7022"]}
+   ]
+   ```
+
+   With the older `acls` syntax: `{"action": "accept", "src": [...], "dst": ["tag:yoho-gate:7022"]}`. `tagOwners` must let the auth key (or the person who logs the node in) own `tag:yoho-gate`; otherwise the node joins without its tag, belongs to that person, and the grant cannot name it.
+
+2. Install the Gate. Either give it an auth key, or let install print a login URL:
+
+   ```sh
+   # with an auth key: create a reusable or one-off key tagged tag:yoho-gate in the admin console
+   yoho access install --network tsnet --tailscale-auth-key-file ./gate.authkey -d production
+
+   # without one: install prints a login URL once and waits up to 10 minutes
+   yoho access install --network tsnet -d production
+   ```
+
+   `--network tsnet` is the default on a first install, so plain `yoho access install` does the same on a new Server with systemd. The key is read from the file, copied to the Server over stdin into `/etc/yoho/gate-tsnet.authkey` (root, 0600), and removed by the Gate once the node is up. It never goes into argv or the environment, and Yoho masks `tskey-…` in its output.
+
+3. Push the settings and add Members:
+
+   ```sh
+   yoho access secrets push -d production
+   yoho access add alice --verbs all --tailscale alice@example.com -d production
+   yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
+   yoho access ls -d production       # MEMBER  VERBS  TAILSCALE  KEYS, then the Gate network
+   yoho doctor -d production
+   ```
+
+Install flags for the node:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--tsnet-hostname NAME` | `gate_tsnet_hostname`, else the recorded one, else `yoho-gate-<server>` | The node's tailnet name. |
+| `--tsnet-port N` | the recorded one, else 7022 | The tailnet port the Gate listens on. |
+| `--tailscale-advertise-tag TAG` | `tag:yoho-gate` | The node's tag. It cannot be empty. |
+| `--tailscale-control-url URL` | the recorded one, else Tailscale's | Coordination server, such as headscale. |
+| `--tailscale-auth-key-file PATH` | none | Auth key for the node's first login (a global flag). |
+| `--tsnet-login-timeout D` | 10m | How long install waits for the node to log in. |
+| `--purge-tsnet-state` | off | Remove the node's state: log it in afresh, or clean up when switching away from tsnet. |
+
+Install records the node in `/etc/yoho/gate.json` (`"network": "tsnet"` and `"tsnet": {"hostname", "port", "tag", "control_url"}`) before it starts the unit, because the unit reads it. If the node already has state, a new auth key is not used; pass `--purge-tsnet-state` to log the node in again. If install stops waiting for the login, the unit keeps running and waiting, and the next `yoho access install` picks up where it is.
+
+Tagged nodes have key expiry disabled by default. If yours does not, disable it in the admin console: `yoho doctor` warns, and an expired node key locks every Member out.
+
+### Member: connect over the tailnet
+
+The shared Yoho file marks the Destination scoped and tsnet:
+
+```yaml
+destinations:
+  production:
+    servers: [main]
+    access: scoped
+    gate_network: tsnet
+    # gate_tsnet_hostname: yoho-gate-main   # default: yoho-gate-<server>
+    # gate_address: yoho-gate-main.tail1234.ts.net:7022   # only if MagicDNS is off or the port differs
+```
+
+Then use the usual commands:
+
+```sh
+yoho deploy -d production
+yoho app logs web -f -d production
+```
+
+The CLI connects to `<gate_address, else gate_tsnet_hostname, else yoho-gate-<server>>:7022` with a plain TCP connection over the tailnet:
+
+- When this machine's tailscaled is up (`tailscale status` says Running, including the macOS app), the CLI dials through it, using MagicDNS.
+- Otherwise the CLI starts its own tailnet node, `yoho-member-<host>`, with its state in `~/.config/yoho/tsnet` (on macOS, `~/Library/Application Support/yoho/tsnet`), mode 0700. It logs in with `TS_AUTHKEY`, else `--tailscale-auth-key-file`, else it prints a login URL once and waits up to 5 minutes. After the first login the node keeps its state.
+- `YOHO_TSNET=host` or `YOHO_TSNET=embedded` forces one of the two (default `auto`). `TS_CONTROL_URL` points the CLI's own node at headscale.
+
+No SSH key, no `known_hosts` and no Cloudflare Tunnel are involved. If the connection drops during a deploy, the rollout finishes on the Server, and the CLI reconnects and waits for the outcome.
+
+### Deploy from GitHub Actions
+
+CI joins the tailnet as an ephemeral node inside the `yoho` process. No SSH key, no `known_hosts` line and no Access Token are stored, only a Tailscale credential.
+
+1. In the Tailscale admin console, create an OAuth client with the `auth_keys` write scope limited to `tag:yoho-ci`, and store its secret (`tskey-client-…`) as the repository secret `TS_OAUTH_SECRET`. Or create an ephemeral, tagged (`tag:yoho-ci`) auth key and store that instead. If device approval is on, add `?preauthorized=true` to the OAuth client secret.
+2. Add the Member: `yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production`.
+3. Use a workflow like this one:
+
+```yaml
+# .github/workflows/deploy.yml
+name: deploy
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install yoho
+        run: curl -fsSL https://yohobuild.com/install.sh | sh
+      - name: Deploy through the Gate
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_OAUTH_SECRET }}   # OAuth client secret, or an ephemeral tagged auth key
+          YOHO_ACCESS: scoped                         # or access: scoped in the Yoho file
+        run: |
+          yoho releases -d production
+          yoho deploy -d production
+```
+
+With `TS_AUTHKEY` set, the CLI's node is ephemeral, keeps its state in memory, and is named `yoho-ci`. With an OAuth client secret it advertises `tag:yoho-ci`, or the tags in `YOHO_TSNET_TAGS` (comma-separated). The node disappears when the job ends. The audit log shows the tag and the node name for every request.
+
+### Switching networks
+
+`yoho access install` keeps the network recorded in `/etc/yoho/gate.json` until you pass `--network` or set `gate_network` on the Destination. Existing Gates are never switched by an upgrade.
+
+- **To tsnet** (`--network tsnet`): install warns about Members without a Tailscale selector. It removes the tailnet sshd drop-in (when the Gate was `tailscale`), the sudoers rule and `/etc/yoho/gate-keys`. It keeps the `yoho-gate` user and its `authorized_keys`, so switching back to `public` keeps the Members' keys.
+- **Away from tsnet** (`--network public` or `--network tailscale`): install warns about Members left without a credential, then stops, disables and removes the unit and the auth key file. The node's state in `/var/lib/yoho-gate-tsnet` stays, so switching back reuses the same node, unless you pass `--purge-tsnet-state`.
+
+A first install (no `gate.json`) on a Server with systemd picks tsnet. Without systemd it picks `tailscale` when the Server is logged in to a tailnet with Tailscale SSH off, else `public`. A retry after a failed first install keeps the network that run chose.
+
+### Doctor
+
+On a tsnet Gate, `yoho doctor` checks:
+
+- `yoho-gate-tsnet.service` is active and enabled, and its unit file is this version's;
+- `/var/lib/yoho-gate-tsnet` is root-owned with mode 0700 (it holds the node's private keys);
+- the node is logged in (if not, the hint is the login URL) and carries its tag;
+- the node key has not expired (error), does not expire within 14 days (warning), and has expiry disabled when the node is tagged (warning);
+- the auth key file is gone once the node is up;
+- the node's status file is fresh, and the node listens on the configured port.
+
+It cannot read the tailnet policy and says so: test the grant with `yoho releases` from a Member's device.
+
+### What to know
+
+- **No sshd, no tailscaled on the Server.** The OpenSSH caveats below (Tailscale SSH, `AllowUsers`, listen addresses, OpenSSH versions) do not apply. A tsnet Gate has no sudoers rule, so a Tailscale SSH shell as `yoho-gate` cannot reach it either.
+- **Restarts.** The unit restarts on failure. Restarting or upgrading it stops only `yoho gate serve`: requests in progress end when their connection drops, and a detached rollout runs to completion.
+- **Logs to Tailscale.** Like tailscaled, the embedded node uploads its logs to Tailscale's log service by default.
+- **headscale.** Install with `--tailscale-control-url https://headscale.example.com`; Members and CI set `TS_CONTROL_URL` to the same URL when the CLI uses its own node.
+- **Builds without tsnet.** A yoho built with `-tags notsnet` leaves Tailscale's code out; every tsnet call then fails with "built without tsnet". Release builds include it.
+
+## Alternative: OpenSSH tailnet Gate
+
+Use `--network tailscale` when you want the Gate served by the Server's own sshd and tailscaled instead of a separate node, or on a Server without systemd.
+
+### How it works
 
 - OpenSSH serves `yoho-gate` only when a tailnet peer connects to one of the Server's tailnet addresses. Then a `Match` block in `/etc/ssh/sshd_config.d/yoho-gate.conf` forces the Gate (`sudo -n /usr/local/bin/yoho gate --via tailscale`). It turns off TTYs, TCP, socket, X11 and agent forwarding, tunnels and user rc files. From any other address, sshd denies `yoho-gate`. Operator SSH is not affected.
 - sshd accepts any SSH key the Member offers, through a root-owned `AuthorizedKeysCommand` (`/etc/yoho/gate-keys`) that echoes the key back restricted to the Gate. No key is stored or shared; the key only completes the SSH handshake.
@@ -10,7 +175,7 @@ If your team already uses [Tailscale](https://tailscale.com) (or [headscale](htt
 - The identity selects one Member: a person by their tailnet login (`--tailscale alice@example.com`), a tagged node such as a CI runner by its tag (`--tailscale-tag tag:yoho-ci`). No match, or more than one, is refused.
 - `audit.log` records the Tailscale login, node name, node ID and tags of every request.
 
-## Operator: set up once
+### Operator: set up once
 
 1. Put the Server on the tailnet with a tag, **without** Tailscale SSH. Tailscale SSH (`--ssh`) would take port 22 on the tailnet address, so OpenSSH would never see Members:
 
@@ -55,11 +220,11 @@ If your team already uses [Tailscale](https://tailscale.com) (or [headscale](htt
 
    If the effective configuration is not exactly right, the install stops and restores the previous drop-in. For example, a global `DenyUsers yoho-gate`, or an `AcceptEnv` that lets clients set `SSH_CONNECTION`.
 
-   **Defaults.** On a first install (no `/etc/yoho/gate.json`), `tailscale` is the default when the Server is logged in to a tailnet and Tailscale SSH is off. After that, `access install` keeps the recorded network until you pass `--network` or set `gate_network` on the Destination; a Gate installed before `gate.json` existed counts as public. Switching warns about Members left without a credential: Members without a Tailscale selector when you switch to `tailscale`, Members without a key when you switch back to `public`. `--network public` removes the drop-in (only if `sshd -t` and the reload succeed), and restricted keys work again.
+   **Defaults.** On a first install (no `/etc/yoho/gate.json`) on a Server without systemd, `tailscale` is the default when the Server is logged in to a tailnet and Tailscale SSH is off; with systemd the default is tsnet, so pass `--network tailscale`. After that, `access install` keeps the recorded network until you pass `--network` or set `gate_network` on the Destination; a Gate installed before `gate.json` existed counts as public. Switching warns about Members left without a credential: Members without a Tailscale selector when you switch to `tailscale`, Members without a key when you switch back to `public`. `--network public` removes the drop-in (only if `sshd -t` and the reload succeed), and restricted keys work again.
 
 Login names are what Tailscale shows in the admin console or `tailscale whois` (`alice@example.com`, `octocat@github`, or a bare headscale user name). Rerunning `access add` for an existing Member to add a selector keeps its verbs unless you also pass `--verbs`; a selector is kept when you run it without one; pass `--tailscale ''` to clear it.
 
-## Member: connect over the tailnet
+### Member: connect over the tailnet
 
 The shared Yoho file marks the Destination scoped and tailnet:
 
@@ -81,7 +246,7 @@ yoho app logs web -f -d production
 
 From outside the tailnet, or to the Server's public address, sshd refuses `yoho-gate`. Removing you from the grant, or your device from the tailnet, revokes access on the next connection.
 
-## Deploy from GitHub Actions
+### Deploy from GitHub Actions
 
 CI joins the tailnet as an ephemeral node tagged `tag:yoho-ci` and deploys through the Gate. No SSH key or Access Token is stored, only a Tailscale OAuth client. The runner's throwaway SSH key is made on the fly.
 
@@ -125,7 +290,7 @@ jobs:
 
 The runner's node is ephemeral and disappears when the job ends. The audit log shows the tag and the runner's node name for every request.
 
-## What to know
+### What to know
 
 - **tailscaled down.** The Gate refuses everyone while it cannot ask tailscaled. Operator SSH is unaffected. `yoho doctor` reports it.
 - **Tailscale SSH.** Keep it off (`tailscale set --ssh=false`). While it is on, or its state cannot be read, the Gate refuses every Member and `yoho doctor` reports an error.

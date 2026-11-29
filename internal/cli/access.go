@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/yoho-build/yoho/internal/gate"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
+	"github.com/yoho-build/yoho/internal/secrets"
 )
 
 func init() { extraCommands = append(extraCommands, accessCmd) }
@@ -268,7 +270,7 @@ func accessLsCmd(g *globals) *cobra.Command {
 	return &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"members"},
-		Short:   "List Members of this App Destination, their Tailscale selectors and keys",
+		Short:   "List Members of this App Destination, their Tailscale selectors and keys, and the Gate network",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.loadOperator(cmd)
 			if err != nil {
@@ -303,6 +305,11 @@ func accessLsCmd(g *globals) *cobra.Command {
 				rows = append(rows, []string{name, strings.Join(m.Members[name].Verbs, ","), sel, strings.Join(fps, " ")})
 			}
 			a.ui.Table([]string{"MEMBER", "VERBS", "TAILSCALE", "KEYS"}, rows)
+			conf, err := readGateConfig(ctx, h, a.gateUser())
+			if err != nil {
+				return a.fail(err)
+			}
+			a.ui.Info("%s", gateNetworkLine(conf))
 			return nil
 		},
 	}
@@ -485,7 +492,9 @@ func accessKeyCmd(g *globals) *cobra.Command {
 			}
 			if b, err := h.ReadFile(ctx, GateConfigPath, true); err == nil {
 				var conf GateConfig
-				if json.Unmarshal(b, &conf) == nil && conf.Network == gate.NetworkTailscale {
+				if json.Unmarshal(b, &conf) == nil && conf.Network == gate.NetworkTsnet {
+					a.ui.Warn("this Server's Gate is a tsnet Gate: it identifies Members by their tailnet identity only, so the key is unused until `yoho access install --network public`; select the Member with `yoho access add %s --tailscale LOGIN` instead", member)
+				} else if json.Unmarshal(b, &conf) == nil && conf.Network == gate.NetworkTailscale {
 					a.ui.Warn("this Server's Gate is tailnet-only: sshd ignores stored keys for %s, so the key is unused until `yoho access install --network public`; select the Member with `yoho access add %s --tailscale LOGIN` instead", a.gateUser(), member)
 				}
 			}
@@ -699,38 +708,50 @@ func accessAuditCmd(g *globals) *cobra.Command {
 
 func accessInstallCmd(g *globals) *cobra.Command {
 	var binary, network string
+	var ts tsnetInstallFlags
 	c := &cobra.Command{
 		Use:   "install",
-		Short: "Set up the Gate on the Server: yoho-gate user, sudoers rule, root-owned yoho binary",
-		Long: `Set up the Gate on the Destination's Server (idempotent):
-
-  - installs this yoho version as ` + GateBinary + ` (root-owned, 0755)
-  - creates the Gate user (default yoho-gate, gate_user overrides): no
-    password, shell /bin/sh, not in the docker group
-  - writes ` + sudoersPath + ` so the Gate user may run only
-    '` + GateBinary + ` gate ...' as root, checked with visudo -c
-  - writes ` + GateConfigPath + ` (root-owned) with the Yoho root the Gate
-    serves and its network
+		Short: "Set up the Gate on the Server: a tsnet node (default), or the yoho-gate user for OpenSSH",
+		Long: `Set up the Gate on the Destination's Server (idempotent). It installs
+this yoho version as ` + GateBinary + ` (root-owned, 0755) and writes
+` + GateConfigPath + ` (root-owned) with the Yoho root the Gate serves and its
+network.
 
 --network picks how Members reach the Gate. Default: gate_network, else
 the network of the existing Gate (` + GateConfigPath + `; a Gate installed
-before that file existed counts as public); on a first install, tailscale
-when ` + "`tailscale status`" + ` on the Server shows a logged-in node and
-Tailscale SSH is confirmed off, else public.
+before that file existed counts as public); on a first install, tsnet
+(on a Server without systemd: tailscale when ` + "`tailscale status`" + ` shows a
+logged-in node with Tailscale SSH off, else public).
 
-  public      OpenSSH with a restricted key per Member (yoho access key add)
-  tailscale   OpenSSH serves the Gate user only to tailnet peers on tailnet
-              addresses (` + gateSSHDConfig + `: a Match with a
-              ForceCommand, every kind of forwarding off, and an
+  tsnet       The Gate is its own tailnet node (ADR 0023): the root systemd
+              unit ` + gate.TsnetUnit + ` runs '` + GateBinary + ` gate serve',
+              an embedded Tailscale node named yoho-gate-<server>
+              (--tsnet-hostname, gate_tsnet_hostname) with state in
+              ` + gate.TsnetStateDir + ` (0700), tagged ` + gate.DefaultTsnetTag + `
+              (--tailscale-advertise-tag), accepting Gate requests on tailnet
+              port 7022 only. The Member's tailnet login or tag is the
+              credential (yoho access add --tailscale / --tailscale-tag). No
+              Gate user, no sudoers rule, no sshd change, no tailscaled
+              needed on the Server. The node logs in with
+              --tailscale-auth-key-file (copied to the Server over stdin,
+              removed once the node is up), or install prints a login URL
+              and waits. The tailnet policy needs a grant to tcp:7022 on
+              the tag; see docs/site/access-tailscale.md.
+  public      OpenSSH with a restricted key per Member (yoho access key add):
+              the Gate user (default yoho-gate, gate_user overrides; no
+              password, not in the docker group) and ` + sudoersPath + `
+              so it may run only '` + GateBinary + ` gate ...' as root.
+  tailscale   As public, but OpenSSH serves the Gate user only to tailnet
+              peers on tailnet addresses (` + gateSSHDConfig + `: a Match
+              with a ForceCommand, every kind of forwarding off, and an
               AuthorizedKeysCommand, ` + gateKeysPath + `, that accepts
               any key), and denies it from anywhere else. The Member's
-              tailnet login or tag is the credential (yoho access add
-              --tailscale / --tailscale-tag). Tailscale SSH must be off. The
-              tailnet policy needs a grant to tcp:22 on the Server; see
-              docs/site/access-tailscale.md.
+              tailnet login or tag is the credential. Tailscale SSH must be
+              off. The tailnet policy needs a grant to tcp:22 on the Server.
 
 Switching an existing Gate's network warns about Members left without a
-usable credential.
+usable credential. Switching away from tsnet stops and removes the unit and
+keeps the node's state unless --purge-tsnet-state.
 
 Needs root or passwordless sudo.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -738,15 +759,23 @@ Needs root or passwordless sudo.`,
 			if err != nil {
 				return err
 			}
-			return a.installGate(cmd.Context(), binary, network)
+			ts.TagSet = cmd.Flags().Changed("tailscale-advertise-tag")
+			ts.AuthKeyFile = g.tailscaleAuthKeyFile
+			return a.installGate(cmd.Context(), binary, network, ts)
 		},
 	}
 	c.Flags().StringVar(&binary, "binary", "", "Linux yoho binary to install (default: this version)")
-	c.Flags().StringVar(&network, "network", "", "How Members reach the Gate: public or tailscale (default: gate_network, else the recorded network, else detected)")
+	c.Flags().StringVar(&network, "network", "", "How Members reach the Gate: tsnet, public or tailscale (default: gate_network, else the recorded network, else tsnet)")
+	c.Flags().StringVar(&ts.Hostname, "tsnet-hostname", "", "tsnet: the Gate node's tailnet hostname (default: gate_tsnet_hostname, else the recorded one, else yoho-gate-<server>)")
+	c.Flags().IntVar(&ts.Port, "tsnet-port", 0, "tsnet: tailnet port the Gate listens on (default: the recorded one, else 7022)")
+	c.Flags().StringVar(&ts.Tag, "tailscale-advertise-tag", gate.DefaultTsnetTag, "tsnet: tag the Gate node advertises (required)")
+	c.Flags().StringVar(&ts.ControlURL, "tailscale-control-url", "", "tsnet: coordination server URL, e.g. headscale (default: the recorded one, else Tailscale's)")
+	c.Flags().BoolVar(&ts.Purge, "purge-tsnet-state", false, "Remove the tsnet node's state ("+gate.TsnetStateDir+"): when switching away from tsnet, or to log the node in afresh")
+	c.Flags().DurationVar(&ts.LoginTimeout, "tsnet-login-timeout", 10*time.Minute, "tsnet: how long to wait for the node to log in")
 	return c
 }
 
-func (a *app) installGate(ctx context.Context, binary, networkFlag string) error {
+func (a *app) installGate(ctx context.Context, binary, networkFlag string, ts tsnetInstallFlags) error {
 	u := a.ui
 	user := a.gateUser()
 	h, err := a.accessHost(ctx)
@@ -754,6 +783,8 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 		return err
 	}
 	defer h.Close()
+	// An auth key never reaches the output, even quoted in an error.
+	u.SetRedact(secrets.RedactTailscaleKeys)
 
 	// Held from reading the recorded network until gate.json is written,
 	// so concurrent installs cannot leave sshd and gate.json disagreeing.
@@ -765,17 +796,22 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	defer unlock()
 
 	step := u.Step(h.Name(), "Gate network")
-	recorded, err := readGateConfig(ctx, h, user)
+	state, err := readGateState(ctx, h, user)
 	if err != nil {
 		step.Fail(err, "fix or remove it, then run `yoho access install` again")
 		return &silentError{err}
 	}
-	ts, err := tailscaleStatus(ctx, h, true)
+	recorded := state.Recorded
+	tsSelf, err := tailscaleStatus(ctx, h, true)
 	if err != nil {
 		step.Fail(err, "")
 		return &silentError{err}
 	}
-	choice, err := pickGateNetwork(networkFlag, a.dest.GateNetwork, recorded, ts)
+	systemd := serverHasSystemd(ctx, h)
+	choice, err := pickGateNetwork(gateNetworkInputs{
+		Flag: networkFlag, Configured: a.dest.GateNetwork, Recorded: recorded,
+		Pending: state.Pending, PendingNetwork: state.PendingNetwork, Tailscale: tsSelf, Systemd: systemd,
+	})
 	network, why := choice.Network, choice.Why
 	if err != nil {
 		var he *hintError
@@ -786,19 +822,30 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 		}
 		return &silentError{err}
 	}
-	if network == gate.NetworkTailscale {
-		step.Done(fmt.Sprintf("tailscale (%s; node %s)", why, ts.Address()))
-	} else {
+	var tsConf *TsnetGateConfig
+	if network == gate.NetworkTsnet {
+		if tsConf, err = a.tsnetGateConfig(ts, recorded); err != nil {
+			step.Fail(err, "")
+			return &silentError{err}
+		}
+	}
+	switch network {
+	case gate.NetworkTailscale:
+		step.Done(fmt.Sprintf("tailscale (%s; node %s)", why, tsSelf.Address()))
+	case gate.NetworkTsnet:
+		step.Done(fmt.Sprintf("tsnet (%s; node %s, %s)", why, tsConf.Hostname, tsConf.Tag))
+	default:
 		step.Done(fmt.Sprintf("public (%s)", why))
 	}
 	if choice.Switch {
 		a.warnStranded(ctx, h, network)
 	}
 	if recorded == nil {
-		// A first install: mark it, so a retry after a failure below (the
-		// Gate user and sudoers exist, gate.json does not) is not taken
-		// for a Gate older than gate.json.
-		mark := "set -eu\ninstall -d -m 0755 -o root -g root " + remote.Quote(path.Dir(GatePendingPath)) + "\n: > " + remote.Quote(GatePendingPath) + "\n"
+		// A first install: mark it with its network, so a retry after a
+		// failure below (the Gate user and sudoers exist, gate.json does
+		// not) is not taken for a Gate older than gate.json, and keeps the
+		// network this run chose.
+		mark := "set -eu\ninstall -d -m 0755 -o root -g root " + remote.Quote(path.Dir(GatePendingPath)) + "\nprintf '%s\\n' " + remote.Quote(network) + " > " + remote.Quote(GatePendingPath) + "\n"
 		if err := h.Run(ctx, remote.Cmd{Script: mark, Sudo: true}); err != nil {
 			step := u.Step(h.Name(), "Gate first-install marker %s", GatePendingPath)
 			step.Fail(err, "")
@@ -828,7 +875,9 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	sum := sha256.Sum256(data)
 	want := fmt.Sprintf("%x", sum)
 	shaCmd := "sha256sum " + remote.Quote(GateBinary) + " 2>/dev/null | cut -d' ' -f1"
+	binaryChanged := false
 	if got, _ := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: true}); strings.TrimSpace(got) != want {
+		binaryChanged = true
 		if err := h.WriteFile(ctx, GateBinary, data, 0o755, true); err != nil {
 			step.Fail(err, "")
 			return &silentError{err}
@@ -845,6 +894,10 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 		return &silentError{err}
 	}
 	step.Done(Version)
+
+	if network == gate.NetworkTsnet {
+		return a.installTsnetGate(ctx, h, recorded, tsConf, ts, binaryChanged)
+	}
 
 	shell := "/bin/sh"
 	step = u.Step(h.Name(), "Gate user %s", user)
@@ -876,23 +929,40 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 	}
 	step.Done()
 	if network == gate.NetworkTailscale {
-		if err := a.installTailnetSSHD(ctx, h, user, ts); err != nil {
+		if err := a.installTailnetSSHD(ctx, h, user, tsSelf); err != nil {
 			return err
 		}
 	} else {
 		if err := a.allowGateSSHD(ctx, h, choice.Switch); err != nil {
 			return err
 		}
-		if ts.LoggedIn() && !ts.sshOff() {
+		if tsSelf.LoggedIn() && !tsSelf.sshOff() {
 			u.Warn("%s", publicTailscaleSSHWarning)
 		}
 	}
-	step = u.Step(h.Name(), "Gate config %s", GateConfigPath)
-	conf, err := json.Marshal(GateConfig{Root: a.root(), Network: network})
+	if err := a.removeTsnetGate(ctx, h, ts.Purge); err != nil {
+		return err
+	}
+	if err := a.writeGateConfig(ctx, h, GateConfig{Root: a.root(), Network: network}); err != nil {
+		return err
+	}
+	if network == gate.NetworkTailscale {
+		u.Finished(nil, tailnetInstallMessage(h.Name(), tsSelf))
+		return nil
+	}
+	u.Finished(nil, "Gate installed on "+h.Name()+"\n  next: `yoho access secrets push`, `yoho access add MEMBER`, `yoho access key add MEMBER KEY.pub`")
+	return nil
+}
+
+// writeGateConfig writes gate.json (root-owned 0644) and removes the
+// first-install marker.
+func (a *app) writeGateConfig(ctx context.Context, h remote.Host, c GateConfig) error {
+	step := a.ui.Step(h.Name(), "Gate config %s", GateConfigPath)
+	conf, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	script = "set -eu\numask 0022\nd=" + remote.Quote(path.Dir(GateConfigPath)) + "\nf=" + remote.Quote(GateConfigPath) + "\n" +
+	script := "set -eu\numask 0022\nd=" + remote.Quote(path.Dir(GateConfigPath)) + "\nf=" + remote.Quote(GateConfigPath) + "\n" +
 		"install -d -m 0755 -o root -g root \"$d\"\n" +
 		"t=\"$f.yoho-new\"\ntrap 'rm -f \"$t\"' EXIT\ncat > \"$t\"\nchown root:root \"$t\"\nchmod 0644 \"$t\"\nmv -f \"$t\" \"$f\"\ntrap - EXIT\n" +
 		"rm -f " + remote.Quote(GatePendingPath) + "\n"
@@ -900,12 +970,7 @@ func (a *app) installGate(ctx context.Context, binary, networkFlag string) error
 		step.Fail(err, "")
 		return &silentError{err}
 	}
-	step.Done(a.root() + ", network " + network)
-	if network == gate.NetworkTailscale {
-		u.Finished(nil, tailnetInstallMessage(h.Name(), ts))
-		return nil
-	}
-	u.Finished(nil, "Gate installed on "+h.Name()+"\n  next: `yoho access secrets push`, `yoho access add MEMBER`, `yoho access key add MEMBER KEY.pub`")
+	step.Done(c.Root + ", network " + c.Network)
 	return nil
 }
 

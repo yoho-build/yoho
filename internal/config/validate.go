@@ -122,9 +122,12 @@ func Validate(c *Config) []error {
 			add("destinations.%s.gate_user %q must be a Unix user name", n, d.GateUser)
 		}
 		switch d.GateNetwork {
-		case "", "public", "tailscale":
+		case "", "public", "tailscale", "tsnet":
 		default:
-			add("destinations.%s.gate_network %q must be public or tailscale", n, d.GateNetwork)
+			add("destinations.%s.gate_network %q must be tsnet, public or tailscale", n, d.GateNetwork)
+		}
+		if d.GateTsnetHostname != "" && !tsnetHostnameRe.MatchString(d.GateTsnetHostname) {
+			add("destinations.%s.gate_tsnet_hostname %q must be one DNS label (lowercase letters, digits, dashes)", n, d.GateTsnetHostname)
 		}
 		if d.GateAddress != "" {
 			if !validGateAddress(d.GateAddress) {
@@ -779,6 +782,8 @@ func RcloneWarnings(c *Config) []string {
 	}
 	return warnings
 }
+
+var tsnetHostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 var gateAddressRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$`)
 

@@ -2,7 +2,7 @@
 
 One Server often runs several Apps for one operator. Scoped access shares a single App Destination with teammates and CI: they can deploy, roll back, and read status, logs, stats and Releases, and open `yoho ui` and `yoho tui`. They get no shell, no Docker access, and nothing of the other Apps, and Yoho never hands them secret values. The code they deploy does run with the App's secrets, though, so granting `deploy` means trusting the Member with that App's secrets (see [Secrets](#secrets)). See [ADR 0011](https://github.com/yoho-build/yoho/blob/main/docs/adr/0011-scoped-access-through-a-gate.md) for the design.
 
-If your team uses Tailscale, the Gate can be reachable only inside the tailnet, with each Member's Tailscale login or tag as the credential instead of an SSH key: see [Team access over Tailscale](access-tailscale.md).
+The Gate can also be reachable only inside a Tailscale tailnet, with each Member's Tailscale login or tag as the credential instead of an SSH key. The recommended way is a tsnet Gate (`--network tsnet`), where the Gate is its own tailnet node and the Server needs no sshd change and no tailscaled; it is the default for a first `yoho access install` on a Server with systemd. See [Team access over Tailscale](access-tailscale.md). This page describes the key-based (`public`) Gate and everything all Gates share.
 
 ## How it works
 
@@ -64,11 +64,11 @@ Keeping the values on the Server keeps them off Member laptops and CI logs. It d
 
 ## Operator: set up once
 
-The operator needs root, or passwordless sudo (`sudo: true` on the Server), on the Server. Run these commands from the App's repository, as the operator:
+The operator needs root, or passwordless sudo (`sudo: true` on the Server), on the Server. Run these commands from the App's repository, as the operator. They set up a key-based Gate, so they pass `--network public`: without it, a first install on a Server with systemd makes a [tsnet Gate](access-tailscale.md) instead.
 
 ```sh
 yoho deploy -d production                  # the App Destination must exist on the Server
-yoho access install -d production          # yoho-gate user, sudoers, /usr/local/bin/yoho
+yoho access install --network public -d production   # yoho-gate user, sudoers, /usr/local/bin/yoho
 yoho access secrets push -d production     # secrets and settings for scoped deploys
 yoho access add alice --verbs all -d production
 yoho access key add alice alice.pub -d production
@@ -84,9 +84,9 @@ yoho access ls -d production
 - `access add MEMBER --verbs …` grants verbs on the selected App Destination. Use a comma-separated list, `all`, or `read` (`releases`, `ps`, `logs`, `stats`, `dash`). Run the command again to change the verbs.
 - `access key add MEMBER FILE.pub` authorizes one OpenSSH public key. One key belongs to one Member. If you add the same key again, Yoho moves it to the new Member.
 - `access rm MEMBER` revokes the Member's verbs on this App Destination. `access key rm MEMBER` removes all keys of the Member. Both take effect on the next connection.
-- `access install --network tailscale` (the default only for a first install on a Server logged in to a tailnet; reruns keep the recorded network) makes the Gate tailnet-only instead: OpenSSH serves `yoho-gate` only to tailnet peers; see [Team access over Tailscale](access-tailscale.md). `access ls` lists each Member's verbs, Tailscale selectors and keys.
+- `access install --network tsnet` (the default for a first install on a Server with systemd) makes the Gate its own tailnet node instead: the root systemd unit `yoho-gate-tsnet.service` runs `yoho gate serve`, with no Gate user, sudoers rule or sshd change. `access install --network tailscale` (the first-install default only on a Server without systemd that is logged in to a tailnet) makes OpenSSH serve `yoho-gate` only to tailnet peers. Reruns keep the recorded network. See [Team access over Tailscale](access-tailscale.md). `access ls` lists each Member's verbs, Tailscale selectors and keys, then the Gate network. On a tsnet Gate, `access key add` warns that keys are unused.
 - **Tailscale SSH and a public Gate.** If the Server runs Tailscale SSH (`tailscale up --ssh`), the Tailscale SSH policy must not allow the user `yoho-gate`. `autogroup:nonroot` includes it, and a Tailscale SSH session as `yoho-gate` is a shell, not the Gate. `access install` and `yoho doctor` warn while Tailscale SSH is on or its state is unknown. The Gate also refuses a request that it can see came from `tailscaled` (Linux, through `/proc`), but that check is best-effort and can be bypassed. The only fix is a policy that excludes `yoho-gate`, or Tailscale SSH off.
-- `access audit [-n 50]` shows the last Gate requests as JSON lines: time, Member, key fingerprint (or, on a tailnet Gate, `via: tailscale` and the Tailscale login, node name, node ID and tags), client address, verb, redacted arguments, and exit code. Requests for an App Destination without scoped access (probes, typos) go to `<root>/gate-audit.log`. Each log rotates to `<log>.1` at 16 MiB.
+- `access audit [-n 50]` shows the last Gate requests as JSON lines: time, Member, key fingerprint (or, on a tailnet or tsnet Gate, `via: tailscale` or `via: tsnet` and the Tailscale login, node name, node ID and tags), client address, verb, redacted arguments, and exit code. Requests for an App Destination without scoped access (probes, typos) go to `<root>/gate-audit.log`. Each log rotates to `<log>.1` at 16 MiB.
 
 The state lives in `<root>/apps/<app>/<destination>/access/` (`members.yml`, `settings.json`, `audit.log`, and `vetted/`, the Gate's record of the Releases it deployed). The directory is owned by root with mode 0700, so `yoho-gate` cannot read or change it.
 
@@ -145,7 +145,7 @@ yoho ui -d production                     # or yoho tui
 
 `app logs --grep` runs `grep` on the Server under `nice`. A Member's search without `-f` reads at most the last 100000 lines and stops after 60 seconds (`--grep search took longer than 60s`), and any logs read stops when the Member's client exits or the connection drops. `-E` patterns may not use back-references (`\1` to `\9`), which can make `grep` run for hours. The audit log records only that a read used `--grep` or `-E`, never the pattern.
 
-With scoped access, the CLI connects as `yoho-gate@<host from servers.*.ssh>` with your own key. Commands that the Gate does not serve fail before they connect and tell you to ask the operator. These include `setup`, `apply`, `proxy`, `tunnel`, `backup`, `schedule`, `app exec` and `secrets`.
+With scoped access, the CLI connects as `yoho-gate@<host from servers.*.ssh>` with your own key (with `gate_network: tsnet`, to the Gate's tailnet node on port 7022 instead, with no key; see [Team access over Tailscale](access-tailscale.md)). Commands that the Gate does not serve fail before they connect and tell you to ask the operator. These include `setup`, `apply`, `proxy`, `tunnel`, `backup`, `schedule`, `app exec` and `secrets`.
 
 `yoho plan` with scoped access asks the Gate. The CLI loads and checks the compose but builds, ships and resolves nothing; the Gate vets the compose, adds its limits (`cap_drop: [NET_RAW]`, `pids_limit`, `pull_policy: never`, and memory and CPU limits where the compose sets none) exactly as a deploy does, and compares the result with what runs. So right after a Gate deploy the plan shows no changes, and it lists only the Services and routes that a scoped deploy would touch (the Tunnel and Scheduled Jobs belong to the operator). The `plan` verb needs the `deploy` grant and pulls, locks and writes nothing. A Gate older than the CLI answers `the Server's Gate cannot plan`; the operator updates it with `yoho access install`.
 
@@ -158,6 +158,8 @@ A Gate deploy or rollback is detached on the Server after images are loaded. If 
 An operator who shares the Yoho file sets `YOHO_ACCESS=operator` to use full SSH. The `yoho access …` commands always use full SSH.
 
 ### Deploy from CI
+
+On a tsnet Gate, CI needs no SSH key: it joins the tailnet with `TS_AUTHKEY` (see [Deploy from GitHub Actions](access-tailscale.md#deploy-from-github-actions)). The steps below are for a key-based Gate.
 
 Generate a key for the CI job, authorize it, and store the private key as a CI secret:
 
@@ -250,7 +252,7 @@ GitHub-hosted runners cannot reach a Server on a private address such as `192.16
 
 ## Servers without a public IP (Cloudflare Tunnel)
 
-A home Server reachable only through a [Cloudflare Tunnel](cloudflare-tunnel.md) serves both the operator path and the Gate. SSH goes through the tunnel to the host's sshd. Cloudflare Access then sits in front of the Gate as a second check, not as a replacement. A Server on a tailnet needs neither: see [Team access over Tailscale](access-tailscale.md).
+A home Server reachable only through a [Cloudflare Tunnel](cloudflare-tunnel.md) serves both the operator path and the Gate. SSH goes through the tunnel to the host's sshd. Cloudflare Access then sits in front of the Gate as a second check, not as a replacement. A Server on a tailnet needs neither, and a tsnet Gate needs no public IP at all: see [Team access over Tailscale](access-tailscale.md).
 
 ### Cloudflare side
 
@@ -286,7 +288,7 @@ ssh then runs `cloudflared access ssh --hostname ssh.example.com` as its ProxyCo
 - A container's writable layer and its named volumes have no size limit (overlay2 cannot cap them without XFS project quotas), so a Member can fill the Server's disk. Images the Gate pulls anonymously have no size cap either and count toward the same disk. Watch disk usage, or give Docker its own filesystem.
 - During a deploy the old and new containers run side by side, so an App can briefly use twice its limits.
 - A Member who can deploy can read that App's own secrets from inside the container (see [Secrets](#secrets)).
-- Short-lived certificates, `yoho login` and Access Tokens (the Access Service) come later. Until then, Members use restricted keys, or their Tailscale identity on a [tailnet Gate](access-tailscale.md).
+- Short-lived certificates, `yoho login` and Access Tokens (the Access Service) come later. Until then, Members use restricted keys, or their Tailscale identity on a [tsnet or tailnet Gate](access-tailscale.md).
 
 ### Saved-plan support
 

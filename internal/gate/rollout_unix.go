@@ -3,7 +3,6 @@
 package gate
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,14 +19,9 @@ func StartDetachedProcess(job rolloutJob) (int, error) {
 	if err != nil || exe == "" {
 		exe = os.Args[0]
 	}
+	// The worker reads its Member and tailnet identity from the rollout
+	// state; --member and --key stay for workers of older Gates and logs.
 	args := []string{"gate", "--member", job.Options.Member, "--key", job.Options.Key, "--rollout", job.App + "/" + job.Dest}
-	if id := job.Options.Tailscale; id != nil {
-		b, err := json.Marshal(id)
-		if err != nil {
-			return 0, err
-		}
-		args = append(args, "--tailscale-identity", string(b))
-	}
 	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = []string{"PATH=" + remote.SafePath, "HOME=/root", "LANG=C"}
