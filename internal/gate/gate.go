@@ -46,6 +46,26 @@ type Options struct {
 	// BlobStore provides read-only containerd content store access for
 	// layer-aware uploads. Default: containerdBlobStore{}.
 	BlobStore BlobStore
+	// Network is the Gate's network from gate.json: NetworkPublic ("" too)
+	// or NetworkTailscale (ADR 0022).
+	Network string
+	// Via is ViaTailscale when sshd's tailnet ForceCommand started this
+	// run: Member comes from the tailnet identity of the peer instead of a
+	// forced command naming it.
+	Via string
+	// Self describes the Server's own tailnet node (default
+	// TailscaleSelf): its addresses, node ID and whether Tailscale SSH is on.
+	Self SelfFunc
+	// Ancestors names the Gate's ancestor processes (default
+	// ProcAncestors); a tailscaled ancestor means Tailscale SSH.
+	Ancestors AncestorsFunc
+	// Whois resolves a tailnet address (default TailscaleWhois), bounded
+	// by WhoisTimeout (default DefaultWhoisTimeout).
+	Whois        WhoisFunc
+	WhoisTimeout time.Duration
+	// Tailscale is the identity of a tailnet Member, for audit lines and
+	// grants; set by the Gate itself, or passed to a rollout worker.
+	Tailscale *TailscaleIdentity
 }
 
 // DefaultRequestTimeout is how long the Gate waits for a request line.
@@ -69,6 +89,21 @@ type call struct {
 	audit    map[string]any
 	cancel   context.CancelFunc
 	watching bool
+	// members is the one snapshot of members.yml a request uses, for
+	// identity and verbs alike.
+	members *Members
+}
+
+// loadMembers returns the request's members.yml snapshot, reading it once.
+func (c *call) loadMembers() (*Members, error) {
+	if c.members == nil {
+		m, err := loadMembers(c.req.App, c.req.Destination)
+		if err != nil {
+			return nil, err
+		}
+		c.members = m
+	}
+	return c.members, nil
 }
 
 type handler func(ctx context.Context, c *call) (any, error)
@@ -133,8 +168,28 @@ func Serve(ctx context.Context, o Options) int {
 	if f := strings.Fields(o.Getenv("SSH_CONNECTION")); len(f) > 0 {
 		entry.Client = f[0]
 	}
-	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel}
-	result, err := c.serve(ctx)
+	result, err := any(nil), checkNetwork(o)
+	if err == nil {
+		err = checkNotTailscaleSSH(o)
+	}
+	var snapshot *Members
+	if err == nil && o.Network == NetworkTailscale {
+		var node *ServerNode
+		node, err = tailnetGuard(ctx, o)
+		if err == nil && o.Via == ViaTailscale {
+			var id *TailscaleIdentity
+			id, o.Member, snapshot, err = identifyTailscale(ctx, o, node, req)
+			o.Tailscale = id
+			entry.Member = o.Member
+		}
+	}
+	if o.Tailscale != nil {
+		entry.Via, entry.Tailscale = ViaTailscale, o.Tailscale
+	}
+	c := &call{o: o, req: req, fw: fw, out: out, payload: payload, audit: map[string]any{}, cancel: cancel, members: snapshot}
+	if err == nil {
+		result, err = c.serve(ctx)
+	}
 	code := ExitOK
 	switch {
 	case errors.Is(err, errDetached):
@@ -173,6 +228,22 @@ func Serve(ctx context.Context, o Options) int {
 	return code
 }
 
+// checkNetwork refuses a run that came in the wrong way for the Gate's
+// network: a key's forced command on a tailnet Gate (sshd's Match should
+// already prevent it), or the tailnet ForceCommand on a public one. A rollout
+// worker is started by the Gate itself.
+func checkNetwork(o Options) error {
+	switch {
+	case o.Via != "" && o.Via != ViaTailscale:
+		return invalid(fmt.Sprintf("unknown --via %q", o.Via))
+	case o.Via == ViaTailscale && o.Network != NetworkTailscale:
+		return denied("this Gate is not a tailnet Gate", "the operator runs `yoho access install --network tailscale`")
+	case o.Via == "" && o.Network == NetworkTailscale && !o.RolloutWorker:
+		return denied("this Gate accepts Members only from the tailnet", "connect to the Server's tailnet name as the Gate user (set gate_network: tailscale)")
+	}
+	return nil
+}
+
 func (c *call) serve(ctx context.Context) (any, error) {
 	req := c.req
 	if !MemberRe.MatchString(c.o.Member) {
@@ -185,7 +256,7 @@ func (c *call) serve(ctx context.Context) (any, error) {
 	if !ok {
 		return nil, invalid(fmt.Sprintf("unknown verb %q", req.Verb))
 	}
-	members, err := loadMembers(req.App, req.Destination)
+	members, err := c.loadMembers()
 	if err != nil {
 		return nil, fmt.Errorf("access: %w", err)
 	}

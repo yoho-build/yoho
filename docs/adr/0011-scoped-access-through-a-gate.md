@@ -1,5 +1,7 @@
 # Scoped access through a Gate
 
+Amended by [ADR 0022](0022-tailnet-gate.md): a Gate installed with `--network tailscale` is served by OpenSSH only to tailnet peers, and a Member's tailnet identity replaces the key (§3, §7, §8).
+
 ## Context
 
 One Server often runs many Apps for one operator. The operator wants to share a single App on it with a team: teammates on their laptops and the team's CI (GitHub Actions, GitLab CI) should deploy, roll back, read logs, see status and open `yoho ui` for that App, and nothing else on the Server.

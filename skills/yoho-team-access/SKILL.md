@@ -37,6 +37,17 @@ yoho access key add alice alice.pub -d production
 yoho access ls -d production
 ```
 
+Tailnet Gate (team on Tailscale, no keys, no public sshd for `yoho-gate`; ADR 0022, `docs/site/access-tailscale.md`):
+
+```sh
+yoho access install --network tailscale -d production   # default when the Server is logged in to a tailnet
+yoho access add alice --verbs all --tailscale alice@example.com -d production
+yoho access add ci --verbs deploy,releases,rollback --tailscale-tag tag:yoho-ci -d production
+yoho doctor -d production                                # tailscaled, Tailscale SSH off, keys command, sshd -T
+```
+
+OpenSSH serves `yoho-gate` only to tailnet peers on tailnet addresses (Match drop-in `/etc/ssh/sshd_config.d/yoho-gate.conf`: ForceCommand `yoho gate --via tailscale`, forwarding off, `AuthorizedKeysCommand /etc/yoho/gate-keys` accepting any key) and denies it elsewhere; needs OpenSSH 8.2+ with `Include /etc/ssh/sshd_config.d/*.conf`. Tailscale SSH must be confirmed off (`tailscale set --ssh=false`); with it on or unknown, install, doctor and the Gate refuse. The tailnet policy needs a plain grant `{"src": [logins, "tag:yoho-ci"], "dst": ["tag:yoho-server"], "ip": ["tcp:22"]}`, not an ssh rule; install prints it. Members set `gate_network: tailscale` and `gate_address: <server>.ts.net`; any SSH key works (the CLI offers only its own key `tailnet-gate_ed25519`, with `-i` and `-o IdentitiesOnly=yes`). A public Gate may keep Tailscale SSH on, but the Tailscale SSH policy must not allow `yoho-gate` (`autogroup:nonroot` includes it); install and doctor warn; the Gate's tailscaled-ancestry check is best-effort and bypassable. Rerunning `access add` for an existing Member keeps its verbs unless `--verbs` is given. Rerunning install keeps the recorded network; switching warns about Members without a credential in the new mode. CI uses `tailscale/github-action` with an OAuth client limited to `tag:yoho-ci`. Refusals: not from the tailnet, tailscaled cannot identify the peer (fails closed), no Member or several Members match.
+
 - After `yoho secrets rotate` (or adding a secret or Proxy hostname), rerun `access secrets push` so Members pick up the new generation.
 - Rerun `access install` after upgrading Yoho; the Gate and Member CLIs must speak the same protocol.
 - Limits (ports, memory, CPU, replicas, upload size, registries pulled with the Server's login) live in `<root>/apps/<app>/<dest>/access/settings.json` under `limits`; edit as root. `secrets push` keeps them.

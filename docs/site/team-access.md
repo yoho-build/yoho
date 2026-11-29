@@ -2,6 +2,8 @@
 
 One Server often runs several Apps for one operator. Scoped access shares a single App Destination with teammates and CI: they can deploy, roll back, and read status, logs, stats and Releases, and open `yoho ui` and `yoho tui`. They get no shell, no Docker access, and nothing of the other Apps, and Yoho never hands them secret values. The code they deploy does run with the App's secrets, though, so granting `deploy` means trusting the Member with that App's secrets (see [Secrets](#secrets)). See [ADR 0011](https://github.com/yoho-build/yoho/blob/main/docs/adr/0011-scoped-access-through-a-gate.md) for the design.
 
+If your team uses Tailscale, the Gate can be reachable only inside the tailnet, with each Member's Tailscale login or tag as the credential instead of an SSH key: see [Team access over Tailscale](access-tailscale.md).
+
 ## How it works
 
 - The **operator** keeps full SSH. Every command works as before.
@@ -82,7 +84,9 @@ yoho access ls -d production
 - `access add MEMBER --verbs …` grants verbs on the selected App Destination. Use a comma-separated list, `all`, or `read` (`releases`, `ps`, `logs`, `stats`, `dash`). Run the command again to change the verbs.
 - `access key add MEMBER FILE.pub` authorizes one OpenSSH public key. One key belongs to one Member. If you add the same key again, Yoho moves it to the new Member.
 - `access rm MEMBER` revokes the Member's verbs on this App Destination. `access key rm MEMBER` removes all keys of the Member. Both take effect on the next connection.
-- `access audit [-n 50]` shows the last Gate requests as JSON lines: time, Member, key fingerprint, client address, verb, redacted arguments, and exit code. Requests for an App Destination without scoped access (probes, typos) go to `<root>/gate-audit.log`. Each log rotates to `<log>.1` at 16 MiB.
+- `access install --network tailscale` (the default only for a first install on a Server logged in to a tailnet; reruns keep the recorded network) makes the Gate tailnet-only instead: OpenSSH serves `yoho-gate` only to tailnet peers; see [Team access over Tailscale](access-tailscale.md). `access ls` lists each Member's verbs, Tailscale selectors and keys.
+- **Tailscale SSH and a public Gate.** If the Server runs Tailscale SSH (`tailscale up --ssh`), the Tailscale SSH policy must not allow the user `yoho-gate`. `autogroup:nonroot` includes it, and a Tailscale SSH session as `yoho-gate` is a shell, not the Gate. `access install` and `yoho doctor` warn while Tailscale SSH is on or its state is unknown. The Gate also refuses a request that it can see came from `tailscaled` (Linux, through `/proc`), but that check is best-effort and can be bypassed. The only fix is a policy that excludes `yoho-gate`, or Tailscale SSH off.
+- `access audit [-n 50]` shows the last Gate requests as JSON lines: time, Member, key fingerprint (or, on a tailnet Gate, `via: tailscale` and the Tailscale login, node name, node ID and tags), client address, verb, redacted arguments, and exit code. Requests for an App Destination without scoped access (probes, typos) go to `<root>/gate-audit.log`. Each log rotates to `<log>.1` at 16 MiB.
 
 The state lives in `<root>/apps/<app>/<destination>/access/` (`members.yml`, `settings.json`, `audit.log`, and `vetted/`, the Gate's record of the Releases it deployed). The directory is owned by root with mode 0700, so `yoho-gate` cannot read or change it.
 
@@ -246,7 +250,7 @@ GitHub-hosted runners cannot reach a Server on a private address such as `192.16
 
 ## Servers without a public IP (Cloudflare Tunnel)
 
-A home Server reachable only through a [Cloudflare Tunnel](cloudflare-tunnel.md) serves both the operator path and the Gate. SSH goes through the tunnel to the host's sshd. Cloudflare Access then sits in front of the Gate as a second check, not as a replacement.
+A home Server reachable only through a [Cloudflare Tunnel](cloudflare-tunnel.md) serves both the operator path and the Gate. SSH goes through the tunnel to the host's sshd. Cloudflare Access then sits in front of the Gate as a second check, not as a replacement. A Server on a tailnet needs neither: see [Team access over Tailscale](access-tailscale.md).
 
 ### Cloudflare side
 
@@ -282,7 +286,7 @@ ssh then runs `cloudflared access ssh --hostname ssh.example.com` as its ProxyCo
 - A container's writable layer and its named volumes have no size limit (overlay2 cannot cap them without XFS project quotas), so a Member can fill the Server's disk. Images the Gate pulls anonymously have no size cap either and count toward the same disk. Watch disk usage, or give Docker its own filesystem.
 - During a deploy the old and new containers run side by side, so an App can briefly use twice its limits.
 - A Member who can deploy can read that App's own secrets from inside the container (see [Secrets](#secrets)).
-- Short-lived certificates, `yoho login` and Access Tokens (the Access Service) come later. Until then, Members use restricted keys.
+- Short-lived certificates, `yoho login` and Access Tokens (the Access Service) come later. Until then, Members use restricted keys, or their Tailscale identity on a [tailnet Gate](access-tailscale.md).
 
 ### Saved-plan support
 

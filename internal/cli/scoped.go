@@ -85,15 +85,39 @@ func (a *app) gateUser() string {
 	return DefaultGateUser
 }
 
+// tailnetGate reports whether Members reach the Gate from a tailnet.
+func (a *app) tailnetGate() bool { return a.dest.GateNetwork == gate.NetworkTailscale }
+
+// gateTarget is the ssh target of the Gate user: gate_address, else the
+// Server's ssh target with the Gate user.
+func (a *app) gateTarget() (string, error) {
+	addr := a.dest.GateAddress
+	if addr == "" {
+		addr = a.cfg.Servers[a.dest.Servers[0]].SSH
+	}
+	return remote.WithUser(addr, a.gateUser())
+}
+
 // openGate connects to the Gate of the Destination's Server.
 func (a *app) openGate() (*remote.Gate, string, error) {
 	name := a.dest.Servers[0]
-	srv := a.cfg.Servers[name]
-	target, err := remote.WithUser(srv.SSH, a.gateUser())
+	target, err := a.gateTarget()
 	if err != nil {
 		return nil, "", err
 	}
 	o := a.sshOptions()
+	if a.tailnetGate() {
+		// The tailnet Gate is reached over the tailnet, not a Cloudflare
+		// Tunnel. It accepts any key (the tailnet identity is the
+		// credential), but ssh must offer one: Yoho's own, always.
+		o.CloudflareHostname = ""
+		cfg, cerr := os.UserConfigDir()
+		key, err := tailnetIdentity(cfg, cerr, sshKeygen)
+		if err != nil {
+			return nil, "", err
+		}
+		o.ExtraArgs = append(o.ExtraArgs, tailnetKeyArgs(key)...)
+	}
 	if gateSSHOptions != nil {
 		o = gateSSHOptions(o)
 	}
@@ -235,6 +259,10 @@ func (a *app) gateCallOrAttach(ctx context.Context, g *remote.Gate, h *gate.Hell
 
 // gateHint is the step hint when the Gate cannot be reached.
 func (a *app) gateHint(target string) string {
+	if a.tailnetGate() {
+		return "check that this machine is on the tailnet (`tailscale status`), that the tailnet policy grants you tcp:22 on the Server, " +
+			"and that the operator added you with `yoho access add NAME --tailscale LOGIN` (CI: --tailscale-tag TAG); try `ssh " + target + "`"
+	}
 	h := "check that `ssh " + target + "` reaches the Gate: the operator runs `yoho access install` and `yoho access key add` with your public key"
 	if a.dest.SSH != nil {
 		h += "; you are logged in to Cloudflare Access (or TUNNEL_SERVICE_TOKEN_ID/SECRET are set in CI)"
@@ -830,4 +858,11 @@ func (a *app) scopedDashSource(cmd *cobra.Command, interval time.Duration) (*das
 		Releases: func(context.Context, remote.Host) ([]release.Release, error) { return nil, nil },
 	}
 	return &dash.Live{Src: src, MaxAge: interval * 4 / 5}, func() { g.Close() }, nil
+}
+
+// tailnetKeyArgs offers only Yoho's own key to a tailnet Gate: never agent
+// or default keys, which can exhaust MaxAuthTries or prompt for a
+// hardware key, and carry no authority there anyway.
+func tailnetKeyArgs(key string) []string {
+	return []string{"-i", key, "-o", "IdentitiesOnly=yes"}
 }

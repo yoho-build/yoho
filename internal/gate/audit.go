@@ -12,18 +12,22 @@ import (
 
 // AuditEntry is one line of audit.log.
 type AuditEntry struct {
-	OperationID string         `json:"operation_id,omitempty"`
-	Time        time.Time      `json:"time"`
-	Member      string         `json:"member"`
-	Key         string         `json:"key,omitempty"`    // SSH key fingerprint from the forced command
-	Client      string         `json:"client,omitempty"` // SSH_CONNECTION client address
-	App         string         `json:"app"`
-	Destination string         `json:"destination"`
-	Verb        string         `json:"verb"`
-	Args        map[string]any `json:"args,omitempty"` // redacted: never compose bodies or secret values
-	Exit        int            `json:"exit"`
-	Error       string         `json:"error,omitempty"`
-	Seconds     float64        `json:"seconds"`
+	OperationID string    `json:"operation_id,omitempty"`
+	Time        time.Time `json:"time"`
+	Member      string    `json:"member"`
+	Key         string    `json:"key,omitempty"`    // SSH key fingerprint from the forced command
+	Client      string    `json:"client,omitempty"` // SSH_CONNECTION client address
+	// Via is "tailscale" on a tailnet Gate, where Tailscale (login, node
+	// name, node ID, tags) identifies the Member instead of Key.
+	Via         string             `json:"via,omitempty"`
+	Tailscale   *TailscaleIdentity `json:"tailscale,omitempty"`
+	App         string             `json:"app"`
+	Destination string             `json:"destination"`
+	Verb        string             `json:"verb"`
+	Args        map[string]any     `json:"args,omitempty"` // redacted: never compose bodies or secret values
+	Exit        int                `json:"exit"`
+	Error       string             `json:"error,omitempty"`
+	Seconds     float64            `json:"seconds"`
 }
 
 // MaxAuditBytes is the size at which an audit log is rotated: it becomes
