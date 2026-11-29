@@ -1353,7 +1353,7 @@ func TestRestoreExternalVolume(t *testing.T) {
 	mj, _ := json.Marshal(m)
 	h := &fakeHost{
 		files: map[string][]byte{
-			composeFile:            []byte("volumes:\n  blobs:\n    external: true\n    name: legacy_blobs\n"),
+			composeFile:             []byte("volumes:\n  blobs:\n    external: true\n    name: legacy_blobs\n"),
 			data + "/manifest.json": mj,
 		},
 		respond: dockerResponder(func(s string) (string, error) {
