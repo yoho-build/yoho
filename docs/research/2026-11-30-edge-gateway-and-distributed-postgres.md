@@ -35,7 +35,7 @@
 ### Kamal / kamal-proxy
 
 - Kamal 每台主机只给本机 kamal-proxy 传一个 `--target`，`deploy.yml` 里没有多目标负载均衡的配置项。<https://github.com/basecamp/kamal-proxy/discussions/142>
-- kamal-proxy 本身可以重复 `--target` 做轮询，据称 2025-04 由 PR #124 加入，但 README 没写（来源 <https://github.com/basecamp/kamal-proxy/issues/15>，未核实）。
+- kamal-proxy 本身接受多个 target 轮询：Yoho 固定的版本已经按逗号分隔传 `--target`（`internal/proxy/proxy.go:462-465`）。但健康检查只在 deploy 时做，没有运行时摘除宕机的 target。
 - 37signals 的做法是把 `basecamp/kamal-proxy:lb` 当 accessory 跑成负载均衡器，证书放 NFS 共享卷；维护者希望下个大版本把它整合进 `deploy.yml`。<https://github.com/basecamp/kamal-proxy/discussions/180>
 - 维护者建议：多主机时在负载均衡器终止 TLS，向应用主机发普通 HTTP（discussion #142）。
 - 上游 kamal-proxy 没有 PROXY protocol 支持（只有第三方 fork 有）。
@@ -54,33 +54,88 @@
 - **边缘是单点。** 可以加第二台边缘，用多条 A 记录或带健康检查的 DNS 故障切换，或者用云厂商浮动 IP。便宜 VPS 做不了 anycast。Yoho 的 mesh 也没有 hub 故障切换。
 - **带宽与 DDoS。** 所有请求和响应都经过边缘，消耗它的流量额度。便宜 VPS 扛不住大流量 DDoS，需要时在边缘前面再加 Cloudflare。
 
-### 给 Yoho 的建议：Edge Server
+### 给 Yoho 的建议：Edge Server（评审后修订版）
 
-结构：一台 Server 标记为 edge。它是 mesh hub，只跑代理，是唯一开放公网 80/443 的机器。应用 Server 用 `endpoint: none` 或者关掉公网 80/443，入口只剩 mesh。
+**结构：**
+
+```
+客户端 ──HTTPS──▶ edge VPS（公网唯一入口，mesh hub）
+                   Caddy：ACME、主动+被动健康检查、负载均衡
+                   │  WireGuard mesh（IPv4）
+                   ▼
+   origin1: yoho-proxy 只绑 mesh IP:80 ──▶ web 容器（本机零停机切换照旧）
+   origin2: yoho-proxy 只绑 mesh IP:80 ──▶ web 容器
+```
 
 **已有：**
 
-- WireGuard mesh，带 hub 和外连的 `endpoint: none` Server（ADR 0018）。
-- 每台 Server 一个 kamal-proxy，健康门控切换（ADR 0004）。
-- Roles 放置与 Connection。Connection 端口只发布在 mesh 地址，并有 Yoho 自有的 `mangle PREROUTING` 防火墙（ADR 0017/0019）。
+- WireGuard mesh：hub 加外连的 `endpoint: none`（ADR 0018）。
+- 每台 Server 一个 kamal-proxy，本机零停机切换（ADR 0004）。
+- `proxy.bind`：Proxy 发布端口的绑定地址，默认绑所有网卡（`internal/config/types.go:324`）。
+- Roles 和 Connection 防火墙（ADR 0017/0019）。
 - Cloudflare Tunnel 多 connector（#88）。
-- tsnet Gate 已经引入 Tailscale 依赖（ADR 0023），可以作为 mesh 之外的另一种私网 / SSH 通道。
 
-**缺：**
+**设计要点：**
 
-1. **Edge 的声明方式。** 例如 `servers.<name>.edge: true`，或一个只放 Proxy 的 Role。不在 edge 上放任何 App Service，只放 Proxy。
-2. **边缘代理以 mesh IP 为上游。**
-   - **方案 A（推荐先做）：** edge 上的 kamal-proxy 用多个 `--target meshIP:port`，轮询，带 `/up` 健康检查。复用已有的镜像固定和部署逻辑。
-   - **方案 B：** edge 上跑 Caddy（ACME、负载均衡、健康检查；加 caddy-l4 才有 SNI 透传和 PROXY protocol）。需要新增一套代理，暂不做。
-   - TLS 在 edge 终止，客户端 IP 通过 X-Forwarded-For 传给应用。
-3. **应用 Server 上的 HTTP 端口只对 edge 的 mesh IP 开放。** 复用 Connection 的 `mangle PREROUTING` 过滤，IPv4 和 IPv6 都要处理。公网 80/443 不监听，或者被丢弃。
-4. **跨主机部署顺序。** 新容器在应用 Server 上健康后，再更新 edge 的 target 列表；旧 target 先 drain 再移除。否则单机 kamal-proxy 的零停机在 edge 后面就失效了。
-5. **ACME 只在 edge 做。** 现在“同一 hostname 多台 Server 各自 HTTP-01”会被拒绝（#88），edge 是第一方的替代方案。
-6. **`yoho doctor` / `config check` 加泄露检查。** 应用 Server 的公网 IPv4/IPv6 80/443 是否仍然可达；DNS A/AAAA 记录是否指向应用 Server 而不是 edge；SSH 是否在公网开放（只给提示）。
-7. **SSH 走私网（可选）。** `yoho mesh up` 之后，可以选择通过 mesh 或 tailnet 访问应用 Server，再关掉公网 SSH。首次 setup 仍需公网 SSH，这一步必须 opt-in，并且要先验证私网 SSH 能连上，再关公网，防止把自己锁在外面。
-8. **第二台 edge（后续）。** `edge` 允许多台；mesh 目前只有一个 hub，需要先设计 hub 冗余，见 ADR 0018。
+1. **源站保留自己的 yoho-proxy，edge 不直连容器。**
+   - 评审确认：edge 直接以 `meshIP:容器端口` 为上游会破坏零停机。新旧容器不能同时占用同一个端口；每次 `kamal-proxy deploy` 都会替换整份 target 列表（`internal/deploy/cutover.go:613-648`）。
+   - 修订后，源站的 yoho-proxy 用 `proxy.bind` 只绑 mesh IP，照旧在本机做健康门控切换。
+   - edge 的上游固定为 `源站meshIP:80`，只有 Server 集合变化时才改。普通 deploy 不碰 edge。
 
-**不做：** 自研隧道协议、Pangolin 式控制面（违反 ADR 0003）。想要“零自建”的用户继续用 Cloudflare Tunnel，它已经能隐藏源站 IP。
+2. **edge 跑 Caddy（固定 digest），不用 kamal-proxy。**
+   - kamal-proxy 的健康检查只在 deploy 时做，不会持续探活、自动摘除宕机的源站。Caddy 有 ACME、主动和被动健康检查、负载均衡。
+   - Caddy 的 ACME 存储放在 Yoho 自有的 volume；关闭 admin API。
+   - Caddyfile 只在 Server 集合或 hostname 变化时重新生成。
+   - 健康检查必须使用 Service 已保存的探针（`health_path`、`health_port`），并带正确的 Host 头经源站 Proxy 转发。不能写死 `/up`（`internal/proxy/proxy.go:475-482`）。
+
+3. **源站 TLS 关闭，edge 终止 TLS。**
+   - 源站只绑 mesh IP，ACME 签不了证书。edge 前置的 Service 在 `proxy.tls: true` 时校验直接报错。
+   - 客户端 IP：Yoho 目前从不传 `--forward-headers`，经过两层代理后真实 IP 会丢。需要新增这个选项：源站 Proxy 信任 edge 传来的 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
+
+4. **源站不能有公网监听，光靠防火墙不够。**
+   - `endpoint: none` 只决定 WireGuard 的连接方向，不会关闭公网监听。
+   - Connection 防火墙只匹配私网目的地址；Proxy 默认 `80:80`、`443:443` 绑所有网卡，公网 IPv4 和 `[::]` 照样可达。
+   - 要求：edge 前置的源站必须设置 `proxy.bind` 为 mesh IP。每个 ingress 端口（包括 8080 之类的非 80/443 端口）都必须只绑私网地址，否则校验报错。
+   - mesh 只有 IPv4，edge 自己可以在公网 IPv6 上监听。
+
+5. **源站必须是专用 Server。**
+   - 一台 Server 上的 yoho-proxy 由多个 App 共享。只给其中一个 App 改绑或关 80/443，会把同机的其他 App 一起断掉。
+   - 所以 edge 前置的源站不能同时运行其他 App 的 Proxy 路由：检测到冲突就拒绝，防火墙只调整 Yoho 自有的端点。
+
+6. **edge 必须是 mesh hub（需要修订 ADR 0018）。**
+   - 现在 hub 是“按名字排序后第一台有公网 endpoint 的 Server”，与任何 edge 标记无关。
+   - 修订为：有 edge 标记时 hub 就是 edge，否则维持原规则。要写清楚现有 mesh 怎么迁移。
+   - 这样 edge 同时成为 mesh 中继和入口的单点，文档要明说。
+   - `yoho mesh up` 会移除 Yoho 文件里没有的 peer。多个 App 各自用一份 Yoho 文件共享同一台 edge 时，会互相驱逐对方的 peer。第一版只支持一份 Yoho 文件独占 edge，校验要能发现这种情况。
+
+7. **Proxy-only Server 的生命周期。**
+   - 现在 Role 不能为空，`serverHasProxy` 对没有放置 proxied Service 的 Server 返回 false（`internal/config/roles.go:61-63`、`internal/cli/roles.go:108-117`）。
+   - edge 需要纳入以下流程：Proxy 启动、加锁、路由所有权、Release 记录、rollback。
+
+8. **一台源站宕机时的锁和 preflight。**
+   - 现在 Destination 级别的锁和 preflight 要求每台 Server 都能连上（ADR 0019）。
+   - 源站宕机后，Caddy 会自动摘除它。但是要用 deploy 移除它，必须先改 Yoho 文件。
+   - 需要设计“跳过不可达源站”的明确开关，或者给出文档化的移除流程。
+
+9. **上线顺序（最危险的一步）。**
+   - 依次是：先部署 edge 并验证可用；切 DNS；最后把源站的 Proxy 改绑 mesh IP。
+   - 改 `proxy.bind` 会重建 Proxy 容器，顺序反了就是停机。
+
+10. **泄露检查分两层。**
+    - `config check` 只做静态检查：`proxy.bind`、`tls`、hub 等于 edge、专用源站。不建网络连接，与 `--offline` 一致。
+    - `yoho doctor` 从明确的观测点做 DNS 和可达性探测：源站公网 IPv4、IPv6 的 80/443；A/AAAA 记录是否指向源站。测不了的地址族报告为 unknown，不能当作通过。
+
+11. **SSH 不做自动收口。**
+    - 不提供“把 SSH 搬进 mesh 然后关掉公网 22”的自动化。
+    - 原因一：`endpoint: none` 时，hub 的 UDP 放行名单是用 SSH 主机名解析出来的公网出口 IP。把 `ssh` 改成 mesh 地址会破坏这个放行名单（`docs/site/mesh.md:21-23`）。
+    - 原因二：tsnet Gate 只在 tailnet 上提供 Gate 协议，不暴露主机 sshd，而且 Roles 不允许 scoped access（ADR 0023、`internal/config/roles.go:42`），不能拿它当运维 SSH。
+    - 文档建议：公网 SSH 只放行自己的 IP，或者用主机级 Tailscale 或 bastion。前提是有一条独立验证过的恢复路径。
+
+12. **出站流量泄露只写文档，不解决。** 包括邮件、webhook、抓取远程资源。
+
+13. **第二台 edge 放到 backlog。** 原因有两个：mesh 只有一个 hub，hub 冗余要先设计；两台 edge 各自做 HTTP-01 会遇到 #88 已经拒绝的多机 ACME 问题，需要共享证书存储或改用 DNS-01。
+
+**不做：** 自研隧道协议；Pangolin 式常驻控制面（ADR 0003）。想零自建的用户继续用 Cloudflare Tunnel，它已经能隐藏源站 IP。
 
 ## 二、分布式 Postgres
 
@@ -117,21 +172,28 @@
 - Uncloud 的 volume 是单机的。路线图写了“volume 快照、增量备份、复制”和自托管数据库（<https://psviderski.substack.com/p/a-year-of-building-uncloud>），所以 Uncloud 2026 年内可能会做 volume 复制。
 - Yoho 的差异点应该是“诚实、有 CI 测试的方案”，而不是承诺 HA。
 
-### 给 Yoho 的建议
+### 给 Yoho 的建议（评审后修订版）
 
-已有：PG 和 MariaDB 主从方案（手动、带 fencing 的 `yoho db promote`）、`instances: true` 实例 Connection、mesh 防火墙、Backup drill。
+已有：
 
-1. **连接池 + 只读副本 Connection 方案。** 在现有 standby 示例上加 PgBouncer（或 PgDog），作为每台应用 Server 上的无状态 Service。再加一个指向 standby 的 replica Connection，让 Rails `database.yml` 的 `primary_replica` 和 Node 的读连接能用上。文档写清连接数的计算：主机数 × 进程数 × 池大小。
-2. **Patroni 方案（opt-in，3 台 Server），明确是“用户运行的 HA 软件”，不是 Yoho 做 HA。**
-   - 每个 Patroni/Spilo 节点都是固定在自己 Server 上的 Stateful Service，每个 volume 仍然只属于一台 Server，所以 ADR 0005 不用改。
-   - etcd 每台一个。应用 Server 上跑 HAProxy 检查 `/primary`，Connection 指向 HAProxy。
-   - ADR 0003 只约束 Yoho 自己不常驻，用户 Service 里跑 Patroni 不违反它。但需要一个新 ADR 写明：
-     - deploy 不能同时重启全部 etcd/Patroni 成员，要逐台滚动，先 replica 后 leader，等每台 `/health` 通过再继续。
-     - Backup 从 leader 或 replica 取，取哪个要写明。
-     - `yoho db promote` 与 Patroni 互斥。
-     - 镜像固定 digest。
-   - 只有 2 台 Server 时继续用手动 `db promote` 方案。
-3. **明确不推荐：** Citus、Yugabyte、CockroachDB（许可证）、Stolon（维护）、Multigres 和 pgEdge（太新）。
+- PG 主从方案，带手动、有 fencing 的 `yoho db promote`（只支持 Postgres）。
+- MariaDB 主从方案，promote 是另一套文档化的手动流程，没有 `db promote` 和 fencing 日志（ADR 0021）。
+- `instances: true` 实例 Connection、mesh 防火墙、Backup drill。
+
+1. **Patroni：不做方案，也不做 spike，只把阻塞点记进 backlog。** 采纳 fable 的意见，三家评审也一致。阻塞点：
+   - **Roles 建模不了。** etcd 和 Patroni 节点之间要互相连接，会形成依赖环；`instances: true` 不允许自己消费自己。
+   - **deploy 会停掉 leader。** deploy 按名字顺序以 stop-first 方式重启 Stateful Service，会停掉 leader，触发 Patroni 自己做 failover。这与 ADR 0021 的“没有自动故障转移”和 `high-availability.md` 冲突。
+   - **Backup 跟不上 leader。** Backup 静态绑定一台 Server，leader 变了它不会跟着走。
+   - **一台宕机就没法部署。** Destination 级别的锁要求每台 Server 都可达。
+   - **管理端口暴露。** Patroni REST 管理端口（`/failover`、`/config`）会被同机的 web 容器访问到（防火墙按 Server 放行，不按容器）。
+
+   文档继续写：“用托管数据库，或者自己在 Yoho 之外运维集群，当作外部端点使用。”
+
+2. **只读副本 Connection：先列为设计问题，不直接改示例。** 评审发现两个问题：
+   - 在现有示例上加一条指向 standby 的 replica Connection，会形成 Server 依赖环：`a` 上的 web 依赖 `b` 上的 standby，而 `b` 上的 standby 又依赖 `a` 上的主库。
+   - promote 之后，两条 Connection 会抢同一个端口；而 replica 如果改指向已被 fence 的旧主库，又会让 consumer 的 deploy 失败（`internal/composefile/roles.go:85-90`、ADR 0021）。
+
+   需要先定：独立的 consumer Server 布局；promote 时 replica 的临时回退（回退读主库，或者暂时移除 replica Connection），standby 恢复流复制后再加回来。连接池（PgBouncer）可以当作同机 Compose 服务，通过本机 DNS 访问。注意 `release_command` 跑 migration 要绕过 transaction pooling。
 
 ## 三、多机应用层：Rails / Node.js 加负载均衡
 
@@ -161,18 +223,57 @@
 - **外部负载均衡加 `proxy.ssl: false`。** Yoho 已有。
 - **上面的 Edge Server。** 这是新增的、第一方的自托管方案。
 
-### 给 Yoho 的建议
+### 给 Yoho 的建议（评审后修订版）
 
-1. **`yoho config check` / `doctor` 的多机就绪检查。** 只在某个 Service 被 Roles 放到多台 Server 时触发。
-   - 可写的命名卷或 bind mount 报错或警告（本地上传问题）。
-   - Scheduled Job 的目标 Service 在多台 Server 上时发警告。需要先核实现在的行为，roles.md 只写了“run on the owning Server”。
-   - Tunnel `replicas` 大于 1 但各 Server 服务的 hostname 不同时发警告。
-   - Socket.IO、内存缓存、内存会话这类设置只能靠启发式判断，只做提示。
-2. **文档：Rails / Node 多机清单页。** 覆盖：Active Storage 改用 S3；Solid 系列连主库；定时任务和 job 放单独的 Role；Redis adapter；Next.js cache handler；sticky 路由与 WebSocket-only 的取舍；连接池。
-3. **Edge Server**（见第一部分）给出不依赖 Cloudflare 的多机负载均衡。
+评审确认，原先建议的检查大多已经存在，或者检查对象搞错了：
+
+- 多 Server 加持久卷或可写 bind 已经是硬错误（`internal/composefile/roles.go:32-36`），保留，不降级为警告。
+- 多 Server 的 Backup 目标已经报错（`internal/cli/roles.go:89-97`）。
+- Yoho 的 Scheduled Job 和应用自己的 cron（Solid Queue recurring、node-cron）不是一回事。把后者放到一个 Role 上也没用，因为 Role 本身可以跨多台 Server。必须是单 Server、单实例。
+- Active Storage `:local` 写的是容器的可写层，没有挂卷，静态检查看不到。
+
+真正要做的：
+
+1. **Tunnel 路由覆盖检查。**
+   - `tunnel.replicas` 是每台 Server 的 connector 数，默认 1。同一个命名 Tunnel 的多台 Server 即使各只有 1 个 connector，Cloudflare 也会把任意 hostname 发到任意 connector。
+   - 检查应该比较实际 connector Server 之间的 hostname 和 path 覆盖，不看 `replicas > 1`，也不要求同一个 Service 跨 Server。
+2. **文档：Rails / Node 多机清单页。**
+   - Active Storage 改用 S3。
+   - Solid 系列连主库。
+   - 应用内定时任务放在单 Server、单实例上。
+   - Socket.IO 用 Redis adapter；sticky 路由与 WebSocket-only 的取舍。Caddy edge 可以配 sticky，kamal-proxy 不行。
+   - Next.js cache handler。
+   - 连接池和连接数计算。
+3. **Edge Server**（见第一部分）给出不依赖 Cloudflare 的自托管多机负载均衡。
 
 ## 结论
 
-- **便宜 VPS 当网关：** Yoho 已经有 WireGuard mesh（VPS 当 hub，源站 `endpoint: none` 主动外连）。缺的是“edge 只跑代理、以 mesh IP 为上游、源站 80/443 只对 edge 开放”这一层，再加上泄露检查。这是一个 issue。今天就要用的话，Cloudflare Tunnel 已经能隐藏源站 IP。
-- **分布式 PG：** Kamal 和 Uncloud 都不做。Yoho 继续“方案（recipe）而不是平台”的路线：连接池加只读副本 Connection，3 台机器的 Patroni opt-in 方案（新 ADR），2 台机器保留手动 promote。
-- **多机应用层：** 加多机就绪检查和 Rails/Node 清单。负载均衡由 Cloudflare Tunnel、外部负载均衡和新的 Edge Server 三条路覆盖。
+- **便宜 VPS 当网关：** 能做。Yoho 已有 mesh（VPS 当 hub）和 `proxy.bind`。
+  - **缺的部分：** edge 上用 Caddy 以源站 mesh IP:80 为上游；源站 Proxy 只绑 mesh IP 并信任 forward headers；edge 等于 hub（修订 ADR 0018）；专用源站；Proxy-only Server 的生命周期；`doctor` 泄露探测。
+  - **issue 安排：** 合成一个 issue，先写 ADR。
+  - **今天就要用：** Cloudflare Tunnel 已经能隐藏源站 IP。
+- **分布式 PG：**
+  - Kamal 和 Uncloud 都不做；Patroni 在 Yoho 的模型里做不了，放进 backlog 并写明阻塞点。
+  - 继续提供手动 `db promote` 方案，并推荐托管数据库或外部集群。
+  - 只读副本 Connection 先做设计。
+- **多机应用层：** 补 Tunnel 路由覆盖检查，加 Rails/Node 多机清单文档。负载均衡有三条路：Cloudflare Tunnel、外部负载均衡、Edge Server。
+
+## 评审记录
+
+- 评审方：Codex Astra（gpt-6.2-astra，6×P1、10×P2）、agy（Gemini 4 Neon xhigh，5×P1、8×P2、3×P3）、grok-4.7（5×P1、1×P2）。最后由 fable 对 edge 代理选型和 Patroni 两个决策给出意见。
+- **采纳（三家一致）：**
+  - edge 直连容器端口会破坏零停机。
+  - 源站公网监听靠防火墙挡不住。
+  - SSH 收口会锁死运维，tsnet Gate 不是 SSH。
+  - hub 选举与 edge 无关。
+  - replica Connection 与 promote 冲突。
+  - Patroni 与 ADR 0003/0005/0021 冲突。
+  - 多机检查大多已存在，Tunnel 检查条件写错了。
+- **采纳（单家提出，已核实）：**
+  - kamal-proxy 没有运行时摘除（agy），所以 edge 改用 Caddy。
+  - Yoho 不传 `--forward-headers`（agy，grep 确认）。
+  - edge 健康检查要用已保存的探针（Astra）。
+  - Patroni REST 端口暴露（agy）。
+  - 只有 `db promote` 是 Postgres 专用（Astra）。
+  - `config check --offline` 不做网络探测（Astra、agy）。
+- **没有采纳的：** 无。
