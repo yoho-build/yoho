@@ -41,6 +41,7 @@ servers_cleanup() {
 
 servers_setup() {
   local prefix=$1
+  local host_mirror="" mirrors="" m
   work=$(mktemp -d)
   network="$prefix-net"
   image="$prefix-server"
@@ -49,16 +50,83 @@ servers_setup() {
   if [[ ! -x "$yoho_bin" ]]; then go build -o "$yoho_bin" ./cmd/yoho; fi
   ssh-keygen -q -t ed25519 -N '' -f "$work/key"
   cp "$work/key.pub" "$work/authorized_keys"
-  cat > "$work/Dockerfile" <<DOCKER
+  if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
+    host_mirror=$(awk '$1 == "URIs:" && $2 ~ /^https?:\/\/.*\/ubuntu\/?$/ && $2 !~ /^https?:\/\/(localhost|127\.)/ { print $2; exit }' /etc/apt/sources.list.d/ubuntu.sources)
+  fi
+  for m in "${SERVERS_APT_MIRROR:-}" "$host_mirror" \
+    http://azure.archive.ubuntu.com/ubuntu/ \
+    http://mirrors.edge.kernel.org/ubuntu/ \
+    http://archive.ubuntu.com/ubuntu/; do
+    [[ -n "$m" ]] || continue
+    m="${m%/}/"
+    case " $mirrors " in *" $m "*) continue ;; esac
+    mirrors="${mirrors:+$mirrors }$m"
+  done
+  cat > "$work/setup-server.sh" <<'SETUP'
+#!/bin/sh
+set -eu
+
+cat > /etc/apt/apt.conf.d/99yoho-ci <<'APT'
+Acquire::Retries "3";
+Acquire::http::Timeout "20";
+Acquire::https::Timeout "20";
+APT
+
+arch=$(dpkg --print-architecture)
+base_pkgs="ca-certificates curl gnupg openssh-server iptables iproute2 netcat-openbsd util-linux systemd python3"
+
+install_base() {
+  # shellcheck disable=SC2086
+  apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any update && \
+    apt-get install -y --no-install-recommends $base_pkgs ${SERVERS_EXTRA_PACKAGES:-}
+}
+
+if [ "$arch" = "amd64" ] && [ -n "${APT_MIRRORS:-}" ]; then
+  ok=0
+  for mirror in $APT_MIRRORS; do
+    echo "Installing base packages from $mirror" >&2
+    cat > /etc/apt/sources.list.d/ubuntu.sources <<SOURCES
+Types: deb
+URIs: $mirror
+Suites: noble noble-updates noble-backports noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SOURCES
+    if install_base; then
+      ok=1
+      break
+    fi
+    echo "Ubuntu apt mirror $mirror failed; trying next mirror" >&2
+    rm -rf /var/lib/apt/lists/*
+    apt-get clean
+  done
+  if [ "$ok" != 1 ]; then
+    echo "All Ubuntu apt mirrors failed" >&2
+    exit 1
+  fi
+else
+  install_base
+fi
+
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list
+apt-get -o APT::Update::Error-Mode=any update
+apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin
+
+rm -rf /var/lib/apt/lists/*
+apt-get clean
+mkdir -p /run/sshd /root/.ssh
+ssh-keygen -A
+printf '\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' >> /etc/ssh/sshd_config
+SETUP
+  cat > "$work/Dockerfile" <<'DOCKER'
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg openssh-server iptables iproute2 netcat-openbsd util-linux systemd python3 $SERVERS_EXTRA_PACKAGES && \\
-    install -m 0755 -d /etc/apt/keyrings && \\
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc && \\
-    echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' > /etc/apt/sources.list.d/docker.list && \\
-    apt-get update && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin && \\
-    rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd /root/.ssh && ssh-keygen -A && \\
-    printf '\\nPasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin prohibit-password\\n' >> /etc/ssh/sshd_config
+ARG APT_MIRRORS
+ARG SERVERS_EXTRA_PACKAGES
+COPY setup-server.sh /tmp/setup-server.sh
+RUN sh /tmp/setup-server.sh && rm -f /tmp/setup-server.sh
 COPY authorized_keys /root/.ssh/authorized_keys
 RUN chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
 COPY systemctl /usr/local/bin/systemctl
@@ -76,7 +144,10 @@ enable|disable|is-enabled) exec /usr/bin/systemctl --root=/ "$@";;
 *) exec /usr/bin/systemctl "$@";;
 esac
 SHIM
-  docker build -t "$image" "$work"
+  docker build \
+    --build-arg "APT_MIRRORS=$mirrors" \
+    --build-arg "SERVERS_EXTRA_PACKAGES=$SERVERS_EXTRA_PACKAGES" \
+    -t "$image" "$work"
   docker network create "$network" >/dev/null
 }
 
