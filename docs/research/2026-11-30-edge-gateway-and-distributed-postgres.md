@@ -277,3 +277,13 @@
   - 只有 `db promote` 是 Postgres 专用（Astra）。
   - `config check --offline` 不做网络探测（Astra、agy）。
 - **没有采纳的：** 无。
+- **第二轮复核（Astra，同一会话）：** 第一轮的发现全部解决。新增的实现要求已写入 Edge Server issue 的验收标准：
+  - `proxy.bind` 按每台源站的 mesh 分配自动推导，不允许写死一个地址。
+  - edge 的健康检查必须能穿过源站 Proxy 到达。
+  - 信任 forward headers 之前，先把源站入口限制为只接受 edge 的来源。
+  - 先签好证书、等旧 DNS TTL 过期，再改绑源站。
+  - Caddy 通过受限的 Unix admin socket 平滑 reload。
+  - Caddy 配置按每条路由的上游和探针重新对账。
+  - 源站 TLS 的有效值要同时检查 `ssl` 和 `tls`。
+  - 在 Server 锁内检查线上路由的所有权，确认源站是专用的。
+  - `doctor` 探测所有 ingress 端口。
