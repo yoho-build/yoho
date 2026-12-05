@@ -657,6 +657,11 @@ func (pol Policy) checkRoutes(e config.ServiceExt, add func(string, ...any)) {
 		add("%v", err)
 		return
 	}
+	// kamal-proxy buffers in the shared Proxy process, outside this App's
+	// resource limits: only the operator may turn buffering on.
+	if e.Proxy.Buffering.Clone() != nil {
+		add("x-yoho.proxy.buffering is not allowed through the Gate: the shared Proxy holds the buffers outside this App's limits; ask the operator to deploy it")
+	}
 	// On-demand TLS mints certificates for any hostname the allow check
 	// approves, and the Proxy calls that endpoint: only the operator's
 	// exact allow value is accepted, never a plain catch-all grant.

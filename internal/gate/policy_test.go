@@ -428,3 +428,15 @@ services:
 		t.Fatalf("old settings, /v1: %v", err)
 	}
 }
+
+func TestPolicyRefusesProxyBuffering(t *testing.T) {
+	pol := Policy{Project: project, Routes: []string{"shop.example.com"}}
+	ok := load(t, "services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com], response_timeout: 120, buffering: {}}}}}")
+	if err := pol.Check(ok.Project, ok.Ext); err != nil {
+		t.Fatalf("response_timeout and empty buffering: %v", err)
+	}
+	r := load(t, "services: {a: {image: x, x-yoho: {proxy: {hosts: [shop.example.com], buffering: {requests: true}}}}}")
+	if err := pol.Check(r.Project, r.Ext); err == nil || !strings.Contains(err.Error(), "buffering is not allowed through the Gate") {
+		t.Fatalf("buffering through the Gate: %v", err)
+	}
+}

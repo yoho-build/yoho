@@ -300,6 +300,13 @@ func TestDiffProxyTrafficSettings(t *testing.T) {
 	} else if c := byKey(cs)["service web"]; strings.Contains(strings.Join(c.Reasons, ","), "proxy settings changed") {
 		t.Fatalf("unset traffic keys changed the plan: %+v", c)
 	}
+	empty := testDeploy(t, h, io.Discard)
+	empty.Ext["web"].Proxy.Buffering = &config.ProxyBuffering{}
+	if cs, err := (Compose{}).Diff(context.Background(), empty); err != nil {
+		t.Fatal(err)
+	} else if c := byKey(cs)["service web"]; strings.Contains(strings.Join(c.Reasons, ","), "proxy settings changed") {
+		t.Fatalf("empty buffering block changed the plan: %+v", c)
+	}
 	for _, which := range []string{"response_timeout", "buffering"} {
 		t.Run(which, func(t *testing.T) {
 			d := testDeploy(t, h, io.Discard)

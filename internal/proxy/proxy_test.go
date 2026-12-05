@@ -659,6 +659,10 @@ func TestServiceDeployOptionsTraffic(t *testing.T) {
 		{Buffering: &config.ProxyBuffering{MaxRequestBody: new(int64(-1))}},
 		{Buffering: &config.ProxyBuffering{MaxResponseBody: new(int64(-1))}},
 		{Buffering: &config.ProxyBuffering{Memory: new(int64(0))}},
+		{ResponseTimeout: new(10_000_000_000)},
+		{Buffering: &config.ProxyBuffering{MaxRequestBody: new(int64(1))}},
+		{Buffering: &config.ProxyBuffering{Requests: new(false), MaxRequestBody: new(int64(1))}},
+		{Buffering: &config.ProxyBuffering{MaxResponseBody: new(int64(1))}},
 	}
 	for i, b := range bad {
 		if _, err := ServiceDeployOptions(b); err == nil {

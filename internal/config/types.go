@@ -625,8 +625,9 @@ func (s Server) EffectivePrivateAddress(meshAddress string) string {
 }
 
 // Clone returns a deep copy of b, or nil.
+// An empty block is nil: it sets nothing, so it must not change the plan.
 func (b *ProxyBuffering) Clone() *ProxyBuffering {
-	if b == nil {
+	if b == nil || *b == (ProxyBuffering{}) {
 		return nil
 	}
 	c := ProxyBuffering{}
