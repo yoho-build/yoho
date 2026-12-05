@@ -247,6 +247,11 @@ func proxyWithDefaults(p *config.ServiceProxy) *config.ServiceProxy {
 		v := *p.CustomDomains
 		c.CustomDomains = &v
 	}
+	if p.ResponseTimeout != nil {
+		v := *p.ResponseTimeout
+		c.ResponseTimeout = &v
+	}
+	c.Buffering = p.Buffering.Clone()
 	if c.Port == 0 {
 		c.Port = defaultProxyPort
 	}

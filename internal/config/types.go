@@ -534,6 +534,30 @@ type ServiceProxy struct {
 	DeployTimeout int `json:"deploy_timeout,omitempty"`
 	// Seconds to drain the old container. Default 30.
 	DrainTimeout int `json:"drain_timeout,omitempty"`
+	// Seconds the Proxy waits for the Service to send response headers
+	// (kamal-proxy --target-timeout). Omitted: pinned kamal-proxy default (30s).
+	// A response body that streams after its headers is not cut off.
+	ResponseTimeout *int `json:"response_timeout,omitempty" jsonschema:"minimum=1,description=Seconds the Proxy waits for the Service to send response headers (kamal-proxy --target-timeout); omitted uses the pinned kamal-proxy default of 30s; a body that streams after its headers is not cut off"`
+	// Request and response buffering in the Proxy. Omitted: no buffering
+	// (the kamal-proxy default; Kamal turns buffering on by default).
+	Buffering *ProxyBuffering `json:"buffering,omitempty"`
+}
+
+// ProxyBuffering maps to kamal-proxy --buffer-* and --max-*-body. Omitted
+// fields keep the pinned kamal-proxy defaults: no buffering, unlimited bodies,
+// 1 MiB memory buffer.
+type ProxyBuffering struct {
+	// Read the whole request before forwarding (kamal-proxy --buffer-requests).
+	Requests *bool `json:"requests,omitempty" jsonschema:"description=Read the whole request before forwarding it to the Service (kamal-proxy --buffer-requests). Default: false"`
+	// Read the whole response before sending it (kamal-proxy --buffer-responses).
+	// Keep false for streams, Server-Sent Events and large downloads.
+	Responses *bool `json:"responses,omitempty" jsonschema:"description=Read the whole response before sending it to the client (kamal-proxy --buffer-responses). Default: false; keep false for streams and large downloads"`
+	// Maximum request body bytes when request buffering is on. 0: unlimited.
+	MaxRequestBody *int64 `json:"max_request_body,omitempty" jsonschema:"minimum=0,description=Maximum request body in bytes when requests is true (kamal-proxy --max-request-body). 0 or omitted: unlimited"`
+	// Maximum response body bytes when response buffering is on. 0: unlimited.
+	MaxResponseBody *int64 `json:"max_response_body,omitempty" jsonschema:"minimum=0,description=Maximum response body in bytes when responses is true (kamal-proxy --max-response-body). 0 or omitted: unlimited"`
+	// Bytes held in memory before the buffer spills to disk. Omitted: 1 MiB.
+	Memory *int64 `json:"memory,omitempty" jsonschema:"minimum=1,description=Bytes held in memory before a buffer spills to disk (kamal-proxy --buffer-memory). Omitted: 1048576"`
 }
 
 // CustomDomains issues TLS certificates for hostnames the App approves,
@@ -598,4 +622,33 @@ func (s Server) EffectivePrivateAddress(meshAddress string) string {
 		return meshAddress
 	}
 	return s.PrivateAddress
+}
+
+// Clone returns a deep copy of b, or nil.
+func (b *ProxyBuffering) Clone() *ProxyBuffering {
+	if b == nil {
+		return nil
+	}
+	c := ProxyBuffering{}
+	if b.Requests != nil {
+		v := *b.Requests
+		c.Requests = &v
+	}
+	if b.Responses != nil {
+		v := *b.Responses
+		c.Responses = &v
+	}
+	if b.MaxRequestBody != nil {
+		v := *b.MaxRequestBody
+		c.MaxRequestBody = &v
+	}
+	if b.MaxResponseBody != nil {
+		v := *b.MaxResponseBody
+		c.MaxResponseBody = &v
+	}
+	if b.Memory != nil {
+		v := *b.Memory
+		c.Memory = &v
+	}
+	return &c
 }

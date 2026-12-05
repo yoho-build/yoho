@@ -418,6 +418,14 @@ type DeployOptions struct {
 	// Zero: kamal-proxy defaults.
 	DeployTimeout time.Duration
 	DrainTimeout  time.Duration
+	// ResponseTimeout is kamal-proxy --target-timeout. Zero: kamal-proxy default.
+	ResponseTimeout time.Duration
+	// Nil: kamal-proxy default (no buffering, unlimited bodies, 1 MiB memory).
+	BufferRequests  *bool
+	BufferResponses *bool
+	MaxRequestBody  *int64
+	MaxResponseBody *int64
+	BufferMemory    *int64
 }
 
 // ServiceDeployOptions maps retained per-Service settings for both runtimes.
@@ -454,6 +462,16 @@ func ServiceDeployOptions(p config.ServiceProxy) (DeployOptions, error) {
 	if p.HealthTimeout != nil {
 		// ValidateHealthCheck has already parsed and checked the duration.
 		o.HealthTimeout, _ = time.ParseDuration(*p.HealthTimeout)
+	}
+	if p.ResponseTimeout != nil {
+		o.ResponseTimeout = time.Duration(*p.ResponseTimeout) * time.Second
+	}
+	if b := p.Buffering; b != nil {
+		o.BufferRequests = clonePtr(b.Requests)
+		o.BufferResponses = clonePtr(b.Responses)
+		o.MaxRequestBody = clonePtr(b.MaxRequestBody)
+		o.MaxResponseBody = clonePtr(b.MaxResponseBody)
+		o.BufferMemory = clonePtr(b.Memory)
 	}
 	return o, nil
 }
@@ -496,7 +514,33 @@ func DeployArgs(service, target string, opts DeployOptions) []string {
 	if opts.DrainTimeout > 0 {
 		argv = append(argv, "--drain-timeout", opts.DrainTimeout.String())
 	}
+	if opts.ResponseTimeout > 0 {
+		argv = append(argv, "--target-timeout", opts.ResponseTimeout.String())
+	}
+	if opts.BufferRequests != nil {
+		argv = append(argv, "--buffer-requests="+strconv.FormatBool(*opts.BufferRequests))
+	}
+	if opts.BufferResponses != nil {
+		argv = append(argv, "--buffer-responses="+strconv.FormatBool(*opts.BufferResponses))
+	}
+	if opts.MaxRequestBody != nil {
+		argv = append(argv, "--max-request-body", strconv.FormatInt(*opts.MaxRequestBody, 10))
+	}
+	if opts.MaxResponseBody != nil {
+		argv = append(argv, "--max-response-body", strconv.FormatInt(*opts.MaxResponseBody, 10))
+	}
+	if opts.BufferMemory != nil {
+		argv = append(argv, "--buffer-memory", strconv.FormatInt(*opts.BufferMemory, 10))
+	}
 	return argv
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // Deploy routes service to target. kamal-proxy waits until the target is

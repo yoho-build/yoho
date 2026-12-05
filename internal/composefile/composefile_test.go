@@ -241,6 +241,39 @@ func TestProxyHealthProbeCheck(t *testing.T) {
 	}
 }
 
+func TestProxyTrafficCheck(t *testing.T) {
+	for _, runtime := range []string{"compose", "swarm"} {
+		for _, settings := range []string{"response_timeout: 0", "buffering: {memory: 0}", "buffering: {max_request_body: -1}", "buffering: {max_response_body: -1}"} {
+			t.Run(runtime+settings, func(t *testing.T) {
+				dir := t.TempDir()
+				src := "services:\n  web:\n    image: nginx\n    healthcheck: {test: ['CMD', 'true']}\n    x-yoho: {proxy: {" + settings + "}}\n"
+				if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(src), 0600); err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := Load(context.Background(), dir, nil, nil, "shop", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fs := Check(loaded, runtime, nil); !HasErrors(fs) || !strings.Contains(msgs(fs, LevelError), "x-yoho.proxy.") {
+					t.Fatalf("findings %v", fs)
+				}
+			})
+		}
+	}
+	dir := t.TempDir()
+	src := "services:\n  web:\n    image: nginx\n    healthcheck: {test: ['CMD', 'true']}\n    x-yoho: {proxy: {response_timeout: 300, buffering: {requests: true, responses: false, max_request_body: 1048576}}}\n"
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(context.Background(), dir, nil, nil, "shop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fs := Check(loaded, "compose", nil); HasErrors(fs) {
+		t.Fatalf("valid traffic settings rejected: %v", fs)
+	}
+}
+
 func TestCustomDomainsCheck(t *testing.T) {
 	write := func(t *testing.T, proxy string) *Result {
 		t.Helper()
