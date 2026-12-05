@@ -361,7 +361,7 @@ func (p ServiceProxy) ValidateHealthCheck() error {
 // misread are invalid; max_*_body 0 means unlimited, as in kamal-proxy.
 func (p ServiceProxy) ValidateTraffic() error {
 	if p.ResponseTimeout != nil && (*p.ResponseTimeout < 1 || int64(*p.ResponseTimeout) > math.MaxInt64/int64(time.Second)) {
-		return fmt.Errorf("x-yoho.proxy.response_timeout must be a positive number of seconds")
+		return fmt.Errorf("x-yoho.proxy.response_timeout must be between 1 and %d seconds", math.MaxInt64/int64(time.Second))
 	}
 	b := p.Buffering
 	if b == nil {
