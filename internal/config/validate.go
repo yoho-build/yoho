@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"path"
@@ -355,12 +356,45 @@ func (p ServiceProxy) ValidateHealthCheck() error {
 	return nil
 }
 
+// ValidateTraffic checks optional Proxy response timeout and buffering
+// settings. Explicit zero or negative values that kamal-proxy would reject or
+// misread are invalid; max_*_body 0 means unlimited, as in kamal-proxy.
+func (p ServiceProxy) ValidateTraffic() error {
+	if p.ResponseTimeout != nil && (*p.ResponseTimeout < 1 || int64(*p.ResponseTimeout) > math.MaxInt64/int64(time.Second)) {
+		return fmt.Errorf("x-yoho.proxy.response_timeout must be between 1 and %d seconds", math.MaxInt64/int64(time.Second))
+	}
+	b := p.Buffering
+	if b == nil {
+		return nil
+	}
+	if b.MaxRequestBody != nil && *b.MaxRequestBody < 0 {
+		return fmt.Errorf("x-yoho.proxy.buffering.max_request_body must be 0 (unlimited) or more bytes")
+	}
+	if b.MaxResponseBody != nil && *b.MaxResponseBody < 0 {
+		return fmt.Errorf("x-yoho.proxy.buffering.max_response_body must be 0 (unlimited) or more bytes")
+	}
+	if b.Memory != nil && *b.Memory < 1 {
+		return fmt.Errorf("x-yoho.proxy.buffering.memory must be a positive number of bytes")
+	}
+	// kamal-proxy refuses a body limit for a side that does not buffer.
+	if b.MaxRequestBody != nil && *b.MaxRequestBody > 0 && (b.Requests == nil || !*b.Requests) {
+		return fmt.Errorf("x-yoho.proxy.buffering.max_request_body needs buffering.requests: true")
+	}
+	if b.MaxResponseBody != nil && *b.MaxResponseBody > 0 && (b.Responses == nil || !*b.Responses) {
+		return fmt.Errorf("x-yoho.proxy.buffering.max_response_body needs buffering.responses: true")
+	}
+	return nil
+}
+
 // Validate checks Proxy HTTP probes, path prefixes, and custom-domain / TLS
 // routing against pinned kamal-proxy v0.10.3: --tls-on-demand-url requires
 // --tls, forbids --host, and accepts a path or an absolute http(s) URL; --tls
 // requires serving the root path /.
 func (p ServiceProxy) Validate() error {
 	if err := p.ValidateHealthCheck(); err != nil {
+		return err
+	}
+	if err := p.ValidateTraffic(); err != nil {
 		return err
 	}
 	if err := p.ValidatePathPrefixes(); err != nil {

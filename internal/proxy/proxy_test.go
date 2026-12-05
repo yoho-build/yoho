@@ -621,3 +621,52 @@ func TestServiceDeployOptionsPathPrefixes(t *testing.T) {
 		t.Fatal("Deploy accepted TLS without root path")
 	}
 }
+
+func TestServiceDeployOptionsTraffic(t *testing.T) {
+	timeout, on, off := 120, true, false
+	var maxReq, maxResp, mem int64 = 10 << 20, 0, 2 << 20
+	p := config.ServiceProxy{Port: 8080, ResponseTimeout: &timeout, Buffering: &config.ProxyBuffering{
+		Requests: &on, Responses: &off, MaxRequestBody: &maxReq, MaxResponseBody: &maxResp, Memory: &mem,
+	}}
+	o, err := ServiceDeployOptions(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(DeployArgs("web", "a:8080", o), " ")
+	for _, s := range []string{"--target-timeout 2m0s", "--buffer-requests=true", "--buffer-responses=false", "--max-request-body 10485760", "--max-response-body 0", "--buffer-memory 2097152"} {
+		if !strings.Contains(args, s) {
+			t.Errorf("missing %q in %s", s, args)
+		}
+	}
+	on = false // options must not alias the config
+	if *o.BufferRequests != true {
+		t.Fatal("BufferRequests aliases config")
+	}
+
+	o, err = ServiceDeployOptions(config.ServiceProxy{Port: 8080})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = strings.Join(DeployArgs("web", "a:8080", o), " ")
+	for _, s := range []string{"--target-timeout", "--buffer-", "--max-request-body", "--max-response-body"} {
+		if strings.Contains(args, s) {
+			t.Errorf("omitted settings must keep kamal-proxy defaults, got %q in %s", s, args)
+		}
+	}
+
+	bad := []config.ServiceProxy{
+		{ResponseTimeout: new(0)},
+		{Buffering: &config.ProxyBuffering{MaxRequestBody: new(int64(-1))}},
+		{Buffering: &config.ProxyBuffering{MaxResponseBody: new(int64(-1))}},
+		{Buffering: &config.ProxyBuffering{Memory: new(int64(0))}},
+		{ResponseTimeout: new(10_000_000_000)},
+		{Buffering: &config.ProxyBuffering{MaxRequestBody: new(int64(1))}},
+		{Buffering: &config.ProxyBuffering{Requests: new(false), MaxRequestBody: new(int64(1))}},
+		{Buffering: &config.ProxyBuffering{MaxResponseBody: new(int64(1))}},
+	}
+	for i, b := range bad {
+		if _, err := ServiceDeployOptions(b); err == nil {
+			t.Errorf("case %d: invalid traffic setting accepted", i)
+		}
+	}
+}

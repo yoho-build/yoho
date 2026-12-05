@@ -15,6 +15,7 @@ import (
 
 	"github.com/yoho-build/yoho/internal/remote"
 
+	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/plan"
 )
 
@@ -292,6 +293,40 @@ func TestDiffProxyHealthProbeSettings(t *testing.T) {
 	}
 }
 
+func TestDiffProxyTrafficSettings(t *testing.T) {
+	h, _, _ := deployed(t)
+	if cs, err := (Compose{}).Diff(context.Background(), testDeploy(t, h, io.Discard)); err != nil {
+		t.Fatal(err)
+	} else if c := byKey(cs)["service web"]; strings.Contains(strings.Join(c.Reasons, ","), "proxy settings changed") {
+		t.Fatalf("unset traffic keys changed the plan: %+v", c)
+	}
+	empty := testDeploy(t, h, io.Discard)
+	empty.Ext["web"].Proxy.Buffering = &config.ProxyBuffering{}
+	if cs, err := (Compose{}).Diff(context.Background(), empty); err != nil {
+		t.Fatal(err)
+	} else if c := byKey(cs)["service web"]; strings.Contains(strings.Join(c.Reasons, ","), "proxy settings changed") {
+		t.Fatalf("empty buffering block changed the plan: %+v", c)
+	}
+	for _, which := range []string{"response_timeout", "buffering"} {
+		t.Run(which, func(t *testing.T) {
+			d := testDeploy(t, h, io.Discard)
+			if which == "response_timeout" {
+				d.Ext["web"].Proxy.ResponseTimeout = new(120)
+			} else {
+				d.Ext["web"].Proxy.Buffering = &config.ProxyBuffering{Requests: new(true)}
+			}
+			cs, err := Compose{}.Diff(context.Background(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := byKey(cs)["service web"]
+			if c.Action != plan.ActionUpdate || !strings.Contains(strings.Join(c.Reasons, ","), "proxy settings changed") {
+				t.Fatalf("change %+v", c)
+			}
+		})
+	}
+}
+
 func TestDiffRejectsInvalidRetainedProxyHealthProbe(t *testing.T) {
 	for _, tc := range []struct {
 		field string
@@ -299,6 +334,7 @@ func TestDiffRejectsInvalidRetainedProxyHealthProbe(t *testing.T) {
 	}{
 		{"health_port", 0}, {"health_port", 65536}, {"health_port", "bad"},
 		{"health_timeout", "0s"}, {"health_timeout", ""}, {"health_timeout", "bad"},
+		{"response_timeout", 0}, {"buffering", map[string]any{"memory": 0}},
 	} {
 		t.Run(tc.field+fmt.Sprint(tc.value), func(t *testing.T) {
 			h, _, root := deployed(t)
