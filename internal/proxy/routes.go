@@ -34,7 +34,7 @@ func (e *RouteConflictError) Error() string {
 const RouteConflictHint = "keep the existing Service name, or phase the rename using a different hostname first; to reuse the hostname, verify ownership and manually remove only your obsolete route on every affected Server with `docker exec yoho-proxy kamal-proxy remove <verified-owned-old-route>` during a maintenance window (traffic is interrupted until the replacement is healthy); never remove another App's route"
 
 // DesiredRoute models the actual --host and --path-prefix StringSlice flags in
-// kamal-proxy v0.10.3: each flag is CSV, and only an empty resulting list is
+// kamal-proxy v0.10.4: each flag is CSV, and only an empty resulting list is
 // normalized to the catch-all host / root path "/". Hosts are NOT lowercased,
 // trimmed, or stripped of ports.
 func DesiredRoute(name string, hosts, pathPrefixes []string) (Route, error) {
@@ -182,7 +182,7 @@ func CheckInheritedTLSOffline(desired []Route) error {
 	return nil
 }
 
-// CheckInheritedTLS mirrors kamal-proxy v0.10.3, where a route without the
+// CheckInheritedTLS mirrors kamal-proxy v0.10.4, where a route without the
 // root path "/" takes TLS from the root route of its first hostname. desired
 // routes must carry their own TLS setting; existing are the Server's routes
 // (List). gone names existing routes the deploy removes; desired routes
@@ -269,7 +269,7 @@ func routeBindings(rt Route) []routeBinding {
 }
 
 // CheckRouteConflicts mirrors ServiceMap.CheckAvailability and Normalize*
-// from basecamp/kamal-proxy v0.10.3, commit d28ff16b1addfda26a2d822c2c0a624d39e6360f
+// from basecamp/kamal-proxy v0.10.4, commit ebcd073df7cc3fc5d9c2dc07b1595f14d298ca87
 // (internal/server/service_map.go). Only equal literal host + equal normalized
 // path-prefix conflict. Catch-all/specific and wildcard/specific coexist;
 // request host port stripping is NOT reservation normalization.

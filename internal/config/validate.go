@@ -387,7 +387,7 @@ func (p ServiceProxy) ValidateTraffic() error {
 }
 
 // Validate checks Proxy HTTP probes, path prefixes, and custom-domain / TLS
-// routing against pinned kamal-proxy v0.10.3: --tls-on-demand-url requires
+// routing against pinned kamal-proxy v0.10.4: --tls-on-demand-url requires
 // --tls, forbids --host, and accepts a path or an absolute http(s) URL; --tls
 // requires serving the root path /.
 func (p ServiceProxy) Validate() error {
@@ -410,7 +410,7 @@ func (p ServiceProxy) StripPathPrefixEnabled() bool {
 }
 
 // NormalizedPathPrefixes returns the normalized path prefixes routed to this
-// Service, mirroring kamal-proxy v0.10.3 NormalizePathPrefixes.
+// Service, mirroring kamal-proxy v0.10.4 NormalizePathPrefixes.
 func (p ServiceProxy) NormalizedPathPrefixes() []string {
 	if len(p.PathPrefixes) == 0 {
 		return []string{"/"}
@@ -513,7 +513,7 @@ func (p ServiceProxy) ValidateRouting() error {
 	return nil
 }
 
-// validateTLSOnDemandAllow mirrors kamal-proxy v0.10.3 parseTLSOnDemandURL
+// validateTLSOnDemandAllow mirrors kamal-proxy v0.10.4 parseTLSOnDemandURL
 // (internal/server/tls_on_demand.go): a path or an absolute http(s) URL.
 func validateTLSOnDemandAllow(allow string) error {
 	if strings.HasPrefix(allow, "//") {
