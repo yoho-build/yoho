@@ -1,0 +1,178 @@
+{
+ "admin": {
+  "listen": "localhost:2019",
+  "origins": [
+   "localhost:2019"
+  ]
+ },
+ "apps": {
+  "http": {
+   "grace_period": 30000000000,
+   "servers": {
+    "srv0": {
+     "listen": [
+      ":443"
+     ],
+     "routes": [
+      {
+       "match": [
+        {
+         "host": [
+          "a.example.com"
+         ]
+        }
+       ],
+       "handle": [
+        {
+         "handler": "subroute",
+         "routes": [
+          {
+           "handle": [
+            {
+             "handler": "subroute",
+             "routes": [
+              {
+               "handle": [
+                {
+                 "handler": "rewrite",
+                 "strip_path_prefix": "/api"
+                }
+               ]
+              },
+              {
+               "handle": [
+                {
+                 "handler": "request_body",
+                 "max_size": 10000000
+                },
+                {
+                 "handler": "reverse_proxy",
+                 "load_balancing": {
+                  "try_duration": 5000000000
+                 },
+                 "request_buffers": 1000000,
+                 "stream_close_delay": 30000000000,
+                 "transport": {
+                  "protocol": "http",
+                  "response_header_timeout": 30000000000
+                 },
+                 "upstreams": [
+                  {
+                   "dial": "app-1:3000"
+                  },
+                  {
+                   "dial": "app-2:3000"
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ],
+           "match": [
+            {
+             "path": [
+              "/api/*"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ],
+       "terminal": true
+      }
+     ],
+     "automatic_https": {
+      "disable_redirects": true
+     }
+    },
+    "srv1": {
+     "listen": [
+      ":80"
+     ],
+     "routes": [
+      {
+       "match": [
+        {
+         "host": [
+          "b.example.com"
+         ]
+        }
+       ],
+       "handle": [
+        {
+         "handler": "subroute",
+         "routes": [
+          {
+           "handle": [
+            {
+             "dynamic_upstreams": {
+              "name": "tasks.stack_web",
+              "port": "3000",
+              "refresh": 1000000000,
+              "source": "a"
+             },
+             "handler": "reverse_proxy"
+            }
+           ]
+          }
+         ]
+        }
+       ],
+       "terminal": true
+      }
+     ],
+     "automatic_https": {
+      "disable_redirects": true
+     }
+    },
+    "srv2": {
+     "listen": [
+      ":9188"
+     ],
+     "routes": [
+      {
+       "handle": [
+        {
+         "handler": "metrics"
+        }
+       ]
+      }
+     ],
+     "automatic_https": {
+      "disable_redirects": true
+     }
+    }
+   },
+   "metrics": {
+    "per_host": true
+   }
+  },
+  "tls": {
+   "automation": {
+    "policies": [
+     {
+      "subjects": [
+       "a.example.com"
+      ],
+      "issuers": [
+       {
+        "ca": "https://acme-staging-v02.api.letsencrypt.org/directory",
+        "module": "acme"
+       }
+      ],
+      "on_demand": true
+     }
+    ],
+    "on_demand": {
+     "permission": {
+      "endpoint": "http://allow.example/check",
+      "module": "http"
+     }
+    }
+   }
+  }
+ }
+}

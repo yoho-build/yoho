@@ -1,0 +1,42 @@
+{
+	admin localhost:2019 {
+		origins localhost:2019
+	}
+	auto_https disable_redirects
+	grace_period 30s
+	metrics {
+		per_host
+	}
+	on_demand_tls {
+		ask http://allow.example/check
+	}
+}
+a.example.com {
+	handle_path /api/* {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy app-1:3000 app-2:3000 {
+			lb_try_duration 5s
+			stream_close_delay 30s
+			request_buffers 1MB
+			transport http {
+				response_header_timeout 30s
+			}
+		}
+	}
+	tls {
+		on_demand
+		ca https://acme-staging-v02.api.letsencrypt.org/directory
+	}
+}
+http://b.example.com {
+	reverse_proxy {
+		dynamic a tasks.stack_web 3000 {
+			refresh 1s
+		}
+	}
+}
+:9188 {
+	metrics
+}
