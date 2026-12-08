@@ -1,353 +1,571 @@
 # Plan: Caddy as a second Proxy kind (issue #117)
 
-Status: draft for review. Source: GitHub issue #117. This plan improves the issue design with the
-real coupling map of the code and fixes the gaps found while mapping it. One PR.
+Status: v2 is ready to implement. It has been reviewed by OAI Astra (gpt-6.2-astra, session
+`01a256ab-60d8-7271-ae2a-38babff9a2fd`) and agy (gemini-4-neon-xhigh). The review log at the end
+records what was accepted and what was rejected, with evidence. One PR.
 
 ## Goal
 
-An operator can set `proxy.kind: caddy` (image `caddy:2.11.9-alpine`) on a Server instead of
-kamal-proxy. kamal-proxy stays the default, and its behavior does not change: the kamal driver
-produces byte-identical argv to the current code, and every existing test passes unchanged except
-for import moves. With either kind, these must work the same: zero-downtime Cutover (Compose and
-Swarm), TLS, on-demand TLS, Tunnel, `yoho plan`, `yoho proxy upgrade`, `yoho proxy status`,
-dashboards and the Gate.
+An operator sets `proxy.kind: caddy` (image `caddy:2.11.9-alpine`) on a Server instead of
+kamal-proxy. kamal-proxy stays the default, and **its behavior does not change**. That means:
+- the same `docker run` argv;
+- the same `yoho.proxy.config` hash, so no existing Server reboots on upgrade;
+- the same `kamal-proxy deploy/remove/list` argv.
 
-Out of scope: user Caddyfiles or raw Caddy JSON, plugins, DNS-01 and wildcard certificates, HTTP/3
-by default.
+The only change on the kamal path is the shared lock wrapper in K3. With either kind, these must
+work: zero-downtime Cutover (Compose and Swarm), TLS, on-demand TLS (custom domains), Tunnel,
+`yoho plan`, `yoho proxy upgrade`, `yoho proxy status`, dashboards and the Gate.
 
-## Decisions (changes to the issue design, with reasons)
+Out of scope: user Caddyfiles or raw Caddy JSON, plugins, DNS-01 and wildcard certificates, and
+HTTP/3.
 
-D1. **One route model for both kinds.** Yoho's route model stays as it is today. Routing picks the
-longest matching path prefix on a host. A host/path pair belongs to one route
-(`CheckRouteConflicts`). A path route inherits TLS from the root route on the same host
-(`CheckInheritedTLS`). The Caddy renderer implements this model; Caddy does not define it. So
-`internal/proxy/routes.go`, `deploy/owner.go`, `swarm/routes.go`, `cli/preview.go` and
-`composefile/check.go` need no change in meaning, only neutral wording. Reason: there is one
-semantics to test, no per-kind rule tables for conflicts, and the Gate's longest-prefix logic
-(`gate/policy.go`) stays correct for both kinds.
+## Verified Caddy facts (caddy:2.11.9-alpine, tested 2026-12-08 in Docker)
 
-D2. **The rendered config is persisted on the Server, and Caddy boots from it.** The issue design
-(`POST /load`, no `--resume`) would leave Caddy empty after a Server reboot or a container restart.
-Every route would then be down until the next deploy. Instead:
-- `<root>/proxy/caddy/routes/<route>.json`: one neutral `RouteSpec` per route (route name, hosts,
-  path prefixes, strip, TLS, staging, on-demand URL, targets, timeouts, buffering). This is Yoho's
-  source of truth.
-- `<root>/proxy/caddy/caddy.json`: the full rendered config. It is bind-mounted read-only at
-  `/etc/yoho-proxy` and passed as `caddy run --config /etc/yoho-proxy/caddy.json`.
-- Change protocol, all under `proxy.flock`: read the route files, apply the change in memory,
-  render, write `caddy.next.json`, and run
-  `docker exec yoho-proxy caddy reload --config /etc/yoho-proxy/caddy.next.json --force`. If the
-  reload succeeds, `mv caddy.next.json caddy.json`, then write or remove the route file. If it
-  fails, delete `caddy.next.json` and change nothing. Caddy rolls back a failed load on its own.
-  So the file on disk is always the config that is live.
+- `docs/dev/caddy-ref/sample.Caddyfile` adapts to `docs/dev/caddy-ref/sample.adapted.json`. That
+  file is the **field-name reference**. Durations are integer nanoseconds. It covers:
+  - `apps.http.grace_period`, `apps.http.metrics.per_host`;
+  - `servers.<n>.automatic_https.disable_redirects`;
+  - `reverse_proxy.dynamic_upstreams {source:"a", name, port:"<string>", refresh}`;
+  - `load_balancing.try_duration`, `request_buffers`, `stream_close_delay`,
+    `transport.response_header_timeout`;
+  - `request_body.max_size`, `rewrite.strip_path_prefix`;
+  - `tls.automation.on_demand.permission {module:"http", endpoint}`;
+  - policies `{subjects, issuers:[{module:"acme", ca}], on_demand}`.
+- The image has `curl` and busybox `wget`. busybox `wget localhost:2019` fails, because it tries
+  `::1`. **Always use `curl`** inside the container.
+- `caddy reload --config <file> --address localhost:2019` **returns at once** (0s) while a 10s
+  request is in flight. That request finishes with 200 on the old config.
+- During that time, `GET /reverse_proxy/upstreams` **keeps the removed upstream with
+  `num_requests: 1`** until the request ends, and only then drops it. So "absent or
+  `num_requests == 0`" really does mean drained.
+- With no matching route, Caddy answers **200 with an empty body**. kamal-proxy answers 404. Every
+  listener therefore needs an explicit final 404 route.
+- Test note: container DNS names did not resolve on this Mac's Docker. Use IPs in local
+  experiments. The E2E uses names and runs where DNS works (CI and the QA Server).
 
-D3. **The admin API is on the container's loopback (`localhost:2019`, Caddy's default).** It is not
-on a unix socket and not on the `yoho` network. Loopback inside the `yoho-proxy` network namespace
-cannot be reached from App containers, and `admin.origins` is set to
-`["localhost:2019", "127.0.0.1:2019"]`. Loads use `caddy reload` (D2), so busybox `wget` never has
-to POST over a unix socket, which was the open risk in the issue. Reads use
-`docker exec yoho-proxy curl -fsS http://localhost:2019/<path>`.
+## Decisions
 
-D4. **HTTPS is explicit, not automatic magic.**
-- Set `automatic_https.disable_redirects: true` on all servers.
-- The renderer writes two servers:
-  - `http`, listening on `:80`. It serves every route of a host with TLS off (Tunnel and
-    `tls: false`), the catch-all, and an explicit 308 redirect route for each TLS host.
-  - `https`, listening on `:443`. It serves the TLS routes only.
-- Hosts that are only on the `:80` server never get certificates or redirects. This removes the
-  redirect-loop risk behind cloudflared that the issue named as the largest risk.
-- If `https_port` is 0, the `https` server is not rendered, and `config check` refuses `tls: true`.
+### Shared model
 
-D5. **Kind is enforced, not only documented.**
-- Today "all Apps on one Server must agree" is only a schema description. No code checks it.
-- The fix: the Proxy container gets the label `yoho.proxy.kind=<kind>`.
-- `BootWith` with a kind different from the live container refuses with
-  `ProxyKindDriftError{Live, Want}` and the hint `yoho proxy switch --kind <want>`.
-- `yoho plan` shows the drift as a blocking change.
-- An absent container boots the wanted kind.
+**K1. One route model for both kinds.** Yoho's route model stays as it is today:
+- the longest path prefix wins on a host;
+- each host/path pair belongs to one route (`CheckRouteConflicts`);
+- a path route inherits TLS from the root route on the same host (`CheckInheritedTLS`; kamal
+  refuses `tls` on non-root routes, `proxy.go:556-567`).
 
-D6. **Every Caddy mutation takes `proxy.flock`.** Today `Deploy`, `Remove` and `List` take no lock,
-which is safe only because kamal-proxy serializes inside the daemon. A read-modify-write of route
-files does not serialize. The kamal path stays unlocked, so its behavior does not change.
+The Caddy renderer implements this model. So `routes.go`, `deploy/owner.go`, `swarm/routes.go`,
+`cli/preview.go` and `composefile/check.go` keep their meaning; only the wording becomes neutral.
+The Gate's longest-prefix logic stays correct.
 
-D7. **The Cutover health gate for Caddy runs in Yoho, inside `yoho-proxy`.**
-- Probe each new target (`<container-name>:<port>`, a unique name and never the Service alias) with
-  `docker exec yoho-proxy curl -fsS -o /dev/null -m <health_timeout> http://<target><health_path>`.
-- Repeat until every target passes or `deploy_timeout` ends (default 30s, same as kamal).
-- Then reload with the new targets.
-- Then drain: poll `GET /reverse_proxy/upstreams` until every old target is gone or has
-  `num_requests == 0`, or until `drain_timeout` ends (default 30s).
-- Rendered values: `grace_period` = the largest `drain_timeout` on the Server; `stream_close_delay`
-  = `drain_timeout`; `lb_try_duration: 5s` with retries for dial errors only.
-- Contract on failure:
-  - If the probe fails, return `proxy.ErrHealthCheck` before any change, so `proxySwitchFailed`
-    records "retained" or "absent" and removes the new containers, as with kamal.
-  - If the reload fails, return the error with the route unchanged.
+**K2. Selecting the kind.**
+- `ProxyConfig.Kind` has json `kind`, values `kamal-proxy` (default when empty) and `caddy`.
+- `Destination.Proxy.Kind` overrides it in `cli/deploy.go:proxyConfig()`.
+- `proxy.Image(cfg)` defaults by kind (`DefaultImage`, `DefaultCaddyImage = "caddy:2.11.9-alpine"`).
+- `config check` refuses an image whose last path element (without the tag) does not match the
+  kind: `kamal-proxy` or `caddy`.
+- Kind values live in `internal/proxy` (`Kind`, `KindKamal`, `KindCaddy`, `KindOf(cfg)`).
+  `internal/config` holds only the string.
 
-D8. **Swarm.** Targets stay as today: `<stack>_<svc>:<port>` (VIP), or `tasks.<stack>_<svc>:<port>`
-when `strict_drain` is set.
-- For `tasks.` targets, the Caddy renderer uses dynamic `a` upstreams (`name: tasks.<stack>_<svc>`,
-  `port`, `refresh: 1s`), so a task set change needs no re-render. This replaces the issue's
-  "re-render on each task set change".
-- VIP targets are static upstreams.
-- The health probe from D7 runs against the target.
+**K3. Locking.** `proxyLockScript` holds `flock` only for the life of one remote `sh -s`. A lock
+can therefore never span work done locally in Go (agy). The rules:
+- **Every Caddy commit is one locked remote script** that does compare-and-swap (C2).
+- **Lifecycle operations** (`BootWith` recreate, `Upgrade`, `proxy switch`) run their
+  container-changing steps inside one locked remote script for each step. They re-check the kind
+  under the lock (K5). Steps that need Go between them use the same CAS generation check.
+- **kamal `Deploy` and `Remove`** are wrapped in `flock -s` (shared) on the same `proxy.flock`, so
+  a kind switch, which holds the exclusive lock, cannot interleave with them. Shared holders do not
+  block each other. The mkdir fallback stays exclusive.
+  - The argv inside does not change. `DeployArgs` and its tests are unchanged. Tests that assert
+    the full script text are updated for the wrapper.
+  - Before running the argv, the wrapper checks the live kind label under the lock: it must be
+    absent (kamal). Otherwise it exits 76, which maps to `ErrProxyKindChanged`, with the hint
+    "the Proxy on <server> is now <kind>; run the deploy again".
+- `flock -w` stays 120s. The Caddy commit holds the lock only for the reload, which returns at
+  once (verified).
 
-D9. **Upgrade and version parsing.** `VersionLabel` and `CompareImages` accept Caddy tags
-`2.11.9-alpine` and `v2.11.9`: strip the `-<variant>` suffix before semver. `yoho proxy upgrade`
-on Caddy:
-- recreates `yoho-proxy` with the same `/data` volume `yoho-proxy-caddy-data` and the same
-  bind-mounted `caddy.json`, so certificates and routes survive;
-- verifies with `DiffRoutes` (against the route files) and `probeRoutes`, as kamal does.
-An upgrade across kinds is refused (use `proxy switch`).
+**K4. Kind label and detection.**
+- Caddy containers get `--label yoho.proxy.kind=caddy`.
+- kamal containers get **no new label**, so the argv and hash stay the same. An absent label means
+  kamal-proxy.
+- `liveKindScript` is shared by all scripts:
+  `docker container inspect -f '{{index .Config.Labels "yoho.proxy.kind"}}' yoho-proxy`.
+- Dispatch:
+  - Code paths that have a `ProxyConfig` dispatch by **cfg**: deploy and cutover through
+    `plan.Deploy.Proxy`, which already exists; Swarm; boot; upgrade.
+  - Code paths without one (`deploy/remove.go`, `cleanup.go`, `backup/restore_isolation.go`,
+    `cli/roles.go`, `cli/tunnel_route.go`, the `proxy route rm` command) dispatch by the **live**
+    kind. The kind is read **inside the same remote script** that does the work, so no extra round
+    trip is added.
+  - `proxy.List(ctx, host)` keeps its signature. Its script prints a one-line header
+    `kind=<k>` and then the payload. kamal prints `kamal-proxy list --json`. Caddy prints
+    `current/state.json` after reconcile (C3).
+  - `ParseRoutes` gets the payload after the header. Fakes in tests that emit the old output (no
+    header) still parse as kamal.
 
-D10. **Metrics.**
-- Caddy has `metrics.per_host: true`. A third server, `metrics`, listens on `:9188` and has one
-  `metrics` handler. Its port is published as `127.0.0.1:9188:9188` only when `proxy.metrics` is
-  set, as today.
-- Routes carry the route name through a `vars` handler, so the dashboard can group traffic by
-  route. Caddy's metric labels are `server`, `handler`, `code`, `method`, and `host` with per_host.
-  A Yoho route name is not one of these labels.
-- So `dash/traffic.go` maps by `host`. For path-prefix routes that share one host, traffic goes to
-  the root route, and `yoho ui` shows the note "per-path split needs kamal-proxy".
-- The metric names are `caddy_http_requests_total`, `caddy_http_request_duration_seconds_bucket`
-  and `caddy_http_requests_in_flight`. They live in the driver capability table.
+**K5. Kind drift is refused, never repaired silently.**
+- `BootWith` re-inspects **under the lock**, so it sees both the `yoho.proxy.config` and the
+  `yoho.proxy.kind` labels.
+- If a live container has another kind, `BootWith` fails with `ProxyKindDriftError{Server, Live,
+  Want}` and the hint `yoho proxy switch --kind <want>`. This also covers a leftover
+  `yoho-proxy-old` of the other kind: `BootWith`'s crash-recovery rename does not run across kinds.
+- `NeedsBoot` and `yoho plan` show drift as a blocking change.
+- `swarm.removeStaleBridge` (`swarm.go:516-548`) checks the kind before `docker rm -f yoho-proxy`.
+  It refuses on drift instead of deleting.
+- `Upgrade` checks the kind **before** `CompareImages`.
 
-## Code design
+### Caddy driver
 
-### `internal/proxy` — driver split
+**C1. Persistent, atomic generations.**
 
-```go
-// Kind names a Proxy engine.
-type Kind string
-const (
-    KindKamal Kind = "kamal-proxy" // default
-    KindCaddy Kind = "caddy"
-)
-
-// RouteSpec is the engine-neutral desired state of one route.
-type RouteSpec struct {
-    Name    string        `json:"name"`    // app-dest-svc
-    Targets []string      `json:"targets"` // host:port, or tasks.x:port (Swarm strict_drain)
-    Options DeployOptions `json:"options"` // existing struct, gets json tags
-}
-
-type Driver interface {
-    Kind() Kind
-    Boot(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out io.Writer, opts BootOptions) error
-    NeedsBoot(ctx context.Context, host remote.Host, cfg config.ProxyConfig) (bool, string, error)
-    List(ctx context.Context, host remote.Host) ([]Route, error)
-    Deploy(ctx context.Context, host remote.Host, spec RouteSpec) error // health-gated switch + drain
-    Remove(ctx context.Context, host remote.Host, route string) error
-    StatusText(ctx context.Context, host remote.Host) (string, error) // human `proxy status` body
-    Capabilities() Capabilities
-}
-
-type Capabilities struct {
-    Buffering          bool   // max_response_body, memory
-    PerPathMetrics     bool
-    PerRouteOnDemandTLS bool  // false for Caddy: one global ask URL
-    MetricsRequests, MetricsDuration, MetricsInFlight, MetricsRouteLabel string
-    RouteConflictHint  string
-}
-
-func For(cfg config.ProxyConfig) Driver // by cfg.Kind (default kamal)
-func KindOf(cfg config.ProxyConfig) Kind
+Layout (owned by Yoho, under `<root>/proxy/caddy/`):
 ```
+gen/<n>/state.json    {"generation":n, "settings":{...}, "routes":[RouteSpec...]}
+gen/<n>/caddy.json    Render(settings, routes)
+current -> gen/<n>    relative symlink
+```
+- `<n>` is zero-padded to 10 digits.
+- `settings` is the snapshot of the render-relevant `ProxyConfig`: `http_port`, `https_port`
+  (published or not), `metrics`, and Server-wide derived values. `Remove` and other callers
+  without a cfg render from these stored settings, so they never reset metrics or TLS (agy #10).
+- The container mounts `<root>/proxy/caddy:/etc/yoho-proxy:ro` and runs
+  `caddy run --config /etc/yoho-proxy/current/caddy.json`.
+- Caddy is started without `--resume`, so autosave is never used.
 
-- The kamal driver is `kamal.go`: today's `proxy.go` bodies moved in.
-  - `Deploy(spec)` joins `spec.Targets` with `,`, which is today's `target` string.
-  - `DeployArgs`, `ParseRoutes` and the kamal argv stay as package-level funcs, so the existing
-    tests keep passing.
-- The package-level `proxy.Boot`, `BootWith`, `NeedsBoot`, `List`, `Deploy` and `Remove` become thin
-  wrappers that take `cfg` and dispatch through `For(cfg)`.
-  - Call sites that have no cfg today (`List`, `Remove` in `deploy/remove.go`, `cleanup.go`,
-    `backup/restore_isolation.go`, `cli/roles.go`, `cli/tunnel_route.go`) dispatch on the **live**
-    container. `LiveDriver(ctx, host)` reads the `yoho.proxy.kind` label. A missing label means
-    kamal-proxy, because existing Servers have no label.
-  - Reads and removals must work on whatever is running, whatever the Yoho file says.
-- The Caddy driver files:
-  - `caddy.go`: Boot, run args, lock, reload, and the probe and drain scripts.
-  - `caddy_render.go`: a pure func `Render(cfg config.ProxyConfig, specs []RouteSpec) ([]byte, error)`
-    that returns deterministic JSON with sorted keys and sorted routes.
-  - `caddy_state.go`: reads and writes the route files through `remote.Host`.
-- Caddy run args:
+**C2. Commit protocol (CAS).**
+1. Read: one remote script reads the live kind and `current` (n and `state.json`).
+2. Compute and render the new state in Go.
+3. Stage: `WriteFile` both files to `gen/.stage-<rand>/`.
+4. Commit: one locked remote script does the following.
+   1. Check that the live kind is caddy. Otherwise exit 76.
+   2. Reconcile (C3).
+   3. If `current` no longer points at gen n, remove the stage and exit 75 (conflict).
+   4. `mv` the stage to `gen/<n+1>`.
+   5. If `caddy.json` is byte-identical to `gen/<n>/caddy.json`, skip the reload. Otherwise run
+      `docker exec yoho-proxy caddy reload --config /etc/yoho-proxy/gen/<n+1>/caddy.json --address localhost:2019`.
+      Do not pass `--force`.
+   6. If the reload fails, `rm -rf gen/<n+1>` and exit 77 with Caddy's error on stderr.
+   7. Commit the symlink: `ln -sfn gen/<n+1> current.tmp`. Then, if `mv -T` is supported (GNU
+      coreutils and busybox both have it; probe once with `mv --help 2>&1 | grep -q -- -T`), run
+      `mv -fT current.tmp current`, which is atomic. Otherwise run
+      `rm -f current && mv current.tmp current`. That leaves a tiny window, but it is still under
+      the lock, and C3 repairs a missing `current` by taking the newest gen whose caddy.json equals
+      the live config.
+   8. Prune generations older than n-4.
+5. On exit 75, the Go side retries from step 1, up to 5 times with jitter, then returns
+   `ErrProxyBusy`.
+
+**C3. Reconcile.** This runs under the lock at the start of every Caddy commit and inside the
+`List` script.
+- Fetch `curl -fsS localhost:2019/config/` and compare its canonical form with
+  `current/caddy.json`. The canonical form is produced in Go, so the script returns both blobs.
+  The script returns the raw live config and the `current` and `gen/<n+1>` files, and Go decides
+  what to do.
+- If they are equal, do nothing.
+- If the live config equals `gen/<n+1>/caddy.json`, the commit was cut off between the reload and
+  the symlink. Finish the symlink.
+- Otherwise, reload `current/caddy.json` and print a warning.
+- Because Go decides, the `List` script does only a read. A needed repair runs as a commit-style
+  locked script.
+- A **stopped** container makes `List` return an error, which `Upgrade` treats as "blind". An
+  **absent** container makes `List` return nil, as kamal does today (`proxy.go:380-383`).
+
+**C4. Rendering** is a pure function: `Render(settings, routes) ([]byte, error)`, deterministic,
+with sorted keys and sorted routes. See also `sample.adapted.json`.
+- **Entries.** Each RouteSpec expands to one entry per host × prefix.
+  - Hosts are split on commas exactly like `DesiredRoute`, trimmed and lowercased.
+  - The catch-all is `""`. A literal `*` is a single-label wildcard, never the catch-all (S2).
+  - Prefixes come from `NormalizedPathPrefixes`. Empty means `/`.
+- **Effective TLS.**
+  - The TLS of an entry is the TLS of the **root route on that host**. This is K1, case-insensitive,
+    the same as `rootTLSMap` in `routes.go`.
+  - If the host has no root route, the entry uses its own spec's TLS.
+  - A catch-all spec with on-demand TLS counts as TLS.
+- **Servers:**
+  - `http` (`:80`, when `http_port` is not 0). It serves the entries whose effective TLS is off.
+    For each TLS host it has a 308 redirect `{http.request.host}{http.request.uri}` to https,
+    which also covers its path entries. If there is a TLS catch-all (custom domains), it has a 308
+    catch-all redirect at the end. Otherwise it ends with a 404 fallback.
+  - `https` (`:443`, when `https_port` is not 0 and some entry has TLS on). It serves the
+    TLS-effective entries, then a 404 fallback.
+  - `metrics` (`:9188`, when `settings.metrics`). It has one `metrics` handler.
+  - `ask` (`127.0.0.1:9180`, only when on-demand TLS is used, see C7).
+- On all servers:
+  - `automatic_https.disable_redirects: true`;
+  - `logs: {}` on `http` and `https`, so access logs are on (agy #17);
+  - `logging.logs.default` writes JSON to stdout.
+- **Trust.** The `http` server has `trusted_proxies: {source: static, ranges: [private_ranges]}`.
+  `X-Forwarded-Proto`, `X-Forwarded-For` and `X-Forwarded-Host` from cloudflared and private LBs
+  pass through, as kamal-proxy forwards them on non-TLS routes. This avoids the HTTPS
+  redirect-loop and CSRF failures behind a Tunnel (agy #5). The `https` server trusts no one.
+- **Order inside a server.** Entries sort by:
+  1. host class: exact, then wildcard (more labels first), then catch-all;
+  2. longer prefix first;
+  3. route name.
+  - Each entry is one **flat** top-level Caddy route with `terminal: true`. There is no nested
+    host subroute (agy #12: a request that falls out of a nested subroute would get an empty
+    200).
+  - The matcher is `{host:[h]}` (omitted for the catch-all), plus `{path:["/p","/p/*"]}` for
+    `/p` (omitted for `/`).
+  - Handlers: `rewrite {strip_path_prefix:"/p"}` when stripping is on and `p` is not `/`. Then
+    `request_body {max_size}` when `max_request_body > 0`. Then `reverse_proxy`.
+- **`reverse_proxy` per spec:**
+  - `upstreams [{dial}]`. For Swarm `tasks.` targets, `dynamic_upstreams {source:"a", name,
+    port, refresh: 1s}`.
+  - `load_balancing.try_duration: 5s`. Retries stay at Caddy's default: dial errors and
+    idempotent requests only.
+  - `transport {protocol:"http", response_header_timeout}`: `response_timeout`, or **30s when it is
+    omitted** (agy #18, Yoho's documented default).
+  - `stream_close_delay` = `drain_timeout`, or 30s.
+  - Buffering:
+    - `requests: true` gives `request_buffers` = `memory` or 1 MiB. `responses: true` gives
+      `response_buffers` = `memory` or 1 MiB.
+    - Caddy buffers up to N bytes in RAM and then streams, so memory stays bounded.
+    - `max_request_body` maps **only** to `request_body.max_size`. 0 or unset means no limit, so
+      there is no handler.
+    - `max_response_body` is refused by Render and by `config check` (agy #11).
+- **`apps.http.grace_period`** = the largest `drain_timeout` across routes, default 30s. It is
+  never 0, because 0 means wait forever.
+- **`metrics.per_host: true`** when `settings.metrics`.
+- **TLS automation:**
+  1. Explicit-subject policies come first: one per issuer group. Staging hosts get the
+     `{module:acme, ca:<LE staging>}` issuer; production hosts use the default.
+  2. If there is on-demand TLS, add **one** final subjectless policy with `on_demand: true`. It
+     uses the staging issuer only if that on-demand spec sets `tls_staging`.
+  - Explicit hosts never fall through to it, because their own policies come first (agy #3).
+- **Refusals, as typed errors:**
+  - a wildcard host with TLS on (it needs DNS-01, which is out of scope);
+  - two on-demand specs with different allow targets (`ErrOnDemandConflict`);
+  - `max_response_body`;
+  - a case-insensitive duplicate host/path between two specs (a conflict);
+  - TLS with `https_port: 0`.
+
+**C5. Cutover health gate (Compose and Swarm), run by Yoho:**
+- `DeployRoute` probes each new target before it commits:
+  `docker exec yoho-proxy curl -s -o /dev/null -w '%{http_code}' -m <sec> http://<addr><path>`.
+  - `<addr>` is the unique container name with `health_port`, or with the traffic port when
+    `health_port` is unset (the same for Swarm targets).
+  - `<path>` is `health_path`, or `/up` when unset (Yoho's documented default).
+  - `<sec>` is `health_timeout` in decimal seconds (`0.75`), or 5 when unset (kamal's default).
+- Only **2xx** passes. Probe every second until all targets pass, or until `deploy_timeout` ends
+  (default 30s).
+- If it fails, return `ErrHealthCheck`, a new sentinel, before any commit.
+  `deploy/cutover.go:proxySwitchFailed` stays as it is. It calls `List`, which is live-consistent
+  (C3), sees the old targets, and records "retained".
+- Commit (C2).
+- **Drain.** Poll `curl -fsS localhost:2019/reverse_proxy/upstreams` every 250ms. Every old
+  address that is not in the new target set must be absent, or have `num_requests == 0`. Stop
+  waiting at `drain_timeout` (default 30s).
+  - If the old and new target sets are the same (Swarm VIP, or a re-render that does not change
+    this route), there is no drain.
+  - Verified: a removed upstream stays listed with its live count until its last request ends.
+- A drain that times out is a warning, not a failure. The new route is live, and stopping the old
+  containers goes on as in kamal's drain timeout.
+
+**C6. Boot and upgrade.**
+- `BootWith` for Caddy:
+  1. Under the lock (one script), check the kind (K5), make sure `gen/` exists, and write an
+     initial empty generation if `current` is missing.
+  2. If the `settings` in `ProxyConfig` differ from `current/state.json.settings`, CAS-commit a
+     new generation with the new settings first. This re-renders, so turning on metrics or
+     changing ports takes effect (agy #10).
+  3. Rename-swap, as today.
+  4. **Then wait** up to 30s until `docker exec yoho-proxy curl -fsS localhost:2019/config/`
+     succeeds and its canonical form equals `current/caddy.json`.
+  5. Only then `docker rm -f yoho-proxy-old`. If it fails, remove the new container, rename the
+     old one back, start it, and return the error (agy #9).
+  - The kamal path keeps today's order, so its behavior does not change.
+- The Caddy run args:
   - `--name yoho-proxy --network yoho --restart unless-stopped`
   - `--volume yoho-proxy-caddy-data:/data --volume yoho-proxy-caddy-config:/config`
-  - `--volume <root>/proxy/caddy:/etc/yoho-proxy:ro`, plus the log-opt and publish rules exactly as
-    for kamal
-  - `--label yoho.proxy.config=<hash> --label yoho.proxy.kind=caddy`
-  - image, then `caddy run --config /etc/yoho-proxy/caddy.json`
-  - `BootWith` writes an empty-routes `caddy.json` first if it is missing.
-- Config hash: for kamal, the run-args hash stays exactly as today, so no existing Server reboots
-  on upgrade. For Caddy, the hash covers the run args, which include the kind.
-- Route order in `Render`: inside each server, sort routes by
-  1. a specific host before the catch-all (`""`);
-  2. a longer path prefix before a shorter one;
-  3. the route name, to break ties.
-  - Path prefix matching uses `path` matchers `/p` and `/p/*`. `strip_path_prefix` becomes a
-    `rewrite` with `strip_path_prefix`.
-  - For a wildcard host `*.x`, use the host matcher `*.x`, and sort it after exact hosts.
-- On-demand TLS: `tls.automation.on_demand.permission` is `{"module":"http","endpoint":<allow URL>}`.
-  - The `https` server's automation policy for those routes has `on_demand: true`.
-  - Two different allow URLs on one Server give `ErrOnDemandConflict` at render time.
-  - `config check` finds the same conflict within one App, offline.
-- `tls_staging`: a separate automation policy with
-  `issuers: [{module: acme, ca: https://acme-staging-v02.api.letsencrypt.org/directory}]` and
-  `subjects` = the staging hosts.
-- Mapping of the other keys:
-  - `response_timeout` becomes `transport.response_header_timeout`.
-  - `buffering.requests` and `buffering.responses` become `request_buffers` and `response_buffers`.
-    Enabled means 1 MiB, or `max_request_body` if that is set.
-  - `max_request_body` becomes a `request_body` handler with `max_size`.
-  - `max_response_body` and `memory` are refused by `config check` when the kind is Caddy.
-- Access logs: `logging.logs.default` writes JSON to stdout. `docker logs yoho-proxy` keeps working,
-  and output still goes through the redactor on the CLI side.
+  - `--volume <root>/proxy/caddy:/etc/yoho-proxy:ro`
+  - the same log-opt and publish rules as kamal (80, 443, `127.0.0.1:9188` when `metrics`)
+  - `--label yoho.proxy.config=<hash of these args> --label yoho.proxy.kind=caddy`
+  - `<image> caddy run --config /etc/yoho-proxy/current/caddy.json`
+- `proxy.Volume` stays for kamal. `VolumeFor(kind)` returns the volume per kind. Update
+  `upgrade.go:257` and `cli/proxy_upgrade.go:103`, which hardcode it today.
+- Upgrade verification for Caddy:
+  - the **live** `GET /config/` equals `current/caddy.json` (canonical);
+  - probes: non-TLS hosts through `:80`, as today. TLS hosts through the published HTTPS port with
+    `curl -k --resolve <host>:<https>:127.0.0.1`. `-k` is needed because staging and
+    not-yet-issued certificates must still prove routing;
+  - `CompareProbes` treats 301, 302, 307 and 308 on a TLS host as **no answer** (Astra P2,
+    agy #9);
+  - if `https_port` is 0, TLS routes are verified by the live-config check only, and the output
+    says so.
+- Versions: `parseVersion` already accepts `2.11.9-alpine` and `v2.11.9`. **Do not strip
+  suffixes** (agy #16: that breaks `-rc1`). Only add tests for the Caddy tags.
+- `StatusInfo` gains `Kind` and `WantKind`, and `Summary()` reports drift as drift, not as a
+  downgrade.
 
-### Leaks to move behind the driver (exact sites)
+**C7. Custom domains keep Yoho's contract.** kamal calls the allow endpoint with
+`?host=<hostname>`. The endpoint may be a path relative to the Service, the timeout is 2s, and
+only 200 allows (`docs/site/custom-domains.md`, `types.go:565-572`). Caddy calls `?domain=` and
+needs an absolute URL. The bridge:
+- Permission: `{module:"http", endpoint:"http://127.0.0.1:9180/allow"}`.
+- The `ask` server listens on `127.0.0.1:9180` (container loopback, never published) and has one
+  route.
+- That route has a `rewrite` with `uri: "<allow path>?host={http.request.uri.query.domain}"` and
+  `headers.request.set.Host = ["{http.request.uri.query.domain}"]`.
+- Then `reverse_proxy`, either to the spec's upstreams (relative allow path), or to the absolute
+  URL's host:port. Use a TLS transport for https, and keep the absolute URL's own path and query
+  plus `host=`.
+- It uses `response_header_timeout: 2s`.
+- Caddy's permission module already allows only 200.
+- One on-demand spec per Server (C4 refusal). This matches kamal in practice: only the catch-all
+  route receives unknown hosts.
 
-- `internal/cli/proxy_upgrade.go:159-161`: the raw `kamal-proxy list` becomes `Driver.StatusText`.
-  The upgrade path gets `HealthPaths` as today, plus a kind guard.
-- `internal/deploy/cutover.go:620-685`: `switchProxied` builds a `RouteSpec` and calls
-  `proxy.Deploy(ctx, host, cfg, spec)`. `proxySwitchFailed` is unchanged; it uses `List` through the
-  live driver. The cutover gets `ProxyConfig` from `plan.Deploy`; if it is not there, add the field
-  `Proxy config.ProxyConfig` to `plan.Deploy`, filled from `a.proxyConfig()`.
-- `internal/swarm/swarm.go:830-864`: same as the cutover. `521-561` already boots through `BootWith`,
-  which now dispatches.
-- `internal/deploy/diff.go:314-323`: `NeedsBoot` dispatches. Kind drift shows as a blocking change.
-- `internal/proxy/routes.go:34` `RouteConflictHint` becomes the hint from the capability table. The
-  Caddy hint is `yoho proxy routes remove <route>`, or the App's own `yoho remove`.
-  - If no such command exists, the hint names the route file path.
-  - Add `yoho proxy route rm <name>` (driver `Remove`). This gives both kinds a neutral command
-    instead of raw docker exec.
-- `internal/proxy/upgrade.go` catch-all `*`: `probeHost` already skips `""` and `"*"`. Caddy `List`
-  returns the catch-all as `""`, so nothing changes.
-- `internal/dash/traffic.go:71-95`: the metric names and the grep prefix come from the capability
-  table. The grouping key is `service` for kamal and `host` for Caddy (D10).
-- `internal/cli/doctor.go:1104-1176`: the Proxy check reports the kind, compares images within one
-  kind, and reports kind drift.
-- `internal/gate/policy.go`: the policy carries `ProxyKind`. A scoped deploy cannot change it.
-  - With Caddy, `custom_domains` is refused unless the operator granted that route, because the ask
-    URL is Server-global.
-  - `buffering.max_response_body` and `memory` are refused.
-- Help text in `internal/cli/root.go:389` and `internal/cli/swarm.go:129` says "the Proxy
-  (kamal-proxy or Caddy)".
-- `internal/composefile/check.go:241-245`: hints from the capability table.
+### Switching kinds
 
-### Config (`internal/config/types.go`, `validate.go`)
+**S1. Full policy is recorded in the Release.**
+- Every deploy, of either kind, records `ProxyRoutes map[string]proxy.RouteSpec` in the Release
+  record (`internal/release/release.go`, json `proxy_routes,omitempty`). The key is the Service,
+  and `Targets` is left empty.
+- Compose: `deploy` writes it. Swarm: the same, from `stackPlan`.
+- Rollback writes the rolled-back Release's own value.
 
-- `ProxyConfig.Kind string` with json `kind,omitempty` and an enum
-  `kamal-proxy,caddy` in the jsonschema description.
-- `Destination.Proxy.Kind` overrides it in `cli/deploy.go:proxyConfig()`.
-- `proxy.Image(cfg)` defaults by kind. `config check` refuses an image whose repository does not
-  match the kind: kamal must contain `kamal-proxy`, and caddy must contain `caddy`. A custom
-  registry mirror is allowed if the last path element matches.
-- The capability refusals (buffering, on-demand conflict, `tls: true` with `https_port: 0`) are
-  checked in `config.Validate` or `composefile` check against the kind.
-- `docs/site/public/schema/` is generated; regenerate it with the existing generator. Find the
-  `go generate` or make target; do not edit it by hand.
+**S2. `yoho proxy switch --kind caddy|kamal-proxy [--dry-run] [--yes]`** (`internal/cli/proxy_switch.go`).
+For each Server:
+1. Read the live kind and the live routes (`List`). Refuse if the live kind already equals
+   `--kind`.
+2. For each live route, find the owning App and Destination by route name
+   (`deploy.routeOwner` logic) and read that App's **current** Release. Build the RouteSpec from
+   `ProxyRoutes[svc]` plus the live targets.
+   - Missing data means refuse now, with nothing changed. List the Apps with the hint "run
+     `yoho deploy` once for each with this Yoho version, then switch again".
+   - Ownership comes from the spec: `""` is the catch-all and `*` is literal (Astra P2, agy #7).
+3. Print the plan: routes, how many TLS hosts will request certificates, the Let's Encrypt limit
+   of 50 per registered domain per week, and that HTTPS for those hosts fails until issuance.
+   `--dry-run` stops here. Without `--yes`, confirm in a terminal; with `--json` and no `--yes`,
+   refuse.
+4. Pull the new image. Take baseline probes through the old Proxy.
+5. Prepare the new kind's state from the specs. Never trust leftovers:
+   - for Caddy, commit a fresh generation (C2);
+   - for kamal, the old `yoho-proxy-config` volume may hold stale routes, which step 7 reconciles.
+6. **Switch script** (one locked script, exclusive):
+   1. check the live kind again;
+   2. rename `yoho-proxy` to `yoho-proxy-old` and stop it;
+   3. `docker run` the new kind;
+   4. reattach the scoped networks (`reattachScript`, `proxy.go:241-243`).
+   - Swarm uses `SkipNetwork`, and the `pre-proxy-reboot` hook runs first.
+   - The old container is **not** removed here.
+7. For kamal: replay each spec with `kamal-proxy deploy` (health-gated), then `kamal-proxy remove`
+   every listed route that is not in the specs. For Caddy: wait for the admin API, as in C6.
+8. Verify:
+   - `List` against the specs, through one `NormalizeRoute` function that both drivers' `List`
+     outputs and the specs pass through (agy #7). It fixes `State: "running"`, root `["/"]`,
+     effective TLS, and the `*` versus `""` host;
+   - then the probes against the baseline (C6 rules).
+9. On success: `docker rm -f yoho-proxy-old`, the `post-proxy-reboot` hook, and print. On
+   failure: remove the new container, rename the old one back, start it, reattach, and verify it
+   answers. Volumes of both kinds are always kept.
+- Lifecycle locking follows K3. Step 6 is a single script, and steps 7–8 hold no lock. Any kamal
+  route mutation during that time fails its kind check under the shared lock (exit 76), and the
+  Caddy CAS commits re-check the kind, so nothing interleaves silently.
 
-### `yoho proxy switch --kind caddy|kamal-proxy` (new file `internal/cli/proxy_switch.go`)
+### Other packages
 
-For each Server, under `proxy.flock`:
-
-1. `List` the live routes.
-2. Build `RouteSpec`s for all routes of all Apps:
-   - from the live driver: `Route` plus the stored options; and
-   - kamal `list --json` has no options, so after a switch every App must run `yoho deploy` once.
-     The switch therefore carries over routes, hosts, path prefixes, TLS and targets only, with
-     default health, timeouts and buffering, and the command lists the Apps that need a redeploy
-     to restore their options.
-   - kamal→caddy reads kamal `list --json`. caddy→kamal reads the route files, which have full
-     options.
-3. Pull the new image.
-4. Rename `yoho-proxy` to `yoho-proxy-old` and stop it.
-5. Boot the new kind, with the routes rendered into it before the start.
-6. Verify with `DiffRoutes` and `probeRoutes`, as the upgrade does.
-7. On failure, remove the new container, rename the old one back and start it. Volumes of both
-   kinds are kept.
-8. Print how many hosts with TLS will request certificates, a warning about the Let's Encrypt
-   limit of 50 per registered domain per week, and `--dry-run` output.
-
-The rename-swap reuses the code that `BootWith` already uses (`proxy.go:209-240`).
+- **`deploy/cutover.go:620-685`:** `switchProxied` builds a RouteSpec and calls
+  `proxy.DeployRoute(ctx, host, cfg, spec)`. `cfg` comes from `plan.Deploy.Proxy`, which exists.
+  Add a `proxy config.ProxyConfig` field to `deploy.runner` (`cutover.go:61-81`) and fill it in
+  **every** constructor: deploy, rollback, restart and Gate.
+- **Swarm `swarm.go:830-864`:** the same `DeployRoute` and `RemoveRoute`. `removeStaleBridge`
+  follows K5.
+- **`deploy/diff.go:314-323`:** `NeedsBoot` dispatches by cfg and reports drift.
+- **Package API, without breaking callers (agy #19):** these stay **unchanged** and remain
+  kamal-only internals of the kamal driver:
+  - `proxy.Deploy(ctx, host, service, target, opts)`;
+  - `proxy.DeployArgs`;
+  - `proxy.ServiceDeployOptions`;
+  - `proxy.ParseRoutes`.
+  The new API is:
+  ```go
+  type Kind string
+  const (KindKamal Kind = "kamal-proxy"; KindCaddy Kind = "caddy")
+  func KindOf(cfg config.ProxyConfig) Kind
+  type RouteSpec struct {
+      Name    string        `json:"name"`
+      Targets []string      `json:"targets,omitempty"` // container:port, or tasks.x:port
+      Options DeployOptions `json:"options"`           // add json tags to DeployOptions
+  }
+  func SpecFor(name string, p config.ServiceProxy) (RouteSpec, error) // wraps ServiceDeployOptions
+  func DeployRoute(ctx, host, cfg config.ProxyConfig, spec RouteSpec) error  // dispatch by cfg
+  func RemoveRoute(ctx, host, name string) error                        // dispatch by live kind
+  // List(ctx, host) keeps its signature and dispatches by live kind in its own script (K4).
+  type Capabilities struct {
+      Kind Kind
+      MetricsRequests, MetricsDuration, MetricsInFlight string
+      MetricsByHost bool // true for caddy
+      RouteConflictHint string
+  }
+  func CapabilitiesOf(k Kind) Capabilities
+  var ErrHealthCheck, ErrProxyKindChanged, ErrProxyBusy, ErrOnDemandConflict error
+  type ProxyKindDriftError struct{ Server string; Live, Want Kind }
+  ```
+  - Callers that pass a kamal target string today convert it with `strings.Split(target, ",")`.
+  - The kamal `DeployRoute` joins `Targets` with `,` and calls the existing `Deploy`, so the argv
+    is identical.
+  - Route names are validated against `^[a-z0-9][a-z0-9_.-]*$`.
+- **`RouteConflictHint`** comes from the capabilities. Both kinds say `yoho proxy route rm <name>`
+  (a new subcommand of `yoho proxy`, which dispatches by live kind). kamal's text may still mention
+  the raw `docker exec` as an alternative.
+- **`cli/proxy_upgrade.go:159-161`:** `status` prints the live kind, then the kamal list or the
+  Caddy routes from `List`. There is no raw `kamal-proxy list` in the CLI.
+- **`cli/doctor.go:1104-1176`:** report the kind, compare images only within one kind, and report
+  drift.
+- **`dash/traffic.go` (agy #14):**
+  - `ProxyRoute` gains `Hosts` and `PathPrefixes`. `cli/dash.go:52` fills them.
+  - For Caddy, request counts and 5xx come from `caddy_http_request_duration_seconds_count`, which
+    has a `code` label. `caddy_http_requests_total` has no code. Latency comes from `_bucket`, and
+    in-flight from `caddy_http_requests_in_flight`.
+  - Count only `handler="reverse_proxy"`, so handlers are not counted more than once.
+  - Group by the `host` label:
+    - a host with one route goes to that route;
+    - a host shared by path routes goes to the root route, and the route is marked "per-path
+      split needs kamal-proxy";
+    - wildcard routes match by suffix;
+    - catch-all and on-demand routes get the remainder, marked "approximate".
+  - The grep pattern for Caddy is `^caddy_http_` with no `-e` list.
+- **`gate`:** the policy already refuses buffering and needs the exact custom-domains grant
+  (`policy.go:660-675`), so keep that. Only the comments become neutral.
+  - Scoped Apps cannot set Server-wide `proxy.*`. Verify that the Gate ignores or refuses the
+    `proxy` block of a scoped App's Yoho file, and add a test that `proxy.kind` there is refused.
+  - The Gate's own deploy path uses `DeployRoute` with the **live** kind, because the Gate does not
+    own Server proxy config.
+- **Capability refusals run in three places:** `config check` (merged Destination `ProxyConfig`
+  plus the compose `x-yoho`), `composefile` check, and `Render`. The `Render` check means a
+  rollback of an old kamal Release on a Caddy Server fails clearly instead of dropping options
+  (agy #20).
+- **Help text:** `cli/root.go:389` and `cli/swarm.go:129` say "the Proxy (kamal-proxy or Caddy)".
 
 ## Tests
 
-Unit (no Docker):
-- Kamal parity: the existing `proxy_test.go`, `upgrade_test.go`, `routes_test.go`, deploy and swarm
-  fakes pass with no change to the asserted argv.
-- `caddy_render_test.go` uses golden JSON in `internal/proxy/testdata/caddy/*.json` and covers:
-  - order (exact host, wildcard, catch-all, longest prefix);
-  - per-route TLS off: on `:80` only, no redirect;
-  - TLS on: on `:443` with a redirect on `:80`;
-  - a staging policy;
-  - on-demand, and two different allow URLs giving an error;
-  - strip prefix;
-  - `response_timeout` and buffering;
-  - Swarm dynamic upstreams;
-  - `https_port: 0`;
-  - metrics server on and off;
-  - deterministic output (render twice and compare the bytes).
-- `caddy_test.go` uses a fake `remote.Host` and covers:
-  - the reload protocol: next, reload, mv; and on a failed reload, no mv and no route-file write;
-  - the lock is taken;
-  - probe failure leaves the route unchanged and returns `ErrHealthCheck`;
-  - drain polling;
-  - `List` from the route files.
-- `kind_test.go`: `KindOf`, image default and match, drift error, `LiveDriver` label parsing (no
-  label means kamal).
-- Config check refusals, and the Gate refusals with the Caddy kind.
-- `VersionLabel` and `CompareImages` with `2.11.9-alpine`.
+Unit (no Docker; fake `remote.Host` or a fake `docker` on PATH, as in `routes_test.go:131`):
+- **Kamal parity:** every existing test in `internal/proxy`, `internal/deploy`, `internal/swarm`,
+  `internal/cli` and `internal/gate` passes. Asserted kamal argv does not change. The only edits
+  allowed are where a test asserts a full script that now has the shared-lock wrapper (K3) or the
+  `List` header (K4). List each such edit in the final report.
+- **`caddy_render_test.go`** uses golden files `internal/proxy/testdata/caddy/*.json`, updated with
+  `-update`. Cases:
+  1. one TLS host;
+  2. a Tunnel route (`:80` only, no redirect, `trusted_proxies`);
+  3. a TLS root plus a path child that inherits TLS onto `:443`;
+  4. A{`/`,`/api/admin`} interleaved with B{`/api`};
+  5. multi-prefix strip (one rewrite per entry);
+  6. CSV hosts and uppercase hosts;
+  7. wildcard ordering (`*.a.b.c` before `*.b.c`);
+  8. a catch-all plus an on-demand ask bridge (relative and absolute allow);
+  9. staging and production policies, with the subjectless on-demand policy last;
+  10. Swarm `tasks.` dynamic upstreams;
+  11. `https_port: 0`;
+  12. metrics on and off;
+  13. `response_timeout` default 30s;
+  14. buffering;
+  15. `grace_period` never 0;
+  16. the 404 fallback on every listener;
+  17. deterministic bytes.
+  - Error cases: a wildcard with TLS, an on-demand conflict, `max_response_body`, a case-insensitive
+    duplicate.
+- **`caddy_test.go`:**
+  - CAS commit: success; conflict (exit 75) and retry; reload failure (exit 77, gen removed);
+    identical config means no reload; kind changed (exit 76);
+  - reconcile in its three cases;
+  - `List`: absent container gives nil, stopped container gives an error;
+  - the probe uses the health port and `/up`, sends decimal seconds, and passes on 2xx only;
+  - drain: a count seen at 0, absent, a timeout warning, and the same targets giving no drain;
+  - `BootWith`: settings change re-renders, the old container stays until the admin API is ready,
+    and rollback.
+- **`kind_test.go`:** `KindOf`, image default and match, drift error, kind header parsing, and
+  that old-format output parses as kamal.
+- **`switch_test.go` (cli):** refusal when `ProxyRoutes` is missing; dry-run output;
+  `NormalizeRoute` equivalence; the rollback path.
+- **Dash:** `parseTraffic` on a captured Caddy metrics sample (`testdata`), with codes, handler
+  filtering, and host attribution.
+- **Config, composefile and Gate refusals** with the Caddy kind. `upgrade_test.go` gets
+  `CompareImages` for the Caddy tags, and the kind check before the downgrade check.
 
-E2E (`YOHO_E2E=1`, new `internal/proxy/caddy_e2e_test.go`, local Docker, runs both kinds as subtests):
-- Boot, deploy route A, and curl through `:80` with a Host header.
-- Cutover under load: run `hey`-like goroutines during three redeploys. Zero non-2xx.
-- `docker restart yoho-proxy` restores the routes (the D2 reboot case).
-- `proxy upgrade`, then the `/data` volume and the routes are kept.
-- `proxy switch` there and back, and rollback when the new image is invalid.
-- Tunnel-style route (TLS off): `:80` returns 200, not 308.
+E2E (`YOHO_E2E=1`, new `internal/proxy/caddy_e2e_test.go`, local Docker, both kinds as subtests
+where it makes sense):
+- boot, deploy a route, curl `:80` with a Host header, and get 404 for an unknown host;
+- cutover under load: three redeploys with 20 concurrent clients give zero non-2xx;
+- a request that spans the reload (backend sleeps 3s) returns 200;
+- `health_port` different from the traffic port;
+- `docker restart yoho-proxy` keeps the routes;
+- `proxy upgrade` keeps the `/data` volume and the routes;
+- a Tunnel-style route: 200 on `:80`, not 308, and `X-Forwarded-Proto: https` reaches the backend;
+- custom domains: through the ask bridge (`curl 127.0.0.1:9180/allow?domain=x` from inside the
+  container), the docs' reference endpoint allows one host and denies another;
+- `proxy switch` there and back, and rollback with a broken image;
+- each golden file passes `caddy validate --config` in the image;
+- if container DNS does not work locally, the test skips with a clear message.
 
-CI: add `proxy_kind: [kamal-proxy, caddy]` to the `compose` and `swarm` jobs in
+CI: add a `proxy_kind: [kamal-proxy, caddy]` matrix to the `compose` and `swarm` jobs in
 `.github/workflows/integration.yml`, pre-pull `caddy:2.11.9-alpine`, and template `__PROXY_KIND__`
-into `test/integration/app`.
+into `test/integration/app`. Read `test/integration/run.sh` first.
 
-Gates: `go build ./... && go vet ./... && go test ./...`, then
-`YOHO_E2E=1 go test ./internal/proxy/ -run E2E` if local Docker is available.
+Gates: `go build ./... && go vet ./... && go test ./...`. Then `YOHO_E2E=1 go test ./internal/proxy/
+-run E2E -v` when local Docker is up.
 
 ## Docs
 
 - `docs/adr/0024-caddy-second-proxy.md`: amends ADR 0004, including its "Upgrading" part. It
-  carries the "Why Caddy" text from the issue and D1–D10 in short.
-- `GLOSSARY.md`: the Proxy definition becomes "kamal-proxy (default) or Caddy".
-- `docs/site/configuration.md`: `proxy.kind` and the capability table.
-- `docs/site/zero-downtime.md`: the Caddy cutover. `docs/site/custom-domains.md`: the global ask URL
-  on Caddy.
-- The Kamal migration page states that kamal-proxy stays the default.
-- `docs/releases/next.md`: an entry. Create the file if it does not exist, following
-  `docs/releases/README.md`.
-- `docs/decisions.md`: one line per D-decision that is not in the ADR.
+  carries the "Why Caddy" text from issue #117 and short versions of K1–K5, C1–C7 and S1–S2. Add
+  a line to ADR 0004 that points to it.
+- `GLOSSARY.md`: Proxy means "kamal-proxy (default) or Caddy".
+- `docs/site/configuration.md`: `proxy.kind`, plus the capability and refusal table.
+- `docs/site/zero-downtime.md`: the Caddy cutover and drain.
+- `docs/site/custom-domains.md`: the bridge, and one on-demand route per Server.
+- The Kamal migration page: kamal-proxy stays the default.
+- New `docs/releases/next.md`, following `docs/releases/README.md`.
+- `docs/decisions.md`: a line for "kind label absent means kamal" and for "flat entries in the
+  Caddy renderer".
+- JSON-schema descriptions in `internal/config/types.go`. Regenerate the schema with the
+  repository's generator (find it; do not edit generated files by hand).
 
 ## Must not touch
 
 - `go.mod` and `go.sum`: no new dependencies.
-- Any Server resource outside `<root>/...`, `yoho-*` containers and volumes, and the `yoho` network.
-- No `docker compose down -v`.
-- Do not change kamal argv or the kamal config hash.
+- Server resources outside `<root>/...`, the `yoho-*` containers and volumes, and the `yoho`
+  network.
+- No `docker compose down -v`. No commits (the orchestrator commits).
+- kamal argv and the kamal config hash.
 
-## Open risks (verify in E2E, not from memory)
+## Review log
 
-1. Verified 2026-12-08 against `caddy:2.11.9-alpine`: `docs/dev/caddy-ref/sample.Caddyfile` adapts
-   to `docs/dev/caddy-ref/sample.adapted.json`. Use that file as the field-name reference:
-   - durations are integer nanoseconds;
-   - `apps.http.metrics.per_host`;
-   - `servers.<n>.automatic_https.disable_redirects`;
-   - `reverse_proxy.dynamic_upstreams {source: a, name, port (string), refresh}`;
-   - `load_balancing.try_duration`;
-   - `tls.automation.on_demand.permission {module: http, endpoint}`.
-   The image ships both `curl` and busybox `wget`; use `curl` for admin reads and health probes.
-   The E2E still runs `caddy validate` on each rendered golden file.
-2. `caddy reload` from inside the container uses the admin address in the loaded config.
-   `--address localhost:2019` may be needed.
-3. `/reverse_proxy/upstreams` may drop a removed upstream at once, before its in-flight requests
-   end. In that case the drain falls back to `grace_period`, and the E2E under load must still show
-   zero 5xx.
-4. `caddy:2.11.9-alpine` exists (pulled 2026-12-08, `caddy version` v2.11.9).
+Astra round 1 (on the draft):
+1. Torn route and config state → **accepted**, C1–C3 generations and reconcile.
+2. Custom-domain contract → **accepted**, C7 bridge.
+3. Health port → **accepted**, C5.
+4. "Absent upstream is not drained" → **rejected**. Tested 2026-12-08: a removed upstream stays
+   listed with `num_requests: 1` until its request ends. The E2E keeps the spanning-request test.
+5. Switch racing kamal mutations → **accepted**, K3 shared lock and kind check.
+6. Lossy policy from `kamal list` → **accepted**, S1 and S2.
+7. Ambiguous catch-all → **accepted**, S2 and `NormalizeRoute`.
+8. Prefix ordering → **accepted**, C4 entries.
+9. HTTPS verification → **accepted**, C6.
+
+agy round 1 (on the draft):
+- #1 lock cannot span Go rendering → **accepted**, C2 CAS commit in one script.
+- #2 → covered by C1.
+- #3 → C7, plus the policy order in C4.
+- #4 effective TLS → **accepted**, C4.
+- #5 `trusted_proxies` → **accepted**, C4.
+- #6 "reload blocks on grace_period" → **rejected**: the reload returned in 0s with a 10s request
+  in flight, which finished with 200. Two parts of #6 are **accepted**: `grace_period` is never 0,
+  and identical config means no reload and no `--force`. The Swarm same-target drain is skipped
+  (C5).
+- #7 switch mechanics → **accepted**, S2.
+- #8 an empty 200 on no match → **verified and accepted**, 404 fallback.
+- #9 boot readiness and verification → **accepted**, C6.
+- #10 settings snapshot → **accepted**, C1 and C6.
+- #11 buffering → **accepted**, C4.
+- #12 flat entries → **accepted**.
+- #13 probe defaults → **accepted**, C5.
+- #14 dash metrics → **accepted**.
+- #15 drift race and swarm bridge → **accepted**, K5.
+- #16 do not strip suffixes, plus kind-aware status and volume → **accepted**, C6.
+- #17 access logs → **accepted**.
+- #18 response timeout default → **accepted**.
+- #19 keep signatures, no kamal label → **accepted**, K4 and the API above.
+- #20 Gate already refuses, runner wiring, Render-level refusals → **accepted**.
+- #21 CSV and case, wildcard with TLS, wildcard order → **accepted**, C4.
+- #22 sentinel, command name, route-name validation → **accepted**.
