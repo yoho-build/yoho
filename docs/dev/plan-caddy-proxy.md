@@ -1,6 +1,6 @@
 # Plan: Caddy as a second Proxy kind (issue #117)
 
-Status: v2 is ready to implement. It has been reviewed by OAI Astra (gpt-6.2-astra, session
+Status: v2.1 is ready to implement (after the Astra v2 re-check). It has been reviewed by OAI Astra (gpt-6.2-astra, session
 `01a256ab-60d8-7271-ae2a-38babff9a2fd`) and agy (gemini-4-neon-xhigh). The review log at the end
 records what was accepted and what was rejected, with evidence. One PR.
 
@@ -139,7 +139,9 @@ current -> gen/<n>    relative symlink
    1. Check that the live kind is caddy. Otherwise exit 76.
    2. Reconcile (C3).
    3. If `current` no longer points at gen n, remove the stage and exit 75 (conflict).
-   4. `mv` the stage to `gen/<n+1>`.
+   4. Remove every `gen/<m>` with m > n. These are uncommitted leftovers; C3 has already promoted
+      the one that matches the live config. Then `mv -T` the stage to a **fresh** `gen/<n+1>`, and
+      fail if that destination exists.
    5. If `caddy.json` is byte-identical to `gen/<n>/caddy.json`, skip the reload. Otherwise run
       `docker exec yoho-proxy caddy reload --config /etc/yoho-proxy/gen/<n+1>/caddy.json --address localhost:2019`.
       Do not pass `--force`.
@@ -181,11 +183,14 @@ with sorted keys and sorted routes. See also `sample.adapted.json`.
   - If the host has no root route, the entry uses its own spec's TLS.
   - A catch-all spec with on-demand TLS counts as TLS.
 - **Servers:**
-  - `http` (`:80`, when `http_port` is not 0). It serves the entries whose effective TLS is off.
+  - `http` (container `:80`, **always**: Tunnel-only Servers with `http_port: 0` still get
+    cloudflared traffic on `yoho-proxy:80`, see `docs/site/cloudflare-tunnel.md`; `http_port` only
+    controls the Docker publish). It serves the entries whose effective TLS is off.
     For each TLS host it has a 308 redirect `{http.request.host}{http.request.uri}` to https,
     which also covers its path entries. If there is a TLS catch-all (custom domains), it has a 308
     catch-all redirect at the end. Otherwise it ends with a 404 fallback.
-  - `https` (`:443`, when `https_port` is not 0 and some entry has TLS on). It serves the
+  - `https` (container `:443`, when some entry has TLS on; `https_port` only controls the publish,
+    and TLS with `https_port: 0` is refused). It serves the
     TLS-effective entries, then a 404 fallback.
   - `metrics` (`:9188`, when `settings.metrics`). It has one `metrics` handler.
   - `ask` (`127.0.0.1:9180`, only when on-demand TLS is used, see C7).
@@ -286,7 +291,8 @@ with sorted keys and sorted routes. See also `sample.adapted.json`.
 - Upgrade verification for Caddy:
   - the **live** `GET /config/` equals `current/caddy.json` (canonical);
   - probes: non-TLS hosts through `:80`, as today. TLS hosts through the published HTTPS port with
-    `curl -k --resolve <host>:<https>:127.0.0.1`. `-k` is needed because staging and
+    `curl -k --resolve <host>:<https>:<addr>`, where `<addr>` uses the same bind-address selection as
+    today's HTTP probe (`upgrade.go:416`), not a hardcoded `127.0.0.1`. `-k` is needed because staging and
     not-yet-issued certificates must still prove routing;
   - `CompareProbes` treats 301, 302, 307 and 308 on a TLS host as **no answer** (Astra P2,
     agy #9);
@@ -310,14 +316,23 @@ needs an absolute URL. The bridge:
   URL's host:port. Use a TLS transport for https, and keep the absolute URL's own path and query
   plus `host=`.
 - It uses `response_header_timeout: 2s`.
-- Caddy's permission module already allows only 200.
+- **Every non-200 becomes a denial (Astra v2 P1).** Caddy 2.11.9 accepts any 2xx
+  (`caddytls/ondemand.go`). So the `reverse_proxy` gets
+  `handle_response: [{match:{status_code:[200]}, routes:[{handle:[{handler:"static_response",status_code:200}]}]},
+  {routes:[{handle:[{handler:"static_response",status_code:403}]}]}]`.
+  A golden test covers it, and the E2E checks that a 204 from the endpoint denies.
 - One on-demand spec per Server (C4 refusal). This matches kamal in practice: only the catch-all
   route receives unknown hosts.
 
 ### Switching kinds
 
 **S1. Full policy is recorded in the Release.**
-- Every deploy, of either kind, records `ProxyRoutes map[string]proxy.RouteSpec` in the Release
+- **Persisted types live in a leaf package (Astra v2 P1: `proxy` imports `release`).** Use
+  `internal/proxy/spec`, which imports only stdlib and `internal/config`. It holds `spec.Route`
+  (Name, Targets, Options) and `spec.Options`, the json-tagged persisted form of `DeployOptions`.
+  `proxy.RouteSpec` is a type alias of `spec.Route`, and `proxy` has the conversions to and from
+  `DeployOptions`. `release` imports `spec`, never `proxy`.
+- Every deploy, of either kind, records `ProxyRoutes map[string]spec.Route` in the Release
   record (`internal/release/release.go`, json `proxy_routes,omitempty`). The key is the Service,
   and `Targets` is left empty.
 - Compose: `deploy` writes it. Swarm: the same, from `stackPlan`.
@@ -325,22 +340,35 @@ needs an absolute URL. The bridge:
 
 **S2. `yoho proxy switch --kind caddy|kamal-proxy [--dry-run] [--yes]`** (`internal/cli/proxy_switch.go`).
 For each Server:
-1. Read the live kind and the live routes (`List`). Refuse if the live kind already equals
-   `--kind`.
+1. **Fence (Astra v2 P1).** One exclusive-locked script:
+   - Create `<root>/proxy/switching`, holding the operation id, the time and the target kind.
+     Refuse if it already exists.
+   - Read the live kind and the live routes **inside the same script**, so the snapshot is taken
+     after the fence.
+   - Refuse if the live kind already equals `--kind`.
+   - From then on, every route mutation of **either** kind checks for the fence under its lock and
+     exits 78 (`ErrProxySwitching`). This covers the kamal shared wrapper, the Caddy CAS commit and
+     `proxy route rm`. The hint is "a Proxy switch is running on <server>; retry after it ends, or
+     run `yoho proxy switch --abort` if it crashed".
+   - So no route change can be lost between the snapshot and the end of verification or rollback.
+   - The fence is removed in step 9 on success **and** on rollback. `--abort` removes a stale fence
+     after showing its contents, and only when the live kind is consistent. `yoho doctor` reports a
+     fence older than 10 minutes.
 2. For each live route, find the owning App and Destination by route name
    (`deploy.routeOwner` logic) and read that App's **current** Release. Build the RouteSpec from
    `ProxyRoutes[svc]` plus the live targets.
-   - Missing data means refuse now, with nothing changed. List the Apps with the hint "run
-     `yoho deploy` once for each with this Yoho version, then switch again".
+   - Missing data means refuse now: remove the fence, with nothing else changed. List the Apps with
+     the hint "run `yoho deploy` once for each with this Yoho version, then switch again".
    - Ownership comes from the spec: `""` is the catch-all and `*` is literal (Astra P2, agy #7).
 3. Print the plan: routes, how many TLS hosts will request certificates, the Let's Encrypt limit
    of 50 per registered domain per week, and that HTTPS for those hosts fails until issuance.
-   `--dry-run` stops here. Without `--yes`, confirm in a terminal; with `--json` and no `--yes`,
-   refuse.
+   `--dry-run` stops here, with the fence removed. Without `--yes`, confirm in a terminal; with
+   `--json` and no `--yes`, refuse.
 4. Pull the new image. Take baseline probes through the old Proxy.
-5. Prepare the new kind's state from the specs. Never trust leftovers:
-   - for Caddy, commit a fresh generation (C2);
-   - for kamal, the old `yoho-proxy-config` volume may hold stale routes, which step 7 reconciles.
+5. Prepare the new kind's state **offline**, without C2. C2 needs a live Caddy (Astra v2 P1).
+   - For Caddy, write `gen/<next>` and point `current` at it directly. Under the fence there is no
+     other writer.
+   - For kamal, the old `yoho-proxy-config` volume may hold stale routes, which step 7 reconciles.
 6. **Switch script** (one locked script, exclusive):
    1. check the live kind again;
    2. rename `yoho-proxy` to `yoho-proxy-old` and stop it;
@@ -349,18 +377,16 @@ For each Server:
    - Swarm uses `SkipNetwork`, and the `pre-proxy-reboot` hook runs first.
    - The old container is **not** removed here.
 7. For kamal: replay each spec with `kamal-proxy deploy` (health-gated), then `kamal-proxy remove`
-   every listed route that is not in the specs. For Caddy: wait for the admin API, as in C6.
+   every listed route that is not in the specs. These calls bypass the fence check through an
+   internal `fenceOwner=<operation id>` argument. For Caddy: wait for the admin API, as in C6.
 8. Verify:
    - `List` against the specs, through one `NormalizeRoute` function that both drivers' `List`
      outputs and the specs pass through (agy #7). It fixes `State: "running"`, root `["/"]`,
      effective TLS, and the `*` versus `""` host;
    - then the probes against the baseline (C6 rules).
-9. On success: `docker rm -f yoho-proxy-old`, the `post-proxy-reboot` hook, and print. On
-   failure: remove the new container, rename the old one back, start it, reattach, and verify it
-   answers. Volumes of both kinds are always kept.
-- Lifecycle locking follows K3. Step 6 is a single script, and steps 7–8 hold no lock. Any kamal
-  route mutation during that time fails its kind check under the shared lock (exit 76), and the
-  Caddy CAS commits re-check the kind, so nothing interleaves silently.
+9. On success: `docker rm -f yoho-proxy-old`, the `post-proxy-reboot` hook, remove the fence, and
+   print. On failure: remove the new container, rename the old one back, start it, reattach,
+   verify that it answers, then remove the fence. Volumes of both kinds are always kept.
 
 ### Other packages
 
@@ -398,7 +424,7 @@ For each Server:
       RouteConflictHint string
   }
   func CapabilitiesOf(k Kind) Capabilities
-  var ErrHealthCheck, ErrProxyKindChanged, ErrProxyBusy, ErrOnDemandConflict error
+  var ErrHealthCheck, ErrProxyKindChanged, ErrProxyBusy, ErrProxySwitching, ErrOnDemandConflict error
   type ProxyKindDriftError struct{ Server string; Live, Want Kind }
   ```
   - Callers that pass a kamal target string today convert it with `strings.Split(target, ",")`.
@@ -569,3 +595,12 @@ agy round 1 (on the draft):
 - #20 Gate already refuses, runner wiring, Render-level refusals → **accepted**.
 - #21 CSV and case, wildcard with TLS, wildcard order → **accepted**, C4.
 - #22 sentinel, command name, route-name validation → **accepted**.
+
+Astra round 2 (on v2, same session), all **accepted**:
+- Tunnel-only `:80` listener → C4: the container always listens on `:80`.
+- Switch loses concurrent changes → S2 step 1: fence plus snapshot under the lock.
+- The switch cannot use C2 before Caddy is live → S2 step 5: offline stage.
+- Interrupted generation → C2 step 4: clean leftovers, fresh destination.
+- Any 2xx approves → C7: `handle_response` maps non-200 to 403.
+- Import cycle → S1: the `internal/proxy/spec` leaf package.
+- Bind address in the HTTPS probe → C6.
