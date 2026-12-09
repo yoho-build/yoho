@@ -23,6 +23,7 @@ import (
 	"github.com/yoho-build/yoho/internal/dash"
 	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
@@ -507,6 +508,9 @@ func (c *call) finishDeploy(ctx context.Context, s *Settings, r *composefile.Res
 		ServiceSecrets: svcSecrets, Registry: s.Registry, Proxy: s.Proxy, RetainReleases: s.RetainReleases, Out: out,
 		Scoped: c.scoped(nil),
 	}
+	if live, err := proxy.WithLiveKind(ctx, c.namedHost(s).Host, d.Proxy); err == nil {
+		d.Proxy = live
+	}
 	c.audit["operation_id"] = a.Rollout
 	rel, err := recordOperation(ctx, d, "deploy", func() (*release.Release, error) { return composeDeploy(ctx, d) })
 	if err != nil {
@@ -629,6 +633,13 @@ func (c *call) performer(client string) string {
 		p += " " + client
 	}
 	return p
+}
+
+func liveProxy(ctx context.Context, c *call, s *Settings) config.ProxyConfig {
+	if live, err := proxy.WithLiveKind(ctx, c.namedHost(s).Host, s.Proxy); err == nil {
+		return live
+	}
+	return s.Proxy
 }
 
 func (c *call) namedHost(s *Settings) plan.NamedHost {
@@ -857,7 +868,7 @@ func rollbackVerb(ctx context.Context, c *call) (any, error) {
 	c.clearStaleLock()
 	d := &plan.Deploy{
 		App: c.req.App, Destination: c.req.Destination, Performer: c.performer(a.Performer), OperationID: a.Rollout,
-		Servers: []plan.NamedHost{c.namedHost(s)}, Registry: s.Registry, Proxy: s.Proxy,
+		Servers: []plan.NamedHost{c.namedHost(s)}, Registry: s.Registry, Proxy: liveProxy(ctx, c, s),
 		RetainReleases: s.RetainReleases, Out: c.fw,
 		Scoped: c.scoped(func(compose []byte, rel *release.Release) error { return c.vetRollback(ctx, s, version, compose, rel) }),
 	}

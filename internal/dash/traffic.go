@@ -14,9 +14,10 @@ import (
 // ProxyRoute is a Proxy route of the App: the kamal-proxy service that
 // serves one proxied Service.
 type ProxyRoute struct {
-	Service string   // compose Service
-	Route   string   // kamal-proxy service name (deploy.RouteName)
-	Hosts   []string // configured hostnames; empty is the catch-all
+	Service      string
+	Route        string   // Proxy route name (deploy.RouteName)
+	Hosts        []string // configured hostnames; empty is the catch-all
+	PathPrefixes []string
 }
 
 // Traffic is the Proxy traffic of the App's routes on one Server, read from
@@ -40,6 +41,8 @@ type RouteTraffic struct {
 	Requests float64  `json:"requests_total"`
 	Errors   float64  `json:"errors_5xx_total"`
 	InFlight float64  `json:"in_flight"`
+	// Note explains a Caddy attribution limit (path splits, catch-all).
+	Note string `json:"note,omitempty"`
 	// Buckets is the latency histogram summed over status and method:
 	// cumulative counts of requests that took at most LE seconds.
 	Buckets []Bucket `json:"buckets"`
@@ -77,14 +80,26 @@ const (
 // request metrics of routes only (the App's routes), fetched from
 // 127.0.0.1 with curl or wget. Other Apps' routes never leave the Server.
 func MetricsScript(routes []string) string {
+	return MetricsScriptFor("", routes)
+}
+
+// MetricsScriptFor is MetricsScript for a Proxy kind. Caddy series have no
+// service label, so the scrape keeps every caddy_http_ line.
+func MetricsScriptFor(kind string, routes []string) string {
 	if len(routes) == 0 {
 		return ""
 	}
-	var grep strings.Builder
-	for _, r := range routes {
-		grep.WriteString(" -e " + remote.Quote(`service="`+r+`"`))
-	}
 	url := remote.Quote("http://127.0.0.1:" + strconv.Itoa(proxy.MetricsPort) + "/metrics")
+	filter := "grep '^kamal_proxy_http_'"
+	if kind == string(proxy.KindCaddy) {
+		filter = "grep '^caddy_http_'"
+	} else {
+		var grep strings.Builder
+		for _, r := range routes {
+			grep.WriteString(" -e " + remote.Quote(`service="`+r+`"`))
+		}
+		filter += " | grep -F" + grep.String()
+	}
 	return `echo ` + markMetrics + `
 yoho_metrics() {
   if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 ` + url + `
@@ -92,7 +107,7 @@ yoho_metrics() {
   else echo 'neither curl nor wget is installed on the Server' >&2; return 1; fi
 }
 if body=$(yoho_metrics 2>&1); then
-  printf '%s\n' "$body" | grep '^kamal_proxy_http_' | grep -F` + grep.String() + ` || :
+  printf '%s\n' "$body" | ` + filter + ` || :
 else
   printf 'error=%s\n' "$(printf '%s' "$body" | tr '\n' ' ' | cut -c1-200)"
 fi
@@ -225,9 +240,45 @@ func parseTraffic(lines []string, routes []ProxyRoute) *Traffic {
 	for i := range t.Routes {
 		byRoute[t.Routes[i].Route] = &t.Routes[i]
 	}
+	caddy := proxy.CapabilitiesOf(proxy.KindCaddy)
 	for _, s := range ParsePrometheus(strings.Join(body, "\n")) {
+		if math.IsNaN(s.Value) {
+			continue
+		}
+		if strings.HasPrefix(s.Name, "caddy_http_") {
+			if s.Labels["handler"] != "reverse_proxy" {
+				continue
+			}
+			name, note := attributeCaddy(routes, s.Labels["host"])
+			rt := byRoute[name]
+			if rt == nil {
+				continue
+			}
+			if note != "" && rt.Note == "" {
+				rt.Note = note
+			}
+			switch s.Name {
+			case caddy.MetricsRequests:
+				rt.Requests += s.Value
+				if strings.HasPrefix(s.Labels["code"], "5") {
+					rt.Errors += s.Value
+				}
+			case caddy.MetricsInFlight:
+				rt.InFlight += s.Value
+			case caddy.MetricsDuration:
+				le, err := parseValue(s.Labels["le"])
+				if err != nil {
+					continue
+				}
+				if buckets[rt.Route] == nil {
+					buckets[rt.Route] = map[float64]float64{}
+				}
+				buckets[rt.Route][le] += s.Value
+			}
+			continue
+		}
 		rt := byRoute[s.Labels["service"]]
-		if rt == nil || math.IsNaN(s.Value) {
+		if rt == nil {
 			continue
 		}
 		switch s.Name {
@@ -262,6 +313,83 @@ func parseTraffic(lines []string, routes []ProxyRoute) *Traffic {
 		}
 	}
 	return t
+}
+
+// attributeCaddy maps a request host onto one route. A host shared by path
+// routes counts on the root route. Wildcards match by suffix. Catch-all
+// routes take the rest and are marked approximate.
+func attributeCaddy(routes []ProxyRoute, host string) (route, note string) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	var exact []ProxyRoute
+	for _, r := range routes {
+		for _, h := range r.Hosts {
+			if strings.EqualFold(strings.TrimSpace(h), host) {
+				exact = append(exact, r)
+			}
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0].Route, ""
+	}
+	if len(exact) > 1 {
+		for _, r := range exact {
+			if routeRoot(r) {
+				return r.Route, "per-path split needs kamal-proxy"
+			}
+		}
+		return exact[0].Route, "per-path split needs kamal-proxy"
+	}
+	var wild []ProxyRoute
+	best := 0
+	for _, r := range routes {
+		for _, h := range r.Hosts {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if !strings.HasPrefix(h, "*.") {
+				continue
+			}
+			suffix := h[1:]
+			name := strings.TrimSuffix(host, suffix)
+			if name == host || name == "" || strings.Contains(name, ".") {
+				continue
+			}
+			switch {
+			case len(h) > best:
+				best = len(h)
+				wild = []ProxyRoute{r}
+			case len(h) == best:
+				wild = append(wild, r)
+			}
+		}
+	}
+	if len(wild) == 1 {
+		return wild[0].Route, ""
+	}
+	if len(wild) > 1 {
+		for _, r := range wild {
+			if routeRoot(r) {
+				return r.Route, "per-path split needs kamal-proxy"
+			}
+		}
+		return wild[0].Route, "per-path split needs kamal-proxy"
+	}
+	for _, r := range routes {
+		if len(r.Hosts) == 0 {
+			return r.Route, "approximate"
+		}
+	}
+	return "", ""
+}
+
+func routeRoot(r ProxyRoute) bool {
+	if len(r.PathPrefixes) == 0 {
+		return true
+	}
+	for _, p := range r.PathPrefixes {
+		if p == "/" || p == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Quantile estimates the q quantile (0..1) from cumulative buckets the way

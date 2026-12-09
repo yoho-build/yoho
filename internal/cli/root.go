@@ -163,6 +163,7 @@ func (g *globals) load(cmd *cobra.Command) (*app, error) {
 			"scoped access serves deploy, plan, rollback, releases, app ps/logs/stats, tui and ui; ask the operator for the rest",
 		})
 	}
+	a.warnExperimentalProxy()
 	return a, nil
 }
 
@@ -386,7 +387,7 @@ func newRoot(g *globals) *cobra.Command {
 		Short: "Deploy Docker Compose apps to your own servers with zero downtime",
 		Long: `Yoho deploys Docker Compose (or Swarm) apps to servers over SSH:
 builds images locally, ships them without a registry, switches traffic with
-kamal-proxy, keeps secrets in your password manager, and backs up volumes.`,
+the Proxy (kamal-proxy or Caddy), keeps secrets in your password manager, and backs up volumes.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

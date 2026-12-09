@@ -350,6 +350,11 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 		Secrets:       deploy.SecretAudit(d, svcSecrets, generated, key),
 		ComposeSHA256: deploy.SHA256Hex(c.YAML), Status: "failed",
 	}
+	routes, routeErr := deploy.ProxyRouteRecord(d)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	rel.ProxyRoutes = routes
 	for _, sp := range c.Plan.Services {
 		if sp.Image != "" {
 			rel.Images[sp.Name] = sp.Image
@@ -593,13 +598,17 @@ func (r *runner) bootProxy(ctx context.Context, d *plan.Deploy, version string) 
 	for _, s := range d.Servers {
 		recreate, allowDown := d.ShouldForceProxy(s.Name)
 		expectedImage := d.ApprovedProxyImage(s.Name)
+		wantKind := proxy.KindOf(d.Proxy)
 		if recreate && (!allowDown || expectedImage != "") {
-			// Enforce downgrade/source-image approval before removeStaleBridge
+			// Enforce kind/downgrade/source-image approval before removeStaleBridge
 			// deletes the existing Proxy container, and revalidate
 			// expectedImage under the Server-wide Proxy lock.
 			st, err := proxy.Status(ctx, s.Host, d.Proxy)
 			if err != nil {
 				return fmt.Errorf("inspect proxy on %s: %w", s.Name, err)
+			}
+			if st.Exists && st.Kind != "" && st.WantKind != "" && st.Kind != st.WantKind {
+				return &proxy.ProxyKindDriftError{Server: s.Name, Live: st.Kind, Want: st.WantKind}
 			}
 			if expectedImage != "" && st.Exists && st.Image != expectedImage {
 				return fmt.Errorf("%s runs %s, changed since approved %s; rerun to revalidate", s.Name, proxy.VersionLabel(st.Image), proxy.VersionLabel(expectedImage))
@@ -627,7 +636,7 @@ func (r *runner) bootProxy(ctx context.Context, d *plan.Deploy, version string) 
 					return err
 				}
 			}
-			if err := r.removeStaleBridge(ctx, s, recreate, allowDown, expectedImage); err != nil {
+			if err := r.removeStaleBridge(ctx, s, wantKind, recreate, allowDown, expectedImage); err != nil {
 				return err
 			}
 			// removeStaleBridge already deleted the old Proxy; boot with
@@ -645,7 +654,7 @@ func (r *runner) bootProxy(ctx context.Context, d *plan.Deploy, version string) 
 			}
 			continue
 		}
-		if err := r.removeStaleBridge(ctx, s, recreate, allowDown, expectedImage); err != nil {
+		if err := r.removeStaleBridge(ctx, s, wantKind, recreate, allowDown, expectedImage); err != nil {
 			return err
 		}
 		// Never let the proxy create `yoho` here: on a worker that would be a
@@ -718,6 +727,7 @@ case "$s" in
   *"|local") ;;
   *) exit 0 ;;
 esac
+netid=${net%%|*}
 names=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' ` + proxy.Network + `)
 others=""
 proxy_attached=""
@@ -758,30 +768,38 @@ echo "$s"; exit 5`
 // removeStaleBridge removes a node-local, non-overlay `yoho` network (left by
 // the compose runtime, or created by an older Yoho on a worker), which would
 // shadow the cluster overlay and reject Swarm tasks. Only the Proxy may be
-// attached; removing an attached Proxy requires forceProxy (--force) so normal
-// deploys never drop the shared Proxy. Other containers need the manual migration.
-func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost, forceProxy, allowDowngrade bool, expectedImage string) error {
-	proxyAction := `if [ -n "$proxy_attached" ]; then echo "$s"; exit 4; fi`
+// attached; removing an attached Proxy requires forceProxy (--force) and a
+// matching Proxy kind so normal deploys never drop the shared Proxy or cross
+// Proxy kinds. Other containers need the manual migration.
+func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost, want proxy.Kind, forceProxy, allowDowngrade bool, expectedImage string) error {
+	proxyAction := `if [ -n "$proxy_attached" ]; then echo "$net"; exit 4; fi`
 	if forceProxy {
 		revalidate := ""
 		if !allowDowngrade || expectedImage != "" {
-			revalidate = `cur_img=$(docker container inspect -f '{{.Config.Image}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+			revalidate = `  cur_img=$(docker container inspect -f '{{.Config.Image}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
   if [ "$cur_img" != ` + remote.Quote(expectedImage) + ` ]; then
     echo "proxy image changed while waiting for lock ($cur_img); rerun to revalidate" >&2
     exit 5
   fi
-  `
+`
 		}
 		proxyAction = `if [ -n "$proxy_attached" ]; then
-  ` + revalidate + `docker rm -f ` + proxy.ContainerName + ` >/dev/null
+  id=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)
+  k=$(docker container inspect -f '{{index .Config.Labels "yoho.proxy.kind"}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  if [ -z "$k" ]; then k=kamal-proxy; fi
+  if [ "$k" != ` + remote.Quote(string(want)) + ` ]; then echo "proxy kind drift: live=$k want=` + string(want) + `" >&2; exit 6; fi
+` + revalidate + `  cur=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)
+  if [ "$cur" != "$id" ]; then echo 'proxy container changed; left it alone' >&2; exit 5; fi
+  docker rm -f "$id" >/dev/null
 fi`
 	}
 	script := "set -eu\n" +
-		proxy.LockScript() + `s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
-case "$s" in
+		proxy.LockScript() + `net=$(docker network inspect -f '{{.ID}}|{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
+case "$net" in
   *"|local") ;;
   *) exit 0 ;;
 esac
+netid=${net%%|*}
 names=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' ` + proxy.Network + `)
 others=""
 proxy_attached=""
@@ -792,13 +810,31 @@ if [ -z "$proxy_attached" ]; then
   p_nets=$(docker container inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
   case " $p_nets " in *" ` + proxy.Network + ` "*) proxy_attached=1 ;; esac
 fi
-if [ -n "$others" ]; then echo "$s:$others"; exit 3; fi
+if [ -n "$others" ]; then echo "$net:$others"; exit 3; fi
+again=$(docker network inspect -f '{{.ID}}|{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
+if [ "$again" != "$net" ] || [ -z "$netid" ]; then echo 'docker network changed; left it alone' >&2; exit 5; fi
 ` + proxyAction + `
-docker network rm ` + proxy.Network + ` >/dev/null
-echo "$s"`
+now=$(docker network inspect -f '{{.ID}}' ` + proxy.Network + ` 2>/dev/null || true)
+if [ "$now" != "$netid" ]; then echo 'docker network changed; left it alone' >&2; exit 5; fi
+docker network rm "$netid" >/dev/null
+echo "$net"`
 	out, err := s.Host.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
 		var ee *remote.ExitError
+		if errors.As(err, &ee) && ee.Code == 78 {
+			return fmt.Errorf("%w: a Proxy switch is running on %s", proxy.ErrProxySwitching, s.Name)
+		}
+		if errors.As(err, &ee) && ee.Code == 6 {
+			live := proxy.KindKamal
+			if i := strings.Index(ee.Stderr, "live="); i >= 0 {
+				rest := ee.Stderr[i+len("live="):]
+				rest, _, _ = strings.Cut(rest, " ")
+				if rest != "" {
+					live = proxy.Kind(rest)
+				}
+			}
+			return &proxy.ProxyKindDriftError{Server: s.Name, Live: live, Want: want}
+		}
 		if errors.As(err, &ee) && ee.Code == 3 {
 			return fmt.Errorf("%s has a node-local docker network %s (%s) that Swarm tasks cannot use, probably from the compose runtime; "+
 				"switching a Server to swarm needs downtime: remove the compose Apps' proxied containers and %s, run `docker network rm %s` on it, then deploy again (ADR 0007)",
@@ -1082,13 +1118,18 @@ func (r *runner) routes(ctx context.Context, d *plan.Deploy, p stackPlan, prev *
 		target += ":" + strconv.Itoa(sp.Proxy.Port)
 		route := deploy.RouteName(d.App, d.Destination, sp.Name)
 		r.logf("proxy route %s -> %s on %s", route, target, ui.Count(len(d.Servers), "Server", ""))
-		opts, err := proxy.ServiceDeployOptions(*sp.Proxy)
+		spec, err := proxy.SpecFor(route, *sp.Proxy)
 		if err != nil {
 			return fmt.Errorf("service %s: %w", sp.Name, err)
 		}
+		spec.Targets = []string{target}
 		for _, s := range d.Servers {
-			if err := proxy.Deploy(ctx, s.Host, route, target, opts); err != nil {
-				return fmt.Errorf("proxy route %s on %s: %w", route, s.Name, err)
+			if err := proxy.DeployRoute(ctx, s.Host, d.Proxy, spec); err != nil {
+				if warn, rest := proxy.NoteDrain(err); warn != "" {
+					r.logf("warning: %s", warn)
+				} else {
+					return fmt.Errorf("proxy route %s on %s: %w", route, s.Name, rest)
+				}
 			}
 		}
 	}
@@ -1114,7 +1155,7 @@ func (r *runner) removeRoutes(ctx context.Context, d *plan.Deploy, prev, p stack
 		route := deploy.RouteName(d.App, d.Destination, sp.Name)
 		r.logf("remove proxy route %s", route)
 		for _, s := range d.Servers {
-			if err := proxy.Remove(ctx, s.Host, route); err != nil {
+			if err := proxy.RemoveRoute(ctx, s.Host, route); err != nil {
 				return fmt.Errorf("remove proxy route %s on %s: %w", route, s.Name, err)
 			}
 		}

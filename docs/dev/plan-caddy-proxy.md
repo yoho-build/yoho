@@ -1,6 +1,7 @@
 # Plan: Caddy as a second Proxy kind (issue #117)
 
-Status: v2.1 is ready to implement (after the Astra v2 re-check). It has been reviewed by OAI Astra (gpt-6.2-astra, session
+Status: shipped as **experimental** (the Caddy Proxy kind and `yoho proxy switch` warn on use; see
+ADR 0024, Known risks). v2.1 was ready to implement (after the Astra v2 re-check). It has been reviewed by OAI Astra (gpt-6.2-astra, session
 `01a256ab-60d8-7271-ae2a-38babff9a2fd`) and agy (gemini-4-neon-xhigh). The review log at the end
 records what was accepted and what was rejected, with evidence. One PR.
 
@@ -162,12 +163,88 @@ current -> gen/<n>    relative symlink
   `current/caddy.json`. The canonical form is produced in Go, so the script returns both blobs.
   The script returns the raw live config and the `current` and `gen/<n+1>` files, and Go decides
   what to do.
-- If they are equal, do nothing.
-- If the live config equals `gen/<n+1>/caddy.json`, the commit was cut off between the reload and
-  the symlink. Finish the symlink.
-- Otherwise, reload `current/caddy.json` and print a warning.
-- Because Go decides, the `List` script does only a read. A needed repair runs as a commit-style
-  locked script.
+- The decision is split in two. `classifyCurrent` is pure, read-only and total. Its answer is
+  one of Ok, PromoteNext, Rerender, Reload, RefuseNewerKept or Unknown (with a reason), and
+  `Live`, the state proved to serve. No input that leaves the serving generation unproved maps
+  to Ok or to the stored state.
+  - Running Caddy: the admin API did not answer or returned no valid object → Unknown
+    (transient). `current` missing (gen -1) → Unknown. Live equals `current` → Ok (Unknown if
+    `state.json` is unreadable). Live equals N+1 → PromoteNext (Unknown if N+1's `state.json`
+    is unreadable). `current/caddy.json` invalid and live equals the render of `current`'s
+    `state.json` → Rerender. Live equals a retained older generation → Reload. Anything else,
+    including a live config that matches no generation → Unknown.
+  - Stopped Caddy (no live config; it loads `current` on start): `current` missing → Unknown.
+    Any newer `gen/<n>`, partial or complete → RefuseNewerKept, unless it is the only one,
+    N+1, complete, and `gen/.pending` proves a locked commit staged it → PromoteNext (roll
+    forward, as the commit path does). Otherwise a valid `current` → Ok, an invalid one →
+    Rerender.
+  - Running Caddy with an invalid `current` whose live config matches a retained older
+    generation → Rerender, with that older generation's state as the proved live one.
+  - The snapshot is atomic per generation: the script resolves `current` once (readlink to
+    `n`) and reads every file from `gen/<n>/`; writers compare-and-swap on that `n`. Every
+    `gen/<n>` entry is listed, partial or complete, with `ls` whose exit status is kept (no
+    pipeline); a listing error is Unknown.
+- Readers and writers are serialized structurally, not per window. Every snapshot or candidate
+  read (`List`, dry runs, preflights, `repairCurrent`, the commit path) holds `flock -s` on
+  `proxy.flock` for its whole read, waiting at most `readLockWait` (15s); a timeout prints
+  `lock=busy` and is a transient Unknown (`ErrProxyBusy`). Readers never wait on the switch
+  fence; they report it. Writers keep the exclusive lock. The read script hashes its own output
+  on the Server (`digest=<sha256>`), and every writer's first step under the exclusive lock runs
+  the same read body again and compares the hash (`snapshotCAS`, exit 75 on any change). The
+  classifier is a pure function of those bytes, so an equal hash is the same classification under
+  the lock: every decision made before the lock is advisory, and a stale one is re-read and
+  re-decided. The hash is taken on the Server because the transport trims output.
+- Generation numbers are never reused. `gen/.next` is a high-water mark written under the
+  exclusive lock by every writer that allocates (commit, settings install, offline rerender, the
+  boot `genInstall` step, the first install). A new generation takes `max(current+1, every
+  gen+1, .next)`; a rollback deletes its directory but never lowers `.next`. The boot `run.sh`
+  refuses when `.next` moved past its planned number.
+- Boot is one critical section under the exclusive lock. Go repairs the generation until it
+  classifies Ok (separate locked transactions; the classifier cannot run in shell). The boot's
+  own locked section then opens with the snapshot CAS against that Ok snapshot, so it is
+  equivalent to classifying under the lock, and any writer in between sends the boot back to
+  the repair. The section runs to the end without releasing the lock: the keep path is one
+  script (CAS, settings generation, `docker start` when stopped, readiness on `current`'s
+  marker, a final `curl /id/<marker>`), and the recreate path is the journaled `run.sh` whose
+  `check` step is the CAS and whose `verify` step checks the marker. A stopped container is
+  never proof of what serves; the check runs after the start.
+- Everything numbered is written from the CAS-checked snapshot. Go allocates the number
+  (`allocGen`: above current, every `gen/<n>` and `gen/.next`) and writes `state.json` with it;
+  the locked script refuses with a conflict when its own allocation differs, and Go retries.
+  That is the simpler of the two options (no placeholder rewriting in shell). The marker is a
+  hash of the rendered config, which has no generation number in it. The first install does
+  the same: Go reads `gen/.next` and the script refuses another number.
+- A running Caddy may serve any newer complete generation, not only the newest: a later writer
+  can leave a partial one above it. The classifier promotes the newest newer generation whose
+  config is live (`classification.Target`); a partial generation never matches.
+- Boot repairs generations before any container decision, whether or not the container exists.
+  An absent container is classified like a stopped one, so a `.pending`-proved N+1 is rolled
+  forward and a partial or unproved newer generation refuses; boot never starts from N and
+  never deletes N+1. An interrupted first install leaves only `gen/<10 digits>.tmp` staging
+  directories; the first install removes those, under the lock, and does not count them as
+  generations.
+- `repairCurrent` applies the decision under the lock and re-checks there (current's generation
+  and the raw live config, or "still stopped" and the pending proof); a change in between is a
+  conflict and it classifies again, at most `caddyRetries` times. A transient Unknown is
+  classified again every `OpTiming.AdminPoll` for up to `OpTiming.AdminWait`. Any other
+  Unknown, RefuseNewerKept, or a transient Unknown that outlasts the wait fails closed with
+  nothing changed and the recovery hint (ADR 0024, "Caddy generation unknown"). A missing
+  `current` is first relinked under the lock, only to the generation proved by the live config,
+  by the target left in `current.tmp` (the non-atomic symlink fallback), or by being the only
+  generation, and never when any generation is newer than the proved one. An empty first
+  generation is installed only with no Proxy container and an empty `gen/`. Every mutating entry
+  point classifies before any early success return (`Upgrade`'s no-change path included).
+- Only confirmed, mutating actions repair: boot, upgrade (after its confirmation), the commit
+  path (every commit repairs to Ok first), a real switch after the prompt and every Server's
+  preflight, and the deploy steps that change routes (`proxy.RepairCurrent` before `List`).
+  `List`, dry runs, every preflight, `SourceSpecs` and `SwitchFinished` only classify. On
+  Unknown or RefuseNewerKept they return an error with the recovery hint, never an empty or a
+  stored route list. `List` returns only `Live`'s routes. `SwitchFinished` treats any pending
+  repair as not finished. A preflight reports a needed repair and a dry run prints it.
+  `Status` reports container facts only and makes no claim about routes.
+- `TestEveryCallerOverEveryClassifierInput` runs every caller over every input (current valid,
+  empty, malformed, missing, gen -1; live matches current, N+1, neither, admin down; running or
+  stopped; newer generation or not) on a recording fake Server.
 - A **stopped** container makes `List` return an error, which `Upgrade` treats as "blind". An
   **absent** container makes `List` return nil, as kamal does today (`proxy.go:380-383`).
 
@@ -198,7 +275,7 @@ with sorted keys and sorted routes. See also `sample.adapted.json`.
   - `automatic_https.disable_redirects: true`;
   - `logs: {}` on `http` and `https`, so access logs are on (agy #17);
   - `logging.logs.default` writes JSON to stdout.
-- **Trust.** The `http` server has `trusted_proxies: {source: static, ranges: [private_ranges]}`.
+- **Trust.** The `http` server has `trusted_proxies: {source: static, ranges: [192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, 127.0.0.1/8, fd00::/8, ::1]}`. The JSON provisioner does not accept the Caddyfile token `private_ranges`.
   `X-Forwarded-Proto`, `X-Forwarded-For` and `X-Forwarded-Host` from cloudflared and private LBs
   pass through, as kamal-proxy forwards them on non-TLS routes. This avoids the HTTPS
   redirect-loop and CSRF failures behind a Tunnel (agy #5). The `https` server trusts no one.
@@ -267,18 +344,48 @@ with sorted keys and sorted routes. See also `sample.adapted.json`.
   containers goes on as in kamal's drain timeout.
 
 **C6. Boot and upgrade.**
-- `BootWith` for Caddy:
-  1. Under the lock (one script), check the kind (K5), make sure `gen/` exists, and write an
-     initial empty generation if `current` is missing.
-  2. If the `settings` in `ProxyConfig` differ from `current/state.json.settings`, CAS-commit a
-     new generation with the new settings first. This re-renders, so turning on metrics or
-     changing ports takes effect (agy #10).
-  3. Rename-swap, as today.
-  4. **Then wait** up to 30s until `docker exec yoho-proxy curl -fsS localhost:2019/config/`
-     succeeds and its canonical form equals `current/caddy.json`.
-  5. Only then `docker rm -f yoho-proxy-old`. If it fails, remove the new container, rename the
-     old one back, start it, and return the error (agy #9).
-  - The kamal path keeps today's order, so its behavior does not change.
+- `BootWith` creating or recreating the Proxy, of either kind, is a journaled operation (the S2
+  engine, `internal/proxy/journal.go`; shared runner in `internal/proxy/boot_op.go`), fence id
+  `boot-<hex>`, directory `<root>/proxy/caddy/boot/<hex>/`:
+  1. A leftover `boot-` fence is settled first (`recover.sh resume`); a switch fence refuses with
+     `ErrProxySwitching`. Settling never removes the crashed operation's directory. An empty initial generation is staged in `caddy/boot/init-<id>/` and
+     moved into `gen/` under the lock only when `current` is missing.
+  2. Go reads `current`, its `state.json` and the live container once. When the args label
+     matches and the settings are unchanged, the settings go through the normal CAS commit and the
+     container is kept: one script under the lock and the fence (exit 78) checks it is still the
+     container Go read (ID, args label, kind; otherwise Go looks again), starts it when stopped,
+     waits until it answers, and joins only the scoped networks it is missing, then verifies
+     membership. Otherwise Go renders the next generation from those bytes with the
+     new settings (agy #10) and uploads it, with the scripts, to the boot directory. Nothing is
+     written under `gen/` before the lock.
+  3. The pull and the `pre-proxy-reboot` Hook run once, outside the lock. Deploys may commit
+     during the Hook.
+  4. `run.sh` under the exclusive lock: `fence`, `check` (container ID, kind, args label,
+     `current` and the `state.json` sha must equal what Go read, and a running Caddy must serve
+     that generation's marker, since a deploy may have reloaded the next generation and died before
+     moving `current`. When the live generation cannot be identified (admin API silent, or no
+     marker) and a generation newer than `current` exists, the boot refuses with
+     `note=live-unknown` and keeps it; with no newer generation it goes ahead, which repairs a dead
+     Proxy. A mismatch records
+     `note=conflict`, ends `refused`, and Go re-reads and re-renders), `clear_old`, `stop_old`,
+     `rename_old`, `install` (CAS on the observed `current`, copy into `gen/<N+1>`, atomic symlink;
+     records the previous `current`), `run_new` (`--pull=never`), `networks`, `ready` (admin
+     `/id/<marker>` serves the installed generation, up to 30s), `verify` (network membership and
+     marker), `finalize` (remove `yoho-proxy-old`).
+  5. Any failure before `verify` is done undoes in reverse: remove our new container, restore
+     `current` to the recorded generation and delete only our generation (sha-checked), rename and
+     start the recorded container, check it is ready on the old marker.
+  6. Only the boot's own caller removes its directory, under the lock, and only when the operation
+     is finished (a terminal result, `exited=0`, and a fence that no longer names it). A refusal
+     before any mutation is finished, so its caller removes the directory and looks again.
+  - Boot never rewinds `current`: `install` refuses unless `current` is the generation Go read,
+    and rollback restores only the link it replaced.
+  - kamal-proxy uses the same operation without `install`: `fence`, `check` (container ID, no kind
+    label, args label, a leftover `-old` is kamal), `clear_old`, `stop_old`, `rename_old`,
+    `run_new`, `networks`, `ready` (`kamal-proxy list`), `verify`, `finalize`. A scoped network
+    that cannot be joined rolls back to the recorded kamal-proxy. A first boot has no `stop_old`,
+    `rename_old` or `finalize`; its rollback removes only its own container. Journaled boots need
+    `flock` and `setsid` on the Server, as `proxy switch` does.
 - The Caddy run args:
   - `--name yoho-proxy --network yoho --restart unless-stopped`
   - `--volume yoho-proxy-caddy-data:/data --volume yoho-proxy-caddy-config:/config`
@@ -338,55 +445,72 @@ needs an absolute URL. The bridge:
 - Compose: `deploy` writes it. Swarm: the same, from `stackPlan`.
 - Rollback writes the rolled-back Release's own value.
 
-**S2. `yoho proxy switch --kind caddy|kamal-proxy [--dry-run] [--yes]`** (`internal/cli/proxy_switch.go`).
-For each Server:
-1. **Fence (Astra v2 P1).** One exclusive-locked script:
-   - Create `<root>/proxy/switching`, holding the operation id, the time and the target kind.
-     Refuse if it already exists.
-   - Read the live kind and the live routes **inside the same script**, so the snapshot is taken
-     after the fence.
-   - Refuse if the live kind already equals `--kind`.
-   - From then on, every route mutation of **either** kind checks for the fence under its lock and
-     exits 78 (`ErrProxySwitching`). This covers the kamal shared wrapper, the Caddy CAS commit and
-     `proxy route rm`. The hint is "a Proxy switch is running on <server>; retry after it ends, or
-     run `yoho proxy switch --abort` if it crashed".
-   - So no route change can be lost between the snapshot and the end of verification or rollback.
-   - The fence is removed in step 9 on success **and** on rollback. `--abort` removes a stale fence
-     after showing its contents, and only when the live kind is consistent. `yoho doctor` reports a
-     fence older than 10 minutes.
-2. For each live route, find the owning App and Destination by route name
-   (`deploy.routeOwner` logic) and read that App's **current** Release. Build the RouteSpec from
-   `ProxyRoutes[svc]` plus the live targets.
-   - Missing data means refuse now: remove the fence, with nothing else changed. List the Apps with
-     the hint "run `yoho deploy` once for each with this Yoho version, then switch again".
-   - Ownership comes from the spec: `""` is the catch-all and `*` is literal (Astra P2, agy #7).
-3. Print the plan: routes, how many TLS hosts will request certificates, the Let's Encrypt limit
-   of 50 per registered domain per week, and that HTTPS for those hosts fails until issuance.
-   `--dry-run` stops here, with the fence removed. Without `--yes`, confirm in a terminal; with
-   `--json` and no `--yes`, refuse.
-4. Pull the new image. Take baseline probes through the old Proxy.
-5. Prepare the new kind's state **offline**, without C2. C2 needs a live Caddy (Astra v2 P1).
-   - For Caddy, write `gen/<next>` and point `current` at it directly. Under the fence there is no
-     other writer.
-   - For kamal, the old `yoho-proxy-config` volume may hold stale routes, which step 7 reconciles.
-6. **Switch script** (one locked script, exclusive):
-   1. check the live kind again;
-   2. rename `yoho-proxy` to `yoho-proxy-old` and stop it;
-   3. `docker run` the new kind;
-   4. reattach the scoped networks (`reattachScript`, `proxy.go:241-243`).
-   - Swarm uses `SkipNetwork`, and the `pre-proxy-reboot` hook runs first.
-   - The old container is **not** removed here.
-7. For kamal: replay each spec with `kamal-proxy deploy` (health-gated), then `kamal-proxy remove`
-   every listed route that is not in the specs. These calls bypass the fence check through an
-   internal `fenceOwner=<operation id>` argument. For Caddy: wait for the admin API, as in C6.
-8. Verify:
-   - `List` against the specs, through one `NormalizeRoute` function that both drivers' `List`
-     outputs and the specs pass through (agy #7). It fixes `State: "running"`, root `["/"]`,
-     effective TLS, and the `*` versus `""` host;
-   - then the probes against the baseline (C6 rules).
-9. On success: `docker rm -f yoho-proxy-old`, the `post-proxy-reboot` hook, remove the fence, and
-   print. On failure: remove the new container, rename the old one back, start it, reattach,
-   verify that it answers, then remove the fence. Volumes of both kinds are always kept.
+**S2. `yoho proxy switch --kind caddy|kamal-proxy [--dry-run] [--yes] [--resume] [--abort]`** (`internal/cli/proxy_switch.go`).
+`yoho proxy switch` reads the live Proxy's own state once. For kamal-proxy that is `kamal-proxy.state` in the `yoho-proxy-config` volume; for Caddy it is `current/state.json`. The same bytes are rendered and hashed. `run.sh` re-reads that file under the lock and refuses on any change. An unknown kamal-proxy state format is refused. No state file is moved. A switch to kamal reads the retained volume read-only (`docker run --entrypoint cat` on a read-only mount; absence is `test -e`), removes retained routes that are not in the replay or whose hosts or path prefixes differ, then replays. A remove of a name that is already absent is an explicit check, not `|| true`. A switch to Caddy does not touch the kamal volume, and neither does a rollback to Caddy. A TLS route with `tls_redirect` disabled is refused.
+
+Verification is the same for both kinds. The live route set must equal the replay set (Caddy: the admin config matches the staged generation; kamal-proxy: the sorted `list --json` names). Every route's backend is health-checked the way a deploy checks it: Caddy curls the target, on `health_port` when that is set; kamal-proxy's own `deploy` must succeed. A public listener probe runs only for a concrete hostname that is not an on-demand or catch-all route and that has no `health_port`. HTTP and HTTPS probes retry until `--verify-timeout` (default 120s, every 2s). That window is part of the CLI deadline.
+For each Server, Go reads the live state once (kind, container, routes, retained kamal state,
+Caddy `current`), prints the plan (routes, certificates to request, the Let's Encrypt limit of 50
+per registered domain per week; `--dry-run` stops here; without `--yes`, confirm in a terminal;
+with `--json` and no `--yes`, refuse), runs the `pre-proxy-reboot` Hook, uploads a bundle to
+`<root>/proxy/switch/<id>/` and starts it detached (`setsid nohup sh start.sh`, which runs
+`flock -w 120 <root>/proxy.flock sh run.sh`). Go only polls the journal.
+
+**Journal.** `run.sh` appends to `<dir>/journal`, one line per event:
+`step=<name> phase=begin [undo data]`, `step=<name> phase=done [data]`, `note=conflict|fence-held|drift`
+and one terminal `result=done|rolled_back|refused|needs_human [reason=...]`. `start.sh` appends
+`exited=<rc>` once `run.sh` and the recovery its trap ran have exited. `run.sh` exits 0 once the
+operation is settled (any terminal result, fence released) and non-zero otherwise. An operation is
+finished only with a terminal result, `exited=0` and a fence that no longer names it; anything
+else (for example a run killed after it wrote `done` but before it removed the fence) keeps the
+directory and `recover.sh`, and the caller asks for `yoho proxy switch --resume`. Every step is idempotent and records what its undo needs before it acts. Every wait
+(lock, readiness tries and interval, probe window and interval, journal poll, boot deadline) is an
+explicit `OpTiming` baked into the bundle; production uses `DefaultOpTiming`.
+
+**Steps, kamal-proxy to Caddy:** `fence` (create `<root>/proxy/switching` with the id, time, kinds
+and op; refuse with `note=fence-held` if it exists), `check` (the live kind, the sha of the source
+state, the retained state, the image, the observed Caddy `current`), `baseline` (probes through the
+old Proxy), `install` (the generation, through the commit primitive with CAS on `current`),
+`stop_old`, `rename_old`, `run_new` (labelled `yoho.proxy.switch=<id>`), `networks`, `ready`
+(admin `/id/<marker>`), `verify` (probes against the baseline, live config equals the generation,
+network membership), `finalize` (remove `yoho-proxy-old`, then the fence).
+
+**Steps, Caddy to kamal-proxy:** `fence`, `check`, `baseline`, `temp_run` (an unpublished
+`yoho-proxy-switch-<id>` on the kamal volume), `temp_networks`, `temp_ready`, `replay` (remove
+retained routes that the replay will not keep, then `kamal-proxy deploy` each spec, health-gated,
+bypassing the fence through `fenceOwner=<id>`), `temp_rm`, `stop_old`, `rename_old`, `run_new`,
+`networks`, `ready`, `verify` (the kamal state equals the replay, probes, compare), `finalize`.
+
+**Recovery.** An EXIT trap, `yoho proxy switch --resume` and `--abort` all run one `settle.sh`
+under the lock, after checking that the fence still names the operation. The first recovery records
+`direction=forward|backward` (forward once `result=done` or `finalize` appears anywhere in the
+journal) before it acts, and every later recovery follows that record, so a later `needs_human`
+or a stopped container never reverses it. A malformed `current/caddy.json` with a valid
+`state.json` is rendered again through the commit path (`reconcileRerender`), not reloaded; a
+next generation that matches live is promoted first. A terminal result whose fence
+is still held (run.sh died between the two) releases the fence only after the Proxy it left (the
+labelled replacement after `done`, the recorded one after `rolled_back`) is running and answering;
+otherwise `needs_human`. Once `finalize` began it
+only goes forward, because the recorded Proxy may be gone: `yoho-proxy` must carry this
+operation's label (otherwise `needs_human`, nothing changed), a stopped replacement is started and
+must answer, then the old container is removed if it is still there. Before `finalize` it goes
+forward only when `verify` is recorded done, `yoho-proxy` is running and carries this operation's
+label, and either `--resume` was asked or the recorded old Proxy is already gone. Otherwise it
+first confirms the recorded Proxy still exists (an undo never removes the only Proxy; when it is
+gone recovery stops with `needs_human` and deletes nothing), then undoes every begun step in reverse (remove the new and temp containers,
+restore `current`, rename and start the recorded container), then checks that the recorded
+container is `yoho-proxy`, running and answering, with no `-old` and no temp container. It writes
+`rolled_back` (or `refused` when nothing changed) and removes the fence last. A failed undo writes
+`needs_human` and keeps the fence. Running recovery again is a no-op. A fence that names another
+operation is never touched. Volumes of both kinds are always kept.
+
+Every route mutation of either kind checks the fence under its lock and exits 78
+(`ErrProxySwitching`): the kamal shared wrapper, the Caddy CAS commit and `proxy route rm`. The
+hint is "a Proxy switch is running on <server>; retry after it ends, or run
+`yoho proxy switch --abort` if it crashed". `yoho doctor` reports a fence older than 10 minutes.
+The source of truth is the Proxy's own state: kamal-proxy v0.10.4 persists the applied policy;
+options it does not store, such as `drain_timeout`, use the documented default. Ownership comes
+from the spec: `""` is the catch-all and `*` is literal (Astra P2, agy #7).
 
 ### Other packages
 
@@ -430,7 +554,7 @@ For each Server:
   - Callers that pass a kamal target string today convert it with `strings.Split(target, ",")`.
   - The kamal `DeployRoute` joins `Targets` with `,` and calls the existing `Deploy`, so the argv
     is identical.
-  - Route names are validated against `^[a-z0-9][a-z0-9_.-]*$`.
+  - Route names are validated against `^[A-Za-z0-9][A-Za-z0-9_.-]*$` (Compose service names may contain uppercase).
 - **`RouteConflictHint`** comes from the capabilities. Both kinds say `yoho proxy route rm <name>`
   (a new subcommand of `yoho proxy`, which dispatches by live kind). kamal's text may still mention
   the raw `docker exec` as an alternative.

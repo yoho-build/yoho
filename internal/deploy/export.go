@@ -2,8 +2,12 @@ package deploy
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
+	"github.com/yoho-build/yoho/internal/proxy/spec"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 )
@@ -45,6 +49,64 @@ func EnvFile(m map[string]string) []byte { return envFile(m) }
 // EscapeDollars rewrites `$` as `$$` in every YAML scalar so a second
 // interpolation (docker compose, docker stack deploy) keeps them literal.
 func EscapeDollars(src []byte) ([]byte, error) { return escapeDollars(src) }
+
+// ProxyRouteRecord is the Release's proxy_routes map: one spec per proxied
+// Service, without targets. Nil when the App has no Proxy routes.
+func ProxyRouteRecord(d *plan.Deploy) (map[string]spec.Route, error) {
+	if d == nil {
+		return nil, nil
+	}
+	out := map[string]spec.Route{}
+	for _, name := range sortedKeys(d.Ext) {
+		ext := d.Ext[name]
+		if ext.Proxy == nil {
+			continue
+		}
+		rt, err := proxy.SpecFor(RouteName(d.App, d.Destination, name), *ext.Proxy)
+		if err != nil {
+			return nil, err
+		}
+		rt.Targets = nil
+		out[name] = rt
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// LookupRouteSpec finds name in a current Release's proxy_routes. name is
+// the Proxy route (app-destination-service). Missing data names the Apps
+// that need one deploy with this Yoho version.
+func LookupRouteSpec(ctx context.Context, h remote.Host, name string) (proxy.RouteSpec, error) {
+	script := "set -eu\nroot=" + remote.Quote(release.Root+"/apps") + "\n" +
+		"[ -d \"$root\" ] || exit 0\n" +
+		"find \"$root\" -mindepth 2 -maxdepth 2 -type d -print | while read -r d; do\n" +
+		"  if [ -L \"$d/current\" ] || [ -d \"$d/current\" ]; then printf '%s\\n' \"$d/current/release.json\"; fi\n" +
+		"done\n"
+	out, err := h.Output(ctx, remote.Cmd{Script: script})
+	if err != nil {
+		return proxy.RouteSpec{}, err
+	}
+	var missed []string
+	for _, p := range lines(out) {
+		rel, rerr := readRelease(ctx, h, p)
+		if rerr != nil || rel == nil {
+			continue
+		}
+		for svc, rt := range rel.ProxyRoutes {
+			if RouteName(rel.App, rel.Destination, svc) == name {
+				rt.Name = name
+				return rt, nil
+			}
+		}
+		missed = append(missed, rel.App+"/"+rel.Destination)
+	}
+	if len(missed) == 0 {
+		return proxy.RouteSpec{}, fmt.Errorf("no current Release records proxy_routes for %s", name)
+	}
+	return proxy.RouteSpec{}, fmt.Errorf("%s has no proxy_routes in %s", name, strings.Join(missed, ", "))
+}
 
 // ReadRelease reads a release.json.
 func ReadRelease(ctx context.Context, h remote.Host, p string) (*release.Release, error) {

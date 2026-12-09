@@ -47,8 +47,11 @@ The machine that builds an App's images: the local machine, a dedicated build Se
 _Avoid_: Build host, runner
 
 **Proxy**:
-The single kamal-proxy on a Server that routes requests by hostname to Services and switches them over without downtime.
+The single kamal-proxy (default) or Caddy on a Server that routes requests by hostname to Services and switches them over without downtime.
 _Avoid_: Ingress, load balancer, gateway
+
+**Proxy state**:
+The applied routes of the Server's Proxy. kamal-proxy stores them in `kamal-proxy.state` inside the `yoho-proxy-config` volume. Caddy stores them in `<root>/proxy/caddy/current/state.json`. A kind switch reads that file; it does not keep a second copy.
 
 **Hook**:
 A user script run at a named point of a command, aborting the command on failure.
