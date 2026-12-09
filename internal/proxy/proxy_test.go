@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -14,20 +15,60 @@ import (
 	"github.com/yoho-build/yoho/internal/remote"
 )
 
+// fakeHost records scripts. A launched journaled operation (start.sh) is
+// emulated as one that ran to done: its run.sh joins the recorded scripts.
 type fakeHost struct {
 	scripts   []string
 	output    func(script string) string
 	logDriver *string
 	logErr    error
+	files     map[string][]byte
 }
+
+var launchRE = regexp.MustCompile(`sh '([^']+)/start\.sh'`)
 
 func (f *fakeHost) Name() string { return "s1" }
 func (f *fakeHost) Run(_ context.Context, c remote.Cmd) error {
 	f.scripts = append(f.scripts, c.Script)
+	if m := launchRE.FindStringSubmatch(c.Script); m != nil && strings.Contains(c.Script, "setsid") {
+		f.scripts = append(f.scripts, string(f.files[m[1]+"/run.sh"]))
+		f.files[m[1]+"/journal"] = []byte("result=done\nexited=0\n")
+	}
 	return nil
 }
+
+// opFile returns the named file of the last uploaded operation.
+func (f *fakeHost) opFile(t *testing.T, name string) string {
+	t.Helper()
+	var last string
+	for path := range f.files {
+		if strings.HasSuffix(path, "/"+name) && path > last {
+			last = path
+		}
+	}
+	if last == "" {
+		t.Fatalf("no operation uploaded %s", name)
+	}
+	return string(f.files[last])
+}
+
+// lastWith is the last recorded script containing s.
+func lastWith(t *testing.T, scripts []string, s string) string {
+	t.Helper()
+	for i := len(scripts) - 1; i >= 0; i-- {
+		if strings.Contains(scripts[i], s) {
+			return scripts[i]
+		}
+	}
+	t.Fatalf("no script contains %q", s)
+	return ""
+}
+
 func (f *fakeHost) Output(_ context.Context, c remote.Cmd) (string, error) {
 	f.scripts = append(f.scripts, c.Script)
+	if strings.Contains(c.Script, "command -v flock") {
+		return "ok\n", nil
+	}
 	if strings.Contains(c.Script, "{{.LoggingDriver}}") {
 		if f.logErr != nil {
 			return "", f.logErr
@@ -42,8 +83,17 @@ func (f *fakeHost) Output(_ context.Context, c remote.Cmd) (string, error) {
 	}
 	return "", nil
 }
-func (f *fakeHost) WriteFile(context.Context, string, []byte, os.FileMode, bool) error { return nil }
-func (f *fakeHost) ReadFile(context.Context, string, bool) ([]byte, error) {
+func (f *fakeHost) WriteFile(_ context.Context, path string, body []byte, _ os.FileMode, _ bool) error {
+	if f.files == nil {
+		f.files = map[string][]byte{}
+	}
+	f.files[path] = body
+	return nil
+}
+func (f *fakeHost) ReadFile(_ context.Context, path string, _ bool) ([]byte, error) {
+	if b, ok := f.files[path]; ok {
+		return b, nil
+	}
 	return nil, os.ErrNotExist
 }
 func (f *fakeHost) Close() error { return nil }
@@ -90,7 +140,7 @@ func TestBootCreatesWhenMissing(t *testing.T) {
 	if !strings.Contains(all, "docker network create yoho") {
 		t.Error("network not ensured")
 	}
-	if !strings.Contains(all, "docker run -d --label 'yoho.proxy.config=") || strings.Contains(out.String(), "recreating") {
+	if !strings.Contains(all, "docker run -d --pull=never --label 'yoho.proxy.config=") || strings.Contains(out.String(), "recreating") {
 		t.Errorf("unexpected boot script:\n%s", all)
 	}
 }
@@ -101,21 +151,27 @@ func TestBootIdempotentAndRecreate(t *testing.T) {
 	if err := Boot(context.Background(), h, config.ProxyConfig{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if all := strings.Join(h.scripts, "\n"); strings.Contains(all, "docker run") || strings.Contains(all, "docker start") {
+	if all := strings.Join(h.scripts, "\n"); strings.Contains(all, "docker run") || strings.Contains(all, "docker stop") {
 		t.Errorf("matching proxy should be left alone:\n%s", all)
+	}
+	// Keeping it is locked, honors the fence and checks it is the same one.
+	keep := lastWith(t, h.scripts, "yoho-proxy changed since it was read")
+	if !strings.Contains(keep, "flock -w 120 9") || !strings.Contains(keep, "exit 78") || !strings.Contains(keep, "kamal-proxy list") {
+		t.Errorf("keep is not locked, fenced and checked:\n%s", keep)
 	}
 
 	h = &fakeHost{output: func(string) string { return want + "|false" }}
 	_ = Boot(context.Background(), h, config.ProxyConfig{}, nil)
-	if all := strings.Join(h.scripts, "\n"); !strings.Contains(all, "docker start yoho-proxy") {
+	if all := strings.Join(h.scripts, "\n"); !strings.Contains(all, "docker start \"$cid\"") {
 		t.Errorf("stopped proxy should be started:\n%s", all)
 	}
 
 	h = &fakeHost{output: func(string) string { return "old|true" }}
 	var out bytes.Buffer
 	_ = Boot(context.Background(), h, config.ProxyConfig{}, &out)
-	if all := strings.Join(h.scripts, "\n"); !strings.Contains(all, "docker rename yoho-proxy yoho-proxy-old") || !strings.Contains(all, "docker run -d") || !strings.Contains(all, "docker rename yoho-proxy-old yoho-proxy") {
-		t.Errorf("changed proxy should be recreated:\n%s", all)
+	run, settle := h.opFile(t, "run.sh"), h.opFile(t, "settle.sh")
+	if !strings.Contains(run, "docker rename \"$old\" yoho-proxy-old") || !strings.Contains(run, "docker run -d") || !strings.Contains(settle, "docker rename \"$old\" yoho-proxy\n") {
+		t.Errorf("changed proxy should be recreated:\n%s\n%s", run, settle)
 	}
 	if !strings.Contains(out.String(), "downtime") {
 		t.Errorf("missing downtime warning: %q", out.String())
@@ -164,7 +220,7 @@ func TestBootLoggingDriverCompatibility(t *testing.T) {
 			if err := Boot(context.Background(), h, config.ProxyConfig{}, nil); err != nil {
 				t.Fatal(err)
 			}
-			script := h.scripts[len(h.scripts)-1]
+			script := lastWith(t, h.scripts, "docker run")
 			rotates := driver == "json-file" || driver == "local"
 			if strings.Contains(script, "'--log-opt' 'max-size=10m'") != rotates {
 				t.Fatalf("rotation options incompatible with %s:\n%s", driver, script)
@@ -266,8 +322,8 @@ func TestDeployArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "'docker' 'exec' 'yoho-proxy' 'kamal-proxy' 'deploy' 'shop-production-web' '--target' 'yoho-shop-production-web-2:3000' '--host' 'a.example.com' '--host' 'b.example.com' '--health-check-path' '/up' '--tls' '--deploy-timeout' '30s' '--drain-timeout' '10s'"
-	if h.scripts[0] != want {
-		t.Errorf("got  %s\nwant %s", h.scripts[0], want)
+	if !strings.Contains(h.scripts[0], want) || !strings.Contains(h.scripts[0], "flock -s -w 120 9") || !strings.Contains(h.scripts[0], "yoho.proxy.kind") {
+		t.Errorf("deploy script lost the argv or the shared lock:\n%s", h.scripts[0])
 	}
 	if err := Deploy(context.Background(), h, "x", "y:1", DeployOptions{TLS: true}); err == nil {
 		t.Error("tls without hosts should fail")
@@ -350,7 +406,9 @@ func TestBootWithSkipNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := strings.Join(h.scripts, "\n")
-	if strings.Contains(all, "docker network") {
+	// No network is created or listed; the plan names only yoho, which the
+	// container is started on, so nothing is connected either.
+	if strings.Contains(all, "docker network create") || strings.Contains(all, "docker network ls") {
 		t.Errorf("network must be left alone:\n%s", all)
 	}
 	if !strings.Contains(all, "docker run -d") {
@@ -363,20 +421,26 @@ func TestBootRecreateRestoresOldProxyOnFailure(t *testing.T) {
 	if err := Boot(context.Background(), h, config.ProxyConfig{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	script := h.scripts[len(h.scripts)-1]
-	stop := strings.Index(script, "docker stop yoho-proxy")
-	ren := strings.Index(script, "docker rename yoho-proxy yoho-proxy-old")
-	run := strings.Index(script, "if docker run -d")
-	undo := strings.LastIndex(script, "docker rename yoho-proxy-old yoho-proxy")
-	start := strings.LastIndex(script, "docker start yoho-proxy")
-	if !(stop >= 0 && stop < ren && ren < run && run < undo && undo < start) {
-		t.Fatalf("bad recreate order:\n%s", script)
+	run, settle := h.opFile(t, "run.sh"), h.opFile(t, "settle.sh")
+	stop := strings.Index(run, "docker stop \"$old\"")
+	ren := strings.Index(run, "docker rename \"$old\" yoho-proxy-old")
+	start := strings.Index(run, "docker run -d")
+	rm := strings.Index(run, "docker rm -f \"$old\"")
+	verify := strings.Index(run, "begin verify")
+	if !(stop >= 0 && stop < ren && ren < start && start < verify && verify < rm) {
+		t.Fatalf("bad recreate order; the old proxy must stay until the new one is verified:\n%s", run)
 	}
-	if i := strings.Index(script, "docker rm -f yoho-proxy >"); i >= 0 && i < run {
-		t.Errorf("old proxy removed before the new one runs:\n%s", script)
+	// A failed run (trap) rolls back: the replacement goes, the recorded
+	// Proxy gets its name back and starts.
+	for _, want := range []string{"undo_run_new", "docker rename \"$old\" yoho-proxy\n", "docker start \"$old\"", "trap on_exit EXIT"} {
+		if !strings.Contains(settle+run, want) {
+			t.Errorf("no rollback (%s):\n%s", want, settle)
+		}
 	}
-	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
-		t.Errorf("sh -n: %v %s", err, out)
+	for _, s := range []string{run, settle} {
+		if out, err := exec.Command("sh", "-n", "-c", s).CombinedOutput(); err != nil {
+			t.Errorf("sh -n: %v %s", err, out)
+		}
 	}
 }
 
@@ -385,20 +449,18 @@ func TestBootRecreateIsLockedAndRechecked(t *testing.T) {
 	if err := Boot(context.Background(), h, config.ProxyConfig{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	script := h.scripts[len(h.scripts)-1]
-	want := configHash(runArgs(config.ProxyConfig{}))
-	lock := strings.Index(script, "flock -w 120 9")
-	restore := strings.Index(script, "docker rename yoho-proxy-old yoho-proxy")
-	recheck := strings.Index(script, "[ \"$cur\" = '"+want+"' ]")
-	rmOld := strings.Index(script, "docker rm -f yoho-proxy-old")
-	stop := strings.Index(script, "docker stop yoho-proxy")
-	if !(lock >= 0 && lock < restore && restore < recheck && recheck < rmOld && rmOld < stop) {
-		t.Fatalf("bad lock/recheck order:\n%s", script)
+	start, run := h.opFile(t, "start.sh"), h.opFile(t, "run.sh")
+	if !strings.Contains(start, "flock -w 120 ") {
+		t.Fatalf("the boot does not hold the proxy lock:\n%s", start)
 	}
-	if !strings.Contains(script, "trap 'rmdir \"$lockd\"' EXIT") || strings.Contains(script, "mv ") {
-		t.Errorf("mkdir fallback not released on exit or reclaims:\n%s", script)
+	fence := strings.Index(run, "begin fence")
+	recheck := strings.Index(run, "if [ \"$l\" != 'old' ]; then conflict")
+	clear := strings.Index(run, "begin clear_old")
+	stop := strings.Index(run, "docker stop")
+	if !(fence >= 0 && fence < recheck && recheck < clear && clear < stop) {
+		t.Fatalf("bad fence/recheck order:\n%s", run)
 	}
-	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+	if out, err := exec.Command("sh", "-n", "-c", run).CombinedOutput(); err != nil {
 		t.Errorf("sh -n: %v %s", err, out)
 	}
 }
@@ -539,8 +601,15 @@ func TestBootReattachesAppNetworks(t *testing.T) {
 	if err := Boot(context.Background(), h, config.ProxyConfig{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if all := strings.Join(h.scripts, "\n"); !strings.Contains(all, "docker network ls -q --filter label="+LabelAttach+"=1") {
-		t.Errorf("no reattach:\n%s", all)
+	all := strings.Join(h.scripts, "\n")
+	for _, want := range []string{
+		"docker network ls --filter label=" + LabelAttach + "=1",
+		"docker network connect \"$net\" " + ContainerName,
+		"proxy is not on network $net",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no verified reattach (%s):\n%s", want, all)
+		}
 	}
 }
 

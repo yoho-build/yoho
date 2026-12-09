@@ -126,9 +126,12 @@ func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 }
 
 func TestListFailsClosedLocalShell(t *testing.T) {
+	if isolated(t) {
+		return
+	}
 	// Every docker command is a disposable local shim: no real Docker/Server.
 	dir := t.TempDir()
-	shim := "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n'container ls')\n  case \"$PROXY_TEST_MODE\" in missing) exit 0;; daemon) echo 'daemon unavailable' >&2; exit 42;; *) printf 'yoho-proxy\\n';; esac;;\n'exec yoho-proxy')\n  case \"$PROXY_TEST_MODE\" in query) echo 'proxy stopped' >&2; exit 43;; empty) exit 0;; malformed) printf 'invalid\\n';; *) printf '{}\\n';; esac;;\n*) echo 'unexpected docker command' >&2; exit 99;;\nesac\n"
+	shim := "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n'container ls')\n  case \"$PROXY_TEST_MODE\" in missing) exit 0;; daemon) echo 'daemon unavailable' >&2; exit 42;; *) printf 'yoho-proxy\\n';; esac;;\n'container inspect')\n  case \"$4\" in\n    *Running*) printf 'true\\n';;\n    *) printf '\\n';;\n  esac;;\n'exec yoho-proxy')\n  case \"$PROXY_TEST_MODE\" in query) echo 'proxy stopped' >&2; exit 43;; empty) exit 0;; malformed) printf 'invalid\\n';; *) printf '{}\\n';; esac;;\n*) echo 'unexpected docker command' >&2; exit 99;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(shim), 0o700); err != nil {
 		t.Fatal(err)
 	}

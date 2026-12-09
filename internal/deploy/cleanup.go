@@ -21,6 +21,12 @@ import (
 // switched.
 func (r *runner) removeStaleRoutes(ctx context.Context, plans []servicePlan) {
 	r.logf("checking proxy routes")
+	// Routes are about to change: repair the Caddy generation explicitly
+	// first; List itself only reads.
+	if err := proxy.RepairCurrent(ctx, r.h); err != nil {
+		r.logf("warning: could not repair the proxy generation: %v", err)
+		return
+	}
 	routes, err := proxy.List(ctx, r.h)
 	if err != nil {
 		r.logf("warning: could not list proxy routes: %v", err)

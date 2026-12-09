@@ -10,7 +10,7 @@ Small decisions that don't warrant an ADR. ADRs live in `docs/adr/`.
 - One Server per Destination in v1. Roles later (see backlog).
 - Builders: local, dedicated build Server, or the Destination's Server.
 - Image transport: SSH layer push (unregistry-style) → `docker save | docker load` → registry.
-- Proxy: kamal-proxy, ports configurable, see ADR 0004.
+- Proxy: kamal-proxy by default, or Caddy when `proxy.kind` is `caddy` (ADR 0024). An absent `yoho.proxy.kind` label means kamal-proxy, so existing containers keep their config hash. The Caddy renderer emits flat terminal routes, not nested host subroutes, so a request that misses a path cannot fall out of a subroute into an empty 200.
 - Backups: ONCE contract (pre-backup hook or pause, post-restore). Targets: local, S3, B2, SFTP, rclone remotes (OneDrive, Google Drive). Archive formats incl. password-protected zip / 7z; password readable from a password manager.
 - Agent skill ships in v1: "Yoho is like Kamal", built-in env vars, hook names. Coolify and Kamal migration is an agent-skill guide (Coolify CLI or SSH), not a command.
 - Kamal-compatible hook names and secrets-file style, but under `.yoho/`.

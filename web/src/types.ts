@@ -35,6 +35,7 @@ export interface RouteTraffic {
   requests_total: number
   errors_5xx_total: number
   in_flight: number
+  note?: string
   buckets: Bucket[]
   interval_seconds?: number
   requests_per_min?: number

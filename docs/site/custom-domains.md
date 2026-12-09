@@ -92,6 +92,10 @@ kamal-proxy separates caches by ACME directory under `certs/` in the
 `yoho-proxy-config` volume, so staging certificates do not get served as
 production certificates. Keep that volume across deploys.
 
+## Caddy
+
+The App's allow endpoint is unchanged: `GET` with `?host=` and HTTP 200. Caddy asks with `?domain=` and treats any 2xx as success, so Yoho runs a bridge on `127.0.0.1:9180` inside the container (never published). It rewrites the query to `?host=`, sets the Host header, and answers 403 for every status other than 200. A Server has one on-demand route; a second allow target is refused.
+
 ## Limits
 
 Production defaults, checked on 2026-11-12 against

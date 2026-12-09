@@ -76,8 +76,9 @@ type runner struct {
 	// restart, when non-empty, limits cutover starts to these Services.
 	// removeOrphans and route cleanup still see every Service.
 	restart []string
-	// skip leaves unchanged image-only Services alone during a refresh.
-	skip map[string]bool
+	skip    map[string]bool
+	// proxy is the Destination's Proxy configuration, including kind.
+	proxy config.ProxyConfig
 }
 
 // redact masks secret values in s.
@@ -497,6 +498,12 @@ func (r *runner) existingRoutes(ctx context.Context, plans []servicePlan) (route
 	if !slices.ContainsFunc(plans, servicePlan.proxied) {
 		return nil, false
 	}
+	// Cutover changes routes: repair the Caddy generation explicitly first;
+	// List itself only reads.
+	if err := proxy.RepairCurrent(ctx, r.h); err != nil {
+		r.logf("warning: could not repair the Proxy generation, so every route switches after all Services are ready: %v", err)
+		return nil, false
+	}
 	list, err := proxy.List(ctx, r.h)
 	if err != nil {
 		r.logf("warning: could not list Proxy routes, so every route switches after all Services are ready: %v", err)
@@ -621,11 +628,18 @@ func (r *runner) switchProxied(ctx context.Context, stage *stagedProxy) error {
 	sp, old, targets := stage.plan, stage.old, stage.targets
 	route := RouteName(r.app, r.dest, sp.Name)
 	r.logf("switching proxy route %s to %s", route, strings.Join(targets, ","))
-	opts, err := proxy.ServiceDeployOptions(*sp.Proxy)
+	spec, err := proxy.SpecFor(route, *sp.Proxy)
 	if err != nil {
 		return fmt.Errorf("service %s: %w", sp.Name, err)
 	}
-	err = proxy.Deploy(ctx, r.h, route, strings.Join(targets, ","), opts)
+	spec.Targets = append([]string(nil), targets...)
+	err = proxy.DeployRoute(ctx, r.h, r.proxy, spec)
+	if warn, rest := proxy.NoteDrain(err); warn != "" {
+		r.logf("warning: %s", warn)
+		err = nil
+	} else {
+		err = rest
+	}
 	if err != nil {
 		return r.proxySwitchFailed(ctx, sp.Name, route, targets, err, func(err error) error {
 			err = r.failure(ctx, err, sp.Name, stage.fresh)

@@ -215,6 +215,18 @@ type moveTestHost struct {
 }
 
 func (h *moveTestHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
+	if strings.Contains(c.Script, "command -v flock") {
+		return "ok", nil
+	}
+	// A launched journaled Proxy operation runs to done: the responder sees
+	// its run.sh, and its journal says it finished.
+	if m := launchRE.FindStringSubmatch(c.Script); m != nil {
+		if _, e, ok := h.respond(remote.Cmd{Script: string(h.files[m[1]+"/run.sh"])}); ok && e != nil {
+			return "", e
+		}
+		h.files[m[1]+"/journal"] = []byte("result=done\nexited=0\n")
+		return "", nil
+	}
 	if out, e, ok := h.respond(c); ok {
 		return out, e
 	}

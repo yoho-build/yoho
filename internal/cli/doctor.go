@@ -1143,6 +1143,13 @@ func checkDoctorProxy(ctx context.Context, a *app, h plan.NamedHost, needsProxy 
 			Hint:     fmt.Sprintf("run `yoho proxy boot -d %s`", a.destName),
 		}}
 	}
+	if st.Kind != "" && st.WantKind != "" && st.Kind != st.WantKind {
+		return append(fenceFinding(ctx, h), doctorFinding{
+			Check: "proxy", Severity: severityError, Subject: h.Name,
+			Message: fmt.Sprintf("Proxy kind drift: running %s, configured %s", st.Kind, st.WantKind),
+			Hint:    fmt.Sprintf("run `yoho proxy switch --kind %s`", st.WantKind),
+		})
+	}
 	if st.Image == "" {
 		return []doctorFinding{{
 			Check:    "proxy",
@@ -1153,28 +1160,49 @@ func checkDoctorProxy(ctx context.Context, a *app, h plan.NamedHost, needsProxy 
 		}}
 	}
 	if st.Image == st.Want {
-		return []doctorFinding{{
+		return append(fenceFinding(ctx, h), doctorFinding{
 			Check:    "proxy",
 			Severity: severityInfo,
 			Subject:  h.Name,
 			Message:  fmt.Sprintf("Proxy running %s (up to date)", proxy.VersionLabel(st.Image)),
-		}}
+		})
 	}
 	if proxy.CompareImages(st.Image, st.Want) > 0 {
-		return []doctorFinding{{
+		return append(fenceFinding(ctx, h), doctorFinding{
 			Check:    "proxy",
 			Severity: severityInfo,
 			Subject:  h.Name,
 			Message:  fmt.Sprintf("Proxy running %s (newer than pinned %s)", proxy.VersionLabel(st.Image), want),
 			Hint:     "upgrade Yoho or set proxy.image in yoho.yml",
-		}}
+		})
 	}
-	return []doctorFinding{{
+	return append(fenceFinding(ctx, h), doctorFinding{
 		Check:    "proxy",
 		Severity: severityWarning,
 		Subject:  h.Name,
 		Message:  fmt.Sprintf("Proxy running %s; pinned version is %s", proxy.VersionLabel(st.Image), want),
 		Hint:     fmt.Sprintf("run `yoho proxy upgrade -d %s`", a.destName),
+	})
+}
+
+func fenceFinding(ctx context.Context, h plan.NamedHost) []doctorFinding {
+	body, err := h.Host.ReadFile(ctx, release.Root+"/proxy/switching", false)
+	if err != nil || len(body) == 0 {
+		return nil
+	}
+	var at time.Time
+	for _, line := range strings.Split(string(body), "\n") {
+		if rest, ok := strings.CutPrefix(line, "at="); ok {
+			at, _ = time.Parse(time.RFC3339, rest)
+		}
+	}
+	if at.IsZero() || time.Since(at) < 10*time.Minute {
+		return nil
+	}
+	return []doctorFinding{{
+		Check: "proxy", Severity: severityWarning, Subject: h.Name,
+		Message: "a Proxy switch fence is older than 10 minutes",
+		Hint:    "if no switch is running, `yoho proxy switch --abort`",
 	}}
 }
 

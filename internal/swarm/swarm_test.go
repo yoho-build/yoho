@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 )
@@ -569,11 +571,11 @@ func TestStaleBridgeRemoval(t *testing.T) {
 	var out bytes.Buffer
 	r := &runner{out: &out}
 	edge := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) { return "bridge|local\n", nil }}
-	if err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: edge}); err != nil {
+	if err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: edge}, proxy.KindKamal); err != nil {
 		t.Fatal(err)
 	}
 	all := edge.all()
-	for _, want := range []string{"docker rm -f yoho-proxy", "docker network rm yoho"} {
+	for _, want := range []string{"proxy.flock", "proxy.lock.d", "exit 78", "docker rm -f \"$id\"", "[ \"$again\" != \"$net\" ]", "docker network rm \"$netid\""} {
 		if !strings.Contains(all, want) {
 			t.Errorf("script missing %q:\n%s", want, all)
 		}
@@ -586,9 +588,44 @@ func TestStaleBridgeRemoval(t *testing.T) {
 	busy := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) {
 		return "bridge|local: web-1", &remote.ExitError{Code: 3}
 	}}
-	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: busy})
+	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: busy}, proxy.KindKamal)
 	if err == nil || !strings.Contains(err.Error(), "needs downtime") || !strings.Contains(err.Error(), "web-1") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestStaleBridgeHonorsSwitchFence(t *testing.T) {
+	r := &runner{out: io.Discard}
+	edge := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) {
+		return "", &remote.ExitError{Code: 78, Stderr: "a Proxy switch is running"}
+	}}
+	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: edge}, proxy.KindKamal)
+	if !errors.Is(err, proxy.ErrProxySwitching) {
+		t.Fatal(err)
+	}
+}
+
+func TestStaleBridgeLeavesAReplacedNetwork(t *testing.T) {
+	withRoot(t)
+	bin := t.TempDir()
+	logPath := filepath.Join(bin, "log")
+	docker := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LOG\"\nn=$(wc -l < \"$LOG\")\ncase \"$1 $2\" in\n  'network inspect')\n    if [ \"$n\" -gt 2 ]; then printf 'bbb|overlay|swarm\\n'; exit 0; fi\n    printf 'aaa|bridge|local\\n'\n    ;;\n  *) exit 0;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(docker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOG", logPath)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := &runner{out: io.Discard}
+	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: &remote.Local{}}, proxy.KindKamal)
+	if err == nil {
+		t.Fatal("removed a network whose id changed")
+	}
+	body, _ := os.ReadFile(logPath)
+	if strings.Contains(string(body), "network rm") {
+		t.Fatalf("removed the network:\n%s", body)
 	}
 }
 

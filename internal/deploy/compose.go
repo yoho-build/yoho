@@ -53,6 +53,7 @@ func newRunner(d *plan.Deploy, composeFile string) *runner {
 		cc:        composeCLI{project: release.ProjectName(d.App, d.Destination), dir: release.AppDir(d.App, d.Destination), file: composeFile},
 		restart:   d.Restart,
 		onService: d.OnService,
+		proxy:     d.Proxy,
 	}
 }
 
@@ -275,6 +276,11 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 		Secrets:       secretAudit(d, svcSecrets, generated, key),
 		ComposeSHA256: sha256Hex(composeYAML), Status: "failed", Cutover: d.Cutover, Refreshed: d.Refreshed,
 	}
+	routes, routeErr := ProxyRouteRecord(d)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	rel.ProxyRoutes = routes
 	for _, sp := range plans {
 		if sp.Image != "" {
 			rel.Images[sp.Name] = sp.Image

@@ -286,6 +286,11 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 		Secrets:       deploy.SecretAudit(d, svcSecrets, generated, key),
 		ComposeSHA256: deploy.SHA256Hex(c.YAML), Status: "failed",
 	}
+	routes, routeErr := deploy.ProxyRouteRecord(d)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	rel.ProxyRoutes = routes
 	for _, sp := range c.Plan.Services {
 		if sp.Image != "" {
 			rel.Images[sp.Name] = sp.Image
@@ -513,7 +518,7 @@ esac`
 		return fmt.Errorf("ensure overlay network %s: %w", proxy.Network, err)
 	}
 	for _, s := range d.Servers {
-		if err := r.removeStaleBridge(ctx, s); err != nil {
+		if err := r.removeStaleBridge(ctx, s, proxy.KindOf(d.Proxy)); err != nil {
 			return err
 		}
 		// Never let the proxy create `yoho` here: on a worker that would be a
@@ -530,26 +535,52 @@ esac`
 // shadow the cluster overlay and reject Swarm tasks. Only the Proxy may be
 // attached; it is removed too and recreated by the proxy boot (its routes
 // live in the state volume). Other containers need the manual migration.
-func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost) error {
-	script := `set -eu
-s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
-case "$s" in
+func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost, want proxy.Kind) error {
+	script := "set -eu\n" + proxy.LockScript() + `net=$(docker network inspect -f '{{.ID}}|{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
+case "$net" in
   *"|local") ;;
   *) exit 0 ;;
 esac
+netid=${net%%|*}
 names=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' ` + proxy.Network + `)
 others=""
 proxy_attached=""
 for n in $names; do
   if [ "$n" = ` + proxy.ContainerName + ` ]; then proxy_attached=1; else others="$others $n"; fi
 done
-if [ -n "$others" ]; then echo "$s:$others"; exit 3; fi
-if [ -n "$proxy_attached" ]; then docker rm -f ` + proxy.ContainerName + ` >/dev/null; fi
-docker network rm ` + proxy.Network + ` >/dev/null
-echo "$s"`
+if [ -n "$others" ]; then echo "$net:$others"; exit 3; fi
+again=$(docker network inspect -f '{{.ID}}|{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
+if [ "$again" != "$net" ] || [ -z "$netid" ]; then echo 'docker network changed; left it alone' >&2; exit 5; fi
+if [ -n "$proxy_attached" ]; then
+  id=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)
+  k=$(docker container inspect -f '{{index .Config.Labels "yoho.proxy.kind"}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  if [ -z "$k" ]; then k=kamal-proxy; fi
+  if [ "$k" != ` + remote.Quote(string(want)) + ` ]; then echo "proxy kind drift: live=$k want=` + string(want) + `" >&2; exit 4; fi
+  cur=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)
+  if [ "$cur" != "$id" ]; then echo 'proxy container changed; left it alone' >&2; exit 5; fi
+  docker rm -f "$id" >/dev/null
+fi
+now=$(docker network inspect -f '{{.ID}}' ` + proxy.Network + ` 2>/dev/null || true)
+if [ "$now" != "$netid" ]; then echo 'docker network changed; left it alone' >&2; exit 5; fi
+docker network rm "$netid" >/dev/null
+echo "$net"`
 	out, err := s.Host.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
 		var ee *remote.ExitError
+		if errors.As(err, &ee) && ee.Code == 78 {
+			return fmt.Errorf("%w: a Proxy switch is running on %s", proxy.ErrProxySwitching, s.Name)
+		}
+		if errors.As(err, &ee) && ee.Code == 4 {
+			live := proxy.KindKamal
+			if i := strings.Index(ee.Stderr, "live="); i >= 0 {
+				rest := ee.Stderr[i+len("live="):]
+				rest, _, _ = strings.Cut(rest, " ")
+				if rest != "" {
+					live = proxy.Kind(rest)
+				}
+			}
+			return &proxy.ProxyKindDriftError{Server: s.Name, Live: live, Want: want}
+		}
 		if errors.As(err, &ee) && ee.Code == 3 {
 			return fmt.Errorf("%s has a node-local docker network %s (%s) that Swarm tasks cannot use, probably from the compose runtime; "+
 				"switching a Server to swarm needs downtime: remove the compose Apps' proxied containers and %s, run `docker network rm %s` on it, then deploy again (ADR 0007)",
@@ -829,13 +860,18 @@ func (r *runner) routes(ctx context.Context, d *plan.Deploy, p stackPlan, prev *
 		target += ":" + strconv.Itoa(sp.Proxy.Port)
 		route := deploy.RouteName(d.App, d.Destination, sp.Name)
 		r.logf("proxy route %s -> %s on %s", route, target, ui.Count(len(d.Servers), "Server", ""))
-		opts, err := proxy.ServiceDeployOptions(*sp.Proxy)
+		spec, err := proxy.SpecFor(route, *sp.Proxy)
 		if err != nil {
 			return fmt.Errorf("service %s: %w", sp.Name, err)
 		}
+		spec.Targets = []string{target}
 		for _, s := range d.Servers {
-			if err := proxy.Deploy(ctx, s.Host, route, target, opts); err != nil {
-				return fmt.Errorf("proxy route %s on %s: %w", route, s.Name, err)
+			if err := proxy.DeployRoute(ctx, s.Host, d.Proxy, spec); err != nil {
+				if warn, rest := proxy.NoteDrain(err); warn != "" {
+					r.logf("warning: %s", warn)
+				} else {
+					return fmt.Errorf("proxy route %s on %s: %w", route, s.Name, rest)
+				}
 			}
 		}
 	}
@@ -861,7 +897,7 @@ func (r *runner) removeRoutes(ctx context.Context, d *plan.Deploy, prev, p stack
 		route := deploy.RouteName(d.App, d.Destination, sp.Name)
 		r.logf("remove proxy route %s", route)
 		for _, s := range d.Servers {
-			if err := proxy.Remove(ctx, s.Host, route); err != nil {
+			if err := proxy.RemoveRoute(ctx, s.Host, route); err != nil {
 				return fmt.Errorf("remove proxy route %s on %s: %w", route, s.Name, err)
 			}
 		}

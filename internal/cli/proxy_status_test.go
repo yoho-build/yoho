@@ -22,6 +22,7 @@ case "$1 $2" in
 "ps -q"*|"ps --filter"*) ;;
 "exec "*) echo "container yoho-proxy is not running" >&2; exit 1 ;;
 "container inspect") echo 'abc|false|basecamp/kamal-proxy:v0.10.2' ;;
+"container ls") echo 'cid|exited||abc' ;;
 *) case "$*" in *"ps -q"*) ;; *) echo "unexpected docker $*" >&2; exit 2 ;; esac ;;
 esac
 `

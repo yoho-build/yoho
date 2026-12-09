@@ -78,6 +78,9 @@ type upgradeHost struct {
 }
 
 func (u *upgradeHost) Run(ctx context.Context, c remote.Cmd) error {
+	if m := launchRE.FindStringSubmatch(c.Script); m != nil && strings.Contains(string(u.files[m[1]+"/run.sh"]), "docker stop") {
+		u.order = append(u.order, "stop")
+	}
 	switch {
 	case strings.Contains(c.Script, "docker stop"):
 		u.order = append(u.order, "stop")
@@ -89,16 +92,22 @@ func (u *upgradeHost) Run(ctx context.Context, c remote.Cmd) error {
 }
 
 func (u *upgradeHost) Output(_ context.Context, c remote.Cmd) (string, error) {
+	u.scripts = append(u.scripts, c.Script)
+	if strings.Contains(c.Script, "docker stop") {
+		u.order = append(u.order, "stop")
+	}
 	switch {
-	case strings.Contains(c.Script, "container inspect"):
-		return configHash(runArgs(config.ProxyConfig{Image: u.image})) + "|" + strconv.FormatBool(!u.stopped) + "|" + u.image, nil
-	case strings.Contains(c.Script, "LoggingDriver"):
-		return "json-file", nil
+	case strings.Contains(c.Script, "command -v flock"):
+		return "ok\n", nil
 	case strings.Contains(c.Script, "kamal-proxy list"):
 		if u.stopped && !u.swapped() {
 			return "", errors.New("container yoho-proxy is not running")
 		}
 		return u.listJSON(), nil
+	case strings.Contains(c.Script, "LoggingDriver"):
+		return "json-file", nil
+	case strings.Contains(c.Script, "container inspect"):
+		return configHash(runArgs(config.ProxyConfig{Image: u.image})) + "|" + strconv.FormatBool(!u.stopped) + "|" + u.image, nil
 	case strings.Contains(c.Script, "curl"):
 		return u.probe(), nil
 	}
@@ -219,7 +228,7 @@ func (n *noJSONHost) Run(ctx context.Context, c remote.Cmd) error {
 }
 
 func (n *noJSONHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
-	if !n.swapped && strings.Contains(c.Script, "kamal-proxy list") {
+	if !n.swapped && !n.upgradeHost.swapped() && strings.Contains(c.Script, "kamal-proxy list") {
 		return "", errors.New("Error: unknown flag: --json")
 	}
 	return n.upgradeHost.Output(ctx, c)

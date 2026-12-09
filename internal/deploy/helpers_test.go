@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +31,13 @@ type dockerHost struct {
 
 func (f *dockerHost) Name() string { return "s1" }
 
-func (f *dockerHost) isDocker(s string) bool { return strings.Contains(s, "docker") }
+// isDocker also claims the Proxy's lock and journaled-operation scripts:
+// they act on the Server's Proxy and must never run on this machine.
+func (f *dockerHost) isDocker(s string) bool {
+	return strings.Contains(s, "docker") || strings.Contains(s, "flock") || strings.Contains(s, "setsid")
+}
+
+var launchRE = regexp.MustCompile(`sh '([^']+)/start\.sh'`)
 
 func (f *dockerHost) Run(ctx context.Context, c remote.Cmd) error {
 	_, err := f.Output(ctx, c)
@@ -51,6 +58,25 @@ func (f *dockerHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
 	f.mu.Lock()
 	f.scripts = append(f.scripts, c.Script)
 	f.mu.Unlock()
+	if strings.Contains(c.Script, "command -v flock") {
+		return "ok", nil
+	}
+	// A launched journaled Proxy operation runs to done: its run.sh is
+	// recorded as a docker script and its journal says it finished.
+	if m := launchRE.FindStringSubmatch(c.Script); m != nil {
+		run, err := f.local.ReadFile(ctx, m[1]+"/run.sh", false)
+		if err != nil {
+			return "", err
+		}
+		f.mu.Lock()
+		f.scripts = append(f.scripts, string(run))
+		f.mu.Unlock()
+		return "", f.local.WriteFile(ctx, m[1]+"/journal", []byte("result=done\nexited=0\n"), 0o644, false)
+	}
+	if strings.Contains(c.Script, "digest=") {
+		// The shared-lock snapshot read: no Proxy container, no generation.
+		return absentSnapshot, nil
+	}
 	if f.respond != nil {
 		out, err := f.respond(c.Script)
 		if out != "" || err != nil || !strings.Contains(c.Script, "kamal-proxy list --json") {
@@ -62,6 +88,9 @@ func (f *dockerHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
 	}
 	return "", nil
 }
+
+const absentSnapshot = "status=absent\nkind=kamal-proxy\ntmp=\ngen=-1\nstate ABSENT\ncaddy ABSENT\nlive ERR\ngens ok\npending ABSENT\nhwm ABSENT\n.\n\ndigest=" +
+	"0000000000000000000000000000000000000000000000000000000000000000"
 
 func (f *dockerHost) WriteFile(ctx context.Context, p string, data []byte, mode os.FileMode, sudo bool) error {
 	return f.local.WriteFile(ctx, p, data, mode, sudo)

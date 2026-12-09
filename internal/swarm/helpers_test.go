@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -38,8 +39,16 @@ func (f *fakeHost) Run(ctx context.Context, c remote.Cmd) error {
 	return err
 }
 
+var launchRE = regexp.MustCompile(`sh '([^']+)/start\.sh'`)
+
+// isDocker also claims the Proxy's lock and journaled-operation scripts:
+// they act on the Server's Proxy and must never run on this machine.
+func isDocker(s string) bool {
+	return strings.Contains(s, "docker") || strings.Contains(s, "flock") || strings.Contains(s, "setsid")
+}
+
 func (f *fakeHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
-	if !strings.Contains(c.Script, "docker") {
+	if !isDocker(c.Script) {
 		if c.Stdout != nil {
 			var buf bytes.Buffer
 			c2 := c
@@ -58,6 +67,22 @@ func (f *fakeHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
 	f.scripts = append(f.scripts, c.Script)
 	f.stdins = append(f.stdins, in)
 	f.mu.Unlock()
+	if strings.Contains(c.Script, "command -v flock") {
+		return "ok", nil
+	}
+	// A launched journaled Proxy operation runs to done: its run.sh is
+	// recorded as a docker script and its journal says it finished.
+	if m := launchRE.FindStringSubmatch(c.Script); m != nil {
+		run, err := f.local.ReadFile(ctx, m[1]+"/run.sh", false)
+		if err != nil {
+			return "", err
+		}
+		f.mu.Lock()
+		f.scripts = append(f.scripts, string(run))
+		f.stdins = append(f.stdins, "")
+		f.mu.Unlock()
+		return "", f.local.WriteFile(ctx, m[1]+"/journal", []byte("result=done\nexited=0\n"), 0o644, false)
+	}
 	if f.respond != nil {
 		out, err := f.respond(c.Script)
 		if out == "" && err == nil && strings.Contains(c.Script, "kamal-proxy list --json") {

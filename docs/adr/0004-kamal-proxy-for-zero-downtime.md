@@ -4,7 +4,7 @@ Every zero-downtime Service sits behind one shared kamal-proxy per Server, inclu
 
 ## Upgrading kamal-proxy
 
-Added later, no change to the decision: the Proxy image is pinned and part of the Proxy configuration fingerprint. `yoho plan`/`deploy` report and apply `upgrade vX -> vY`, and `yoho proxy upgrade` recreates `yoho-proxy` explicitly (pull first, routes kept in the state volume, routes verified afterwards). kamal-proxy cannot hand over between versions, so the upgrade interrupts traffic for about a second; see `docs/site/zero-downtime.md`.
+Added later, no change to the decision: the Proxy image is pinned and part of the Proxy configuration fingerprint. `yoho plan`/`deploy` report and apply `upgrade vX -> vY`, and `yoho proxy upgrade` recreates `yoho-proxy` explicitly (pull first, routes kept in the state volume, routes verified afterwards). kamal-proxy cannot hand over between versions, so the upgrade interrupts traffic for about a second; see `docs/site/zero-downtime.md`. Caddy is a second kind (ADR 0024); kamal-proxy stays the default and this upgrade path is unchanged for it.
 
 ## Considered Options
 

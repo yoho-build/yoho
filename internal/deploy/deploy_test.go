@@ -154,7 +154,9 @@ func TestDeployEndToEnd(t *testing.T) {
 		}
 		last = i
 	}
-	if strings.Contains(h.all(), "'down'") || strings.Contains(h.all(), "-v ") {
+	// Compose arguments are quoted; the Proxy's run.sh uses awk -v, which
+	// removes nothing.
+	if all := h.all(); strings.Contains(all, "'down'") || strings.Contains(all, "'-v'") || strings.Contains(all, "--volumes") || strings.Contains(all, "volume rm") || strings.Contains(all, "rm -v ") {
 		t.Error("must never run compose down / remove volumes")
 	}
 	if !strings.Contains(s[0], "-p' 'yoho-shop-production' '--project-directory'") && !strings.Contains(h.all(), "'-p' 'yoho-shop-production'") {

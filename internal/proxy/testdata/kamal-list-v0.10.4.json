@@ -1,0 +1,45 @@
+{
+  "api": {
+    "hosts": [
+      "a.test"
+    ],
+    "path_prefixes": [
+      "/api"
+    ],
+    "tls": false,
+    "targets": [
+      "172.21.0.3:80"
+    ],
+    "read_targets": [],
+    "state": "running",
+    "rollout": {
+      "enabled": false,
+      "percentage": 0,
+      "allowlist": [],
+      "targets": [],
+      "read_targets": []
+    }
+  },
+  "my-web.app": {
+    "hosts": [
+      "a.test",
+      "b.test"
+    ],
+    "path_prefixes": [
+      "/"
+    ],
+    "tls": false,
+    "targets": [
+      "172.21.0.3:80"
+    ],
+    "read_targets": [],
+    "state": "running",
+    "rollout": {
+      "enabled": false,
+      "percentage": 0,
+      "allowlist": [],
+      "targets": [],
+      "read_targets": []
+    }
+  }
+}

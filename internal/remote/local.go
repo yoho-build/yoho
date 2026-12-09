@@ -90,7 +90,7 @@ func (l *Local) Output(ctx context.Context, cmd Cmd) (string, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := l.Run(ctx, cmd)
-	return strings.TrimSpace(out.String()), err
+	return TrimOutput(out.String()), err
 }
 
 func (l *Local) WriteFile(ctx context.Context, path string, data []byte, mode os.FileMode, sudo bool) error {

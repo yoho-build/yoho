@@ -313,10 +313,14 @@ type SecretValue struct {
 	Destinations []string `json:"destinations,omitempty"`
 }
 
-// ProxyConfig configures the shared kamal-proxy on a Server.
+// ProxyConfig configures the shared Proxy on a Server (kamal-proxy by default,
+// or Caddy when kind is caddy).
 type ProxyConfig struct {
-	// Image, default basecamp/kamal-proxy:v0.10.4 (pinned).
-	Image string `json:"image,omitempty" jsonschema:"description=kamal-proxy image. Default: the version pinned by this Yoho release (basecamp/kamal-proxy:v0.10.4). Pin a tag to adopt a newer or older kamal-proxy; yoho plan shows 'proxy: upgrade vX -> vY' and yoho deploy or yoho proxy upgrade recreates yoho-proxy (brief proxy downtime; routes are kept). Proxy settings are Server-wide: set the same value in every App on a Server"`
+	// Kind selects the Proxy. Empty means kamal-proxy, so existing files
+	// keep today's behavior. caddy runs the pinned caddy:2.11.9-alpine image.
+	Kind string `json:"kind,omitempty" jsonschema:"enum=kamal-proxy,enum=caddy,description=Proxy kind on the Server. Default kamal-proxy. caddy runs the pinned caddy:2.11.9-alpine image. The image name must match the kind. Proxy settings are Server-wide: set the same value in every App on a Server"`
+	// Image, default basecamp/kamal-proxy:v0.10.4 or caddy:2.11.9-alpine by kind.
+	Image string `json:"image,omitempty" jsonschema:"description=Proxy image. Default: the version pinned by this Yoho release for proxy.kind (basecamp/kamal-proxy:v0.10.4, or caddy:2.11.9-alpine). The image name (last path element, without the tag) must match the kind. Pin a tag to adopt a newer or older release; yoho plan shows the change and yoho deploy or yoho proxy upgrade recreates yoho-proxy (brief proxy downtime; routes are kept). Proxy settings are Server-wide: set the same value in every App on a Server"`
 	// Published host ports. Default 80/443. 0 disables publishing that port
 	// (e.g. behind Cloudflare Tunnel only).
 	HTTPPort  *int `json:"http_port,omitempty"`

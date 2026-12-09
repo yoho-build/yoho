@@ -17,6 +17,10 @@ jobs:
   compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        proxy_kind: [kamal-proxy, caddy]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -26,7 +30,7 @@ jobs:
           - name: Build yoho
             run: go build -o "$RUNNER_TEMP/bin/yoho" ./cmd/yoho
           - name: Pre-pull images
-            run: docker pull basecamp/kamal-proxy:v0.10.4 && docker pull alpine:3.22 && docker pull golang:1.26-alpine && docker pull busybox:1.37
+            run: docker pull basecamp/kamal-proxy:v0.10.4 && docker pull caddy:2.11.9-alpine && docker pull alpine:3.22 && docker pull golang:1.26-alpine && docker pull busybox:1.37
           - name: Start sshd for localhost
             run: . ./test/integration/run.sh && setup_localhost_ssh
       - name: Prepare app
@@ -38,7 +42,7 @@ jobs:
           rm -rf "$APP"
           mkdir -p "$APP"
           cp -a test/integration/app/. "$APP/"
-          sed "s/__USER__/${USER}/g; s/__RUNTIME__/compose/" "$APP/yoho.yml.tmpl" > "$APP/yoho.yml"
+          sed "s/__USER__/${USER}/g; s/__RUNTIME__/compose/; s/__PROXY_KIND__/${{ matrix.proxy_kind }}/" "$APP/yoho.yml.tmpl" > "$APP/yoho.yml"
           git -C "$APP" init -b main
           git -C "$APP" config user.email "yoho-ci@example.com"
           git -C "$APP" config user.name "yoho-ci"
@@ -289,18 +293,22 @@ jobs:
           {
             echo "| job | deploy time | requests ok | requests failed |"
             echo "| --- | --- | --- | --- |"
-            echo "| compose | $cell | $ok | $fail |"
+            echo "| compose ${{ matrix.proxy_kind }} | $cell | $ok | $fail |"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: integration-logs-compose
+          name: integration-logs-compose-${{ matrix.proxy_kind }}
           path: ${{ runner.temp }}/*.txt
           if-no-files-found: ignore
 
   swarm:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        proxy_kind: [kamal-proxy, caddy]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -310,7 +318,7 @@ jobs:
           - name: Build yoho
             run: go build -o "$RUNNER_TEMP/bin/yoho" ./cmd/yoho
           - name: Pre-pull images
-            run: docker pull basecamp/kamal-proxy:v0.10.4 && docker pull alpine:3.22 && docker pull golang:1.26-alpine
+            run: docker pull basecamp/kamal-proxy:v0.10.4 && docker pull caddy:2.11.9-alpine && docker pull alpine:3.22 && docker pull golang:1.26-alpine
           - name: Start sshd for localhost
             run: . ./test/integration/run.sh && setup_localhost_ssh
       - name: Init swarm and prepare app
@@ -323,7 +331,7 @@ jobs:
           rm -rf "$APP"
           mkdir -p "$APP"
           cp -a test/integration/app/. "$APP/"
-          sed "s/__USER__/${USER}/g; s/__RUNTIME__/swarm/" "$APP/yoho.yml.tmpl" > "$APP/yoho.yml"
+          sed "s/__USER__/${USER}/g; s/__RUNTIME__/swarm/; s/__PROXY_KIND__/${{ matrix.proxy_kind }}/" "$APP/yoho.yml.tmpl" > "$APP/yoho.yml"
           git -C "$APP" init -b main
           git -C "$APP" config user.email "yoho-ci@example.com"
           git -C "$APP" config user.name "yoho-ci"
@@ -426,12 +434,12 @@ jobs:
           {
             echo "| job | deploy time | requests ok | requests failed |"
             echo "| --- | --- | --- | --- |"
-            echo "| swarm | $cell | $ok | $fail |"
+            echo "| swarm ${{ matrix.proxy_kind }} | $cell | $ok | $fail |"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: integration-logs-swarm
+          name: integration-logs-swarm-${{ matrix.proxy_kind }}
           path: ${{ runner.temp }}/*.txt
           if-no-files-found: ignore
 

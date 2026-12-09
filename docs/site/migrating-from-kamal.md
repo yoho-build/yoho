@@ -33,7 +33,7 @@
 
 ## Proxy differences
 
-Both use kamal-proxy, but the defaults are not the same:
+Both use kamal-proxy by default (Caddy is opt-in with `proxy.kind: caddy`; it is not what a Kamal migration gets), but the defaults are not the same:
 
 - **Buffering is off in Yoho.** Kamal turns on request and response buffering by default; Yoho keeps the kamal-proxy default (off). To keep Kamal's behavior, set `x-yoho.proxy.buffering: {requests: true, responses: true}`. For video, Server-Sent Events and large downloads, keep `responses: false`.
 - **`response_timeout` counts to the response headers only.** The default is 30s. A slower first response gets HTTP 504. A body that streams after its headers is not cut off.

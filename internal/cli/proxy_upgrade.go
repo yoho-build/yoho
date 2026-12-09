@@ -100,7 +100,7 @@ the routes were verified.`,
 					OnReboot: hook, HealthPaths: paths,
 				})
 				if err != nil {
-					step.Fail(err, "routes live in the "+proxy.Volume+" volume; inspect with `yoho proxy status` and `yoho proxy logs`")
+					step.Fail(err, "routes live in the "+proxy.VolumeFor(proxy.KindOf(cfg))+" volume; inspect with `yoho proxy status` and `yoho proxy logs`")
 					return &silentError{err}
 				}
 				if !res.Changed {
@@ -156,15 +156,28 @@ func proxyStatusCmd(g *globals) *cobra.Command {
 // version summary. A stopped or missing Proxy has no routes to list but still
 // gets the summary.
 func printProxyStatus(ctx context.Context, h remote.Host, cfg config.ProxyConfig, stdout, stderr io.Writer) error {
-	script := "set -eu\ndocker ps -a --filter name=^/" + proxy.ContainerName + "$ --format '{{.Names}}\\t{{.Status}}\\t{{.Ports}}'\n" +
-		"up=$(docker ps -q --filter name=^/" + proxy.ContainerName + "$ --filter status=running)\n" +
-		"if [ -n \"$up\" ]; then docker exec " + proxy.ContainerName + " kamal-proxy list; fi"
+	script := "set -eu\ndocker ps -a --filter name=^/" + proxy.ContainerName + "$ --format '{{.Names}}\\t{{.Status}}\\t{{.Ports}}'\n"
 	if err := h.Run(ctx, remote.Cmd{Script: script, Stdout: stdout, Stderr: stderr}); err != nil {
 		return err
 	}
 	st, err := proxy.Status(ctx, h, cfg)
 	if err != nil {
 		return err
+	}
+	if !st.Exists {
+		fmt.Fprintf(stdout, "kind: absent (configured %s)\n", st.WantKind)
+	} else {
+		fmt.Fprintf(stdout, "kind: %s (configured %s)\n", st.Kind, st.WantKind)
+	}
+	if st.Exists && st.Running {
+		routes, lerr := proxy.List(ctx, h)
+		if lerr != nil {
+			fmt.Fprintf(stderr, "warning: %v\n", lerr)
+		} else {
+			for _, rt := range routes {
+				fmt.Fprintf(stdout, "%s\t%s\t%v\n", rt.Service, rt.Target, rt.Hosts)
+			}
+		}
 	}
 	fmt.Fprintln(stdout, st.Summary())
 	return nil

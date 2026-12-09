@@ -125,9 +125,46 @@ func EnsureNetwork(ctx context.Context, host remote.Host) error {
 	return nil
 }
 
-// reattachScript connects a new Proxy container to the scoped Apps' own
-// networks (LabelAttach) again.
-const reattachScript = "for n in $(docker network ls -q --filter label=" + LabelAttach + "=1); do docker network connect \"$n\" " + ContainerName + " >/dev/null 2>&1 || true; done\n"
+// indent prefixes every line of a script with two spaces.
+func indent(script string) string {
+	return "  " + strings.ReplaceAll(strings.TrimSuffix(script, "\n"), "\n", "\n  ") + "\n"
+}
+
+// networkPlanScript writes the networks a new Proxy must be on: yoho, plus
+// every network the reattach helper would select. The same file is the attach
+// list and the verify list.
+func networkPlanScript(path string, skip bool) string {
+	var b strings.Builder
+	b.WriteString(": > " + path + "\n")
+	b.WriteString("printf '%s\\n' " + remote.Quote(Network) + " >> " + path + "\n")
+	if !skip {
+		b.WriteString("docker network ls --filter label=" + LabelAttach + "=1 --format '{{.Name}}' >> " + path + "\n")
+	}
+	return b.String()
+}
+
+// attachAndVerifyScript connects container to every name in the plan except
+// the network it was started on, then checks the live membership. It runs
+// inside a journaled step: a failure exits the step, and the operation's EXIT
+// trap rolls back. Docker prints a template's text literally, so each network
+// name ends with {{println}}, not a "\n" between actions.
+func attachAndVerifyScript(container, plan string) string {
+	member := "got=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' " + container + ")\n"
+	// Idempotent: connect only the networks the container is not on yet, so a
+	// Proxy that already joined some of them can join the rest.
+	return member +
+		"while IFS= read -r net; do\n" +
+		"  [ -n \"$net\" ] || continue\n" +
+		"  [ \"$net\" = " + remote.Quote(Network) + " ] && continue\n" +
+		"  if printf '%s\\n' \"$got\" | grep -Fqx -- \"$net\"; then continue; fi\n" +
+		"  docker network connect \"$net\" " + container + "\n" +
+		"done < " + plan + "\n" +
+		member +
+		"while IFS= read -r net; do\n" +
+		"  [ -n \"$net\" ] || continue\n" +
+		"  if ! printf '%s\\n' \"$got\" | grep -Fqx -- \"$net\"; then echo \"proxy is not on network $net\" >&2; exit 1; fi\n" +
+		"done < " + plan + "\n"
+}
 
 // Boot ensures the network and a running Proxy matching cfg. Idempotent. When
 // the configuration changed the container is recreated, which interrupts
@@ -150,104 +187,25 @@ type BootOptions struct {
 	// "post-proxy-reboot" after) around recreating an existing Proxy whose
 	// configuration changed. A first boot or a plain start does not call it.
 	OnReboot func(ctx context.Context, hook string) error
+	// Timing is every wait of a journaled Caddy boot. Nil means
+	// DefaultOpTiming.
+	Timing *OpTiming
 }
 
 // BootWith is Boot with options.
+//
+// A Proxy whose configuration matches is kept (bootRun.keep): under the lock
+// and the fence it is started when stopped, checked to answer, and joined to
+// the scoped networks. Creating or recreating it is one journaled boot
+// operation (journal.go, bootRun.launch) for either kind.
 func BootWith(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out io.Writer, opts BootOptions) error {
 	if out == nil {
 		out = io.Discard
 	}
-	if !opts.SkipNetwork {
-		if err := EnsureNetwork(ctx, host); err != nil {
-			return err
-		}
+	if KindOf(cfg) == KindCaddy {
+		return bootCaddy(ctx, host, cfg, out, opts)
 	}
-	label, running, exists, err := inspectProxy(ctx, host)
-	if err != nil {
-		return err
-	}
-	args, err := desiredRunArgs(ctx, host, cfg, label)
-	if err != nil {
-		return err
-	}
-	want := configHash(args)
-	image := Image(cfg)
-	if exists && label == want {
-		if !running {
-			fmt.Fprintf(out, "[%s] starting proxy %s\n", host.Name(), ContainerName)
-			if err := host.Run(ctx, remote.Cmd{Script: "docker start " + ContainerName + " >/dev/null"}); err != nil {
-				return fmt.Errorf("start proxy: %w", err)
-			}
-		}
-		return nil
-	}
-
-	// Pull before the pre-proxy-reboot Hook and the swap: a failed pull must
-	// leave the running Proxy and the Server's load balancer state alone, and
-	// an existing Proxy is only down for the swap itself.
-	if err := Pull(ctx, host, image); err != nil {
-		return err
-	}
-
-	reboot := exists && opts.OnReboot != nil
-	if exists {
-		if reboot {
-			if err := opts.OnReboot(ctx, "pre-proxy-reboot"); err != nil {
-				return err
-			}
-		}
-		fmt.Fprintf(out, "[%s] warning: proxy configuration changed, recreating %s (brief proxy downtime)\n", host.Name(), ContainerName)
-	} else {
-		fmt.Fprintf(out, "[%s] booting proxy %s (%s)\n", host.Name(), ContainerName, image)
-	}
-	run := "docker run -d --label " + remote.Quote(configLabel+"="+want) + " " + remote.QuoteArgs(args...) + " >/dev/null"
-	var b strings.Builder
-	b.WriteString("set -eu\n")
-	b.WriteString(proxyLockScript(release.Root + "/proxy"))
-	// Everything below runs under the Server-wide lock and re-checks the
-	// current state: another App may have recreated the Proxy since we looked.
-	old := ContainerName + "-old"
-	// A crashed swap can leave only the fallback: bring it back first.
-	b.WriteString("if ! docker container inspect " + ContainerName + " >/dev/null 2>&1 && docker container inspect " + old + " >/dev/null 2>&1; then\n")
-	b.WriteString("  docker rename " + old + " " + ContainerName + "\n")
-	b.WriteString("  docker start " + ContainerName + " >/dev/null 2>&1 || true\n")
-	b.WriteString("fi\n")
-	b.WriteString("if docker container inspect " + ContainerName + " >/dev/null 2>&1; then\n")
-	b.WriteString("  cur=$(docker container inspect -f '{{index .Config.Labels \"" + configLabel + "\"}}' " + ContainerName + " 2>/dev/null || true)\n")
-	b.WriteString("  if [ \"$cur\" = " + remote.Quote(want) + " ]; then\n")
-	b.WriteString("    docker start " + ContainerName + " >/dev/null 2>&1 || true\n")
-	b.WriteString("    exit 0\n")
-	b.WriteString("  fi\n")
-	// Keep the old container (stopped, renamed) until the new one runs,
-	// so a failed start (port taken, bad option) restores the old Proxy.
-	// Routes live in the state volume, which both containers share. The
-	// previous fallback is only removed here, where yoho-proxy exists and is
-	// the one being replaced.
-	b.WriteString("  docker rm -f " + old + " >/dev/null 2>&1 || true\n")
-	b.WriteString("  docker stop " + ContainerName + " >/dev/null 2>&1 || true\n")
-	b.WriteString("  docker rename " + ContainerName + " " + old + "\n")
-	b.WriteString("  if " + run + "; then\n")
-	b.WriteString("    docker rm -f " + old + " >/dev/null\n")
-	b.WriteString("  else\n")
-	b.WriteString("    docker rm -f " + ContainerName + " >/dev/null 2>&1 || true\n")
-	b.WriteString("    docker rename " + old + " " + ContainerName + "\n")
-	b.WriteString("    docker start " + ContainerName + " >/dev/null\n")
-	b.WriteString("    echo 'new proxy failed to start; the previous proxy was restored' >&2\n")
-	b.WriteString("    exit 1\n")
-	b.WriteString("  fi\n")
-	b.WriteString("else\n")
-	b.WriteString("  " + run + "\n")
-	b.WriteString("fi\n")
-	if !opts.SkipNetwork {
-		b.WriteString(reattachScript)
-	}
-	if err := host.Run(ctx, remote.Cmd{Script: b.String()}); err != nil {
-		return fmt.Errorf("boot proxy: %w", err)
-	}
-	if reboot {
-		return opts.OnReboot(ctx, "post-proxy-reboot")
-	}
-	return nil
+	return bootKamal(ctx, host, cfg, out, opts)
 }
 
 // Pull makes sure image is on the Server, pulling it when absent. Callers run
@@ -266,6 +224,10 @@ func Pull(ctx context.Context, host remote.Host, image string) error {
 // state. Without flock it falls back to an atomic mkdir of base.lock.d that is
 // never reclaimed automatically (reclaiming races); the operator removes it.
 // Either way it waits up to two minutes.
+// LockScript takes the Server-wide Proxy lock, including the mkdir fallback
+// used when flock(1) is absent. Every Proxy writer uses it.
+func LockScript() string { return proxyLockScript(release.Root + "/proxy") }
+
 func proxyLockScript(base string) string {
 	file := remote.Quote(base + ".flock")
 	dir := remote.Quote(base + ".lock.d")
@@ -283,36 +245,103 @@ func proxyLockScript(base string) string {
 		"    sleep 1\n" +
 		"  done\n" +
 		"  trap 'rmdir \"$lockd\"' EXIT\n" +
-		"fi\n"
+		"fi\n" +
+		"if [ -f " + remote.Quote(switchingPath()) + " ]; then echo 'a Proxy switch is running; retry after it ends, or run `yoho proxy switch --abort`' >&2; exit 78; fi\n"
 }
 
-// inspectProxy reads the Proxy container's config label and running state.
-func inspectProxy(ctx context.Context, host remote.Host) (label string, running, exists bool, err error) {
-	label, running, _, exists, err = inspectProxyImage(ctx, host)
+// liveProxy is yoho-proxy as Docker reports it.
+type liveProxy struct {
+	Exists  bool
+	ID      string // the full container ID
+	Label   string // the yoho.proxy.config label
+	Running bool
+	Image   string // as configured, normally a tag
+	Kind    Kind   // an absent yoho.proxy.kind label is kamal-proxy
+}
+
+// readLiveProxy reads yoho-proxy. Existence comes from `container ls`, which
+// fails when Docker does; the inspect of a container that exists is strict.
+func readLiveProxy(ctx context.Context, host remote.Host) (liveProxy, error) {
+	state, err := host.Output(ctx, remote.Cmd{Script: inspectProxyScript()})
+	if err != nil {
+		return liveProxy{}, fmt.Errorf("inspect proxy: %w", err)
+	}
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return liveProxy{Kind: KindKamal}, nil
+	}
+	parts := strings.Split(state, "|")
+	field := func(i int) string {
+		if i < len(parts) {
+			return parts[i]
+		}
+		return ""
+	}
+	live := liveProxy{Exists: true, Label: field(0), Running: field(1) == "true", Image: field(2), Kind: KindKamal, ID: field(4)}
+	if k := field(3); k != "" {
+		live.Kind = Kind(k)
+	}
+	return live, nil
+}
+
+// inspectProxy reads the Proxy container's config label, running state and kind.
+// An absent yoho.proxy.kind label is kamal-proxy.
+func inspectProxy(ctx context.Context, host remote.Host) (label string, running, exists bool, kind Kind, err error) {
+	label, running, _, kind, exists, err = inspectProxyImage(ctx, host)
 	return
 }
 
 // inspectProxyImage is inspectProxy plus the image the container was created
 // from (as configured, normally a tag).
-func inspectProxyImage(ctx context.Context, host remote.Host) (label string, running bool, image string, exists bool, err error) {
-	// Prints "<label>|<running>|<image>" or nothing when the container is missing.
-	state, err := host.Output(ctx, remote.Cmd{Script: "docker container inspect -f '{{index .Config.Labels \"" + configLabel + "\"}}|{{.State.Running}}|{{.Config.Image}}' " + ContainerName + " 2>/dev/null || true"})
+func inspectProxyImage(ctx context.Context, host remote.Host) (label string, running bool, image string, kind Kind, exists bool, err error) {
+	live, err := readLiveProxy(ctx, host)
 	if err != nil {
-		return "", false, "", false, fmt.Errorf("inspect proxy: %w", err)
+		return "", false, "", "", false, err
 	}
-	label, rest, exists := strings.Cut(strings.TrimSpace(state), "|")
-	r, image, _ := strings.Cut(rest, "|")
-	return label, r == "true", image, exists, nil
+	return live.Label, live.Running, live.Image, live.Kind, live.Exists, nil
+}
+
+func inspectProxyScript() string {
+	return "set -eu\n" +
+		containerQuery("c", ContainerName) +
+		"if [ -z \"$c\" ]; then exit 0; fi\n" +
+		"docker container inspect -f '{{index .Config.Labels \"" + configLabel + "\"}}|{{.State.Running}}|{{.Config.Image}}|{{index .Config.Labels \"" + kindLabel + "\"}}|{{.Id}}' " + ContainerName + "\n"
+}
+
+// WithLiveKind returns cfg with Kind set from the running Proxy. The Gate
+// does not own the Server's Proxy configuration, so its deploys follow the
+// container that is actually serving. An absent container keeps cfg.
+func WithLiveKind(ctx context.Context, host remote.Host, cfg config.ProxyConfig) (config.ProxyConfig, error) {
+	_, _, image, kind, exists, err := inspectProxyImage(ctx, host)
+	if err != nil || !exists {
+		return cfg, err
+	}
+	cfg.Kind = string(kind)
+	if image != "" && ImageMatchesKind(image, kind) {
+		cfg.Image = image
+	} else if !ImageMatchesKind(cfg.Image, kind) {
+		cfg.Image = ""
+	}
+	return cfg, nil
 }
 
 // NeedsBoot reports, read-only, whether Boot would create, recreate or start
 // the Proxy for cfg, and why.
 func NeedsBoot(ctx context.Context, host remote.Host, cfg config.ProxyConfig) (bool, string, error) {
-	label, running, current, exists, err := inspectProxyImage(ctx, host)
+	label, running, current, kind, exists, err := inspectProxyImage(ctx, host)
 	if err != nil {
 		return false, "", err
 	}
-	args, err := desiredRunArgs(ctx, host, cfg, label)
+	wantKind := KindOf(cfg)
+	if exists && kind != wantKind {
+		return true, "proxy kind drift: running " + string(kind) + ", configured " + string(wantKind) + " (`yoho proxy switch --kind " + string(wantKind) + "`)", nil
+	}
+	var args []string
+	if wantKind == KindCaddy {
+		args, err = caddyDesiredArgs(ctx, host, cfg, label)
+	} else {
+		args, err = desiredRunArgs(ctx, host, cfg, label)
+	}
 	if err != nil {
 		return false, "", err
 	}
@@ -377,25 +406,33 @@ func ParseRoutes(out string) ([]Route, error) {
 	return routes, nil
 }
 
-// List returns the Proxy's routes, sorted by Service. Read-only. A Server
+// List returns the Proxy's routes, sorted by Service. Read-only: it only
+// classifies the Caddy generation (classifyCurrent) and never repairs it.
+// It reports only routes proved live: the state of the generation the live
+// config matches. When that cannot be proved it is an error, never the
+// stored routes and never an empty list. Callers that go on to change routes
+// call RepairCurrent first. A Server
 // that never ran the Proxy (no container) has no routes: nil, nil. An error
 // means the Proxy exists but could not be queried (for example not running).
+// The script prints `kind=<k>` before the payload. Output without that header
+// (older fakes) still parses as kamal-proxy.
 func List(ctx context.Context, host remote.Host) ([]Route, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Listing containers distinguishes an absent Proxy from an unavailable
-	// Docker daemon/API. Never turn an arbitrary inspect failure into no routes.
-	script := "set -eu\nnames=$(docker container ls -a --filter 'name=^/" + ContainerName + "$' --format '{{.Names}}')\n" +
-		"if [ -z \"$names\" ]; then printf 'null\\n'; else docker exec " + ContainerName + " kamal-proxy list --json; fi"
-	out, err := host.Output(ctx, remote.Cmd{Script: script})
+	out, err := readShared(ctx, host, listScript())
 	if err != nil {
 		return nil, fmt.Errorf("list proxy routes: %w", err)
 	}
-	if strings.TrimSpace(out) == "" {
-		return nil, errors.New("list proxy routes: empty response; route reservations could not be verified")
+	routes, snap, err := parseListOutput(out)
+	if err != nil || snap.Kind != KindCaddy {
+		return routes, err
 	}
-	return ParseRoutes(out)
+	c := classifyCurrent(snap)
+	if !c.proven() {
+		return nil, fmt.Errorf("list proxy routes: %w", c.err(host.Name()))
+	}
+	return routesFromState(c.Live), nil
 }
 
 // DeployOptions configure one route.
@@ -478,9 +515,14 @@ func ServiceDeployOptions(p config.ServiceProxy) (DeployOptions, error) {
 
 // DeployArgs is the kamal-proxy argv for Deploy (exported for tests and
 // dry-run output). target is host:port; several may be comma-separated
-// (kamal-proxy --target is a list flag).
+// (kamal-proxy --target is a list flag). It execs yoho-proxy.
 func DeployArgs(service, target string, opts DeployOptions) []string {
-	argv := []string{"docker", "exec", ContainerName, "kamal-proxy", "deploy", service, "--target", target}
+	return DeployArgsOn(ContainerName, service, target, opts)
+}
+
+// DeployArgsOn is DeployArgs exec'd in container.
+func DeployArgsOn(container, service, target string, opts DeployOptions) []string {
+	argv := []string{"docker", "exec", container, "kamal-proxy", "deploy", service, "--target", target}
 	for _, h := range opts.Hosts {
 		argv = append(argv, "--host", h)
 	}
@@ -578,16 +620,98 @@ func Deploy(ctx context.Context, host remote.Host, service, target string, opts 
 	} else if opts.TLS && len(opts.Hosts) == 0 {
 		return fmt.Errorf("proxy deploy %s: tls requires at least one host", service)
 	}
-	if err := host.Run(ctx, remote.Cmd{Script: remote.QuoteArgs(DeployArgs(service, target, opts)...)}); err != nil {
-		return fmt.Errorf("proxy deploy %s -> %s: %w", service, target, err)
+	body := remote.QuoteArgs(DeployArgs(service, target, opts)...) + "\n"
+	if err := host.Run(ctx, remote.Cmd{Script: withKamalLock(host.Name(), body, "")}); err != nil {
+		return fmt.Errorf("proxy deploy %s -> %s: %w", service, target, mapProxyExit(host.Name(), err))
 	}
 	return nil
 }
 
-// Remove deletes the route for service.
+// Remove deletes the route for service. The live kind is read inside the
+// same remote script: kamal-proxy removes immediately, Caddy returns here
+// for a compare-and-swap commit.
 func Remove(ctx context.Context, host remote.Host, service string) error {
-	if err := host.Run(ctx, remote.Cmd{Script: remote.QuoteArgs("docker", "exec", ContainerName, "kamal-proxy", "remove", service)}); err != nil {
-		return fmt.Errorf("proxy remove %s: %w", service, err)
+	out, err := host.Output(ctx, remote.Cmd{Script: removeKindScript(host.Name(), service)})
+	if err != nil {
+		return fmt.Errorf("proxy remove %s: %w", service, mapProxyExit(host.Name(), err))
+	}
+	if strings.TrimSpace(out) == "caddy" {
+		return removeCaddyRoute(ctx, host, service, "")
 	}
 	return nil
+}
+
+// withKamalLock holds a shared flock around one kamal-proxy argv so an
+// exclusive kind switch cannot interleave. The mkdir fallback stays exclusive.
+// fenceOwner skips the switch fence when it matches the fence file.
+func withKamalLock(server, body, fenceOwner string) string {
+	base := release.Root + "/proxy"
+	file := remote.Quote(base + ".flock")
+	dir := remote.Quote(base + ".lock.d")
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	b.WriteString("lockf=" + file + "\n")
+	b.WriteString("lockd=" + dir + "\n")
+	b.WriteString("mkdir -p \"$(dirname \"$lockf\")\"\n")
+	b.WriteString("if type flock >/dev/null 2>&1; then\n")
+	b.WriteString("  exec 9>\"$lockf\"\n")
+	b.WriteString("  flock -s -w 120 9 || { echo \"proxy lock $lockf is held by another yoho run\" >&2; exit 1; }\n")
+	b.WriteString("else\n")
+	b.WriteString("  waited=0\n")
+	b.WriteString("  until mkdir \"$lockd\" 2>/dev/null; do\n")
+	b.WriteString("    waited=$((waited + 1))\n")
+	b.WriteString("    if [ \"$waited\" -ge 120 ]; then echo \"proxy lock $lockd is held; if no yoho run is active, remove it with: rmdir $lockd\" >&2; exit 1; fi\n")
+	b.WriteString("    sleep 1\n")
+	b.WriteString("  done\n")
+	b.WriteString("  trap 'rmdir \"$lockd\"' EXIT\n")
+	b.WriteString("fi\n")
+	b.WriteString("sw=" + remote.Quote(switchingPath()) + "\n")
+	b.WriteString("if [ -f \"$sw\" ]; then\n")
+	b.WriteString("  fid=$(sed -n 's/^id=//p' \"$sw\" | head -n 1)\n")
+	if fenceOwner != "" {
+		b.WriteString("  if [ \"$fid\" != " + remote.Quote(fenceOwner) + " ]; then\n")
+	}
+	b.WriteString("    echo " + remote.Quote("a Proxy switch is running on "+server+"; retry after it ends, or run `yoho proxy switch --abort` if it crashed") + " >&2\n")
+	b.WriteString("    exit " + strconv.Itoa(exitFence) + "\n")
+	if fenceOwner != "" {
+		b.WriteString("  fi\n")
+	}
+	b.WriteString("fi\n")
+	b.WriteString(containerQuery("c", ContainerName))
+	b.WriteString("kind=" + queryField("c", qKind) + "\n")
+	b.WriteString("if [ -n \"$kind\" ]; then echo " + remote.Quote("the Proxy on "+server+" is now ") + "\"$kind; run the deploy again\" >&2; exit " + strconv.Itoa(exitKind) + "; fi\n")
+	b.WriteString(body + "\n")
+	return b.String()
+}
+
+func removeKindScript(server, service string) string {
+	return "set -eu\n" +
+		containerQuery("c", ContainerName) +
+		"kind=" + queryField("c", qKind) + "\n" +
+		"if [ \"$kind\" = caddy ]; then printf 'caddy\\n'; exit 0; fi\n" +
+		withKamalLock(server, remote.QuoteArgs("docker", "exec", ContainerName, "kamal-proxy", "remove", service)+"\n", "") +
+		"printf 'removed\\n'\n"
+}
+
+// DeployRoute deploys spec through cfg's Proxy kind. Kamal joins Targets
+// and calls Deploy, so the argv is unchanged.
+func DeployRoute(ctx context.Context, host remote.Host, cfg config.ProxyConfig, spec RouteSpec) error {
+	if err := validateRouteName(spec.Name); err != nil {
+		return err
+	}
+	if len(spec.Targets) == 0 {
+		return fmt.Errorf("proxy deploy %s: at least one target is required", spec.Name)
+	}
+	if KindOf(cfg) == KindCaddy {
+		return deployCaddy(ctx, host, cfg, spec)
+	}
+	return Deploy(ctx, host, spec.Name, strings.Join(spec.Targets, ","), optionsFromSpec(spec.Options))
+}
+
+// RemoveRoute deletes the route, dispatching on the live Proxy kind.
+func RemoveRoute(ctx context.Context, host remote.Host, name string) error {
+	if err := validateRouteName(name); err != nil {
+		return err
+	}
+	return Remove(ctx, host, name)
 }

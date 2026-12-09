@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Cmd is a shell script executed by `sh -c` on the Server.
@@ -58,6 +59,10 @@ func (e *ExitError) Error() string {
 	}
 	return "remote command failed on " + e.Host + " (exit " + strconv.Itoa(e.Code) + "): " + msg
 }
+
+// TrimOutput is what Host.Output returns. SSH and Local both call it, so a
+// trailing newline cannot mean one thing on a Server and another in tests.
+func TrimOutput(s string) string { return strings.TrimSpace(s) }
 
 // Quote returns s single-quoted for POSIX sh.
 func Quote(s string) string {

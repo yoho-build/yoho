@@ -22,11 +22,28 @@ import (
 func hintFor(err error, def string) string {
 	var conflict *proxy.RouteConflictError
 	if errors.As(err, &conflict) {
-		return proxy.RouteConflictHint
+		k := conflict.Kind
+		if k == "" {
+			k = proxy.KindKamal
+		}
+		return proxy.CapabilitiesOf(k).RouteConflictHint
 	}
 	var tlsErr *proxy.InheritedTLSError
 	if errors.As(err, &tlsErr) {
 		return proxy.InheritedTLSHint
+	}
+	var drift *proxy.ProxyKindDriftError
+	if errors.As(err, &drift) {
+		return drift.Hint()
+	}
+	if errors.Is(err, proxy.ErrProxyKindChanged) || errors.Is(err, proxy.ErrProxyBusy) {
+		return "run the deploy again"
+	}
+	if errors.Is(err, proxy.ErrProxySwitching) {
+		return "a Proxy switch is in progress; run `yoho proxy switch --resume` to finish it, or `yoho proxy switch --abort` to roll it back"
+	}
+	if errors.Is(err, proxy.ErrHealthCheck) {
+		return "the new target did not answer; the previous route is still serving"
 	}
 	var oe *release.OwnershipError
 	if errors.As(err, &oe) {

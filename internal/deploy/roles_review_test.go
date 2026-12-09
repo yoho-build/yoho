@@ -182,7 +182,7 @@ func TestReviewFirstProxiedReleaseCommandPreparesProxy(t *testing.T) {
 							return "", errors.New("network unavailable"), true
 						}
 						network = true
-					case strings.Contains(c.Script, "docker run -d --label 'yoho.proxy.config="):
+					case strings.Contains(c.Script, "docker run -d --pull=never --label 'yoho.proxy.config="):
 						if server != "a" || !network {
 							t.Fatal("Proxy booted before network or on wrong Server")
 						}

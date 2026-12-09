@@ -74,10 +74,10 @@ func TestInspectRemove(t *testing.T) {
 		case strings.Contains(s, "docker ps -a --filter"):
 			return "container\tyoho-shop-production-web-1\tshop|production\ncontainer\tyoho-shop-production-db-1\tshop|production\n" +
 				"network\tyoho-shop-production_default\nnetwork\tyoho\nvolume\tyoho-shop-production_pgdata\n", nil
-		case strings.Contains(s, "{{.State.Running}}"):
-			return "true", nil
 		case strings.Contains(s, "kamal-proxy list --json"):
 			return routes, nil
+		case strings.Contains(s, "{{.State.Running}}"):
+			return "true", nil
 		}
 		return "", nil
 	}}

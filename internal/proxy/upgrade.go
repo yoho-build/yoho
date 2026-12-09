@@ -16,11 +16,14 @@ import (
 	"github.com/yoho-build/yoho/internal/remote"
 )
 
-// Image is the kamal-proxy image cfg selects: proxy.image or the pinned
-// DefaultImage.
+// Image is the Proxy image cfg selects: proxy.image, or the pinned image for
+// the kind (kamal-proxy by default, Caddy when kind is caddy).
 func Image(cfg config.ProxyConfig) string {
 	if cfg.Image != "" {
 		return cfg.Image
+	}
+	if KindOf(cfg) == KindCaddy {
+		return DefaultCaddyImage
 	}
 	return DefaultImage
 }
@@ -118,16 +121,22 @@ type StatusInfo struct {
 	Exists, Running bool
 	// Image is the running container's image; Want the configured/pinned one.
 	Image, Want string
+	// Kind is the live kind. An absent label is kamal-proxy. WantKind is cfg.
+	Kind, WantKind Kind
 }
 
-// UpgradeAvailable reports that Want differs from the running image.
+// UpgradeAvailable reports that Want differs from the running image of the
+// same kind. A kind mismatch is drift, not an upgrade.
 func (s StatusInfo) UpgradeAvailable() bool {
-	return s.Exists && s.Image != "" && s.Image != s.Want
+	return s.Exists && s.Kind == s.WantKind && s.Image != "" && s.Image != s.Want
 }
 
 // Summary is the one-line version report: no network call, only the
 // running container's image against the configured/pinned one.
 func (s StatusInfo) Summary() string {
+	if s.Exists && s.Kind != "" && s.WantKind != "" && s.Kind != s.WantKind {
+		return "proxy kind drift: running " + string(s.Kind) + ", configured " + string(s.WantKind) + " (`yoho proxy switch --kind " + string(s.WantKind) + "`)"
+	}
 	switch {
 	case !s.Exists:
 		return "proxy: not running (wanted " + VersionLabel(s.Want) + ")"
@@ -143,11 +152,11 @@ func (s StatusInfo) Summary() string {
 
 // Status inspects the Proxy container against cfg. Read-only.
 func Status(ctx context.Context, host remote.Host, cfg config.ProxyConfig) (StatusInfo, error) {
-	_, running, image, exists, err := inspectProxyImage(ctx, host)
+	_, running, image, kind, exists, err := inspectProxyImage(ctx, host)
 	if err != nil {
 		return StatusInfo{}, err
 	}
-	return StatusInfo{Exists: exists, Running: running, Image: image, Want: Image(cfg)}, nil
+	return StatusInfo{Exists: exists, Running: running, Image: image, Want: Image(cfg), Kind: kind, WantKind: KindOf(cfg)}, nil
 }
 
 // UpgradeOptions tunes Upgrade.
@@ -165,6 +174,9 @@ type UpgradeOptions struct {
 	// Timeout bounds the wait for the routes to answer again (default 45s),
 	// Interval is the poll period (default 1s).
 	Timeout, Interval time.Duration
+	// Timing bounds the wait for the Caddy admin API before the upgrade.
+	// Nil means DefaultOpTiming.
+	Timing *OpTiming
 }
 
 // UpgradeResult reports one Server's upgrade.
@@ -194,12 +206,24 @@ func Upgrade(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out 
 		out = io.Discard
 	}
 	name := host.Name()
-	_, running, current, exists, err := inspectProxyImage(ctx, host)
+	_, running, current, liveKind, exists, err := inspectProxyImage(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
 		return nil, errors.New("there is no " + ContainerName + " on " + name + " to upgrade; run `yoho proxy boot`")
+	}
+	wantKind := KindOf(cfg)
+	if liveKind != wantKind {
+		return nil, &ProxyKindDriftError{Server: name, Live: liveKind, Want: wantKind}
+	}
+	// Upgrade runs after its confirmation. Repair the Caddy generation
+	// before any return, the no-change success included, so the routes
+	// compared before and after are the ones that serve.
+	if liveKind == KindCaddy {
+		if _, err := repairCurrent(ctx, host, "", timingOr(opts.Timing)); err != nil {
+			return nil, err
+		}
 	}
 	want := Image(cfg)
 	res := &UpgradeResult{From: current, To: want}
@@ -254,7 +278,7 @@ func Upgrade(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out 
 			return nil, err
 		}
 	}
-	fmt.Fprintf(out, "[%s] upgrading %s %s -> %s (brief proxy downtime; %d route(s) are kept in %s)\n", name, ContainerName, VersionLabel(current), VersionLabel(want), len(before), Volume)
+	fmt.Fprintf(out, "[%s] upgrading %s %s -> %s (brief proxy downtime; %d route(s) are kept in %s)\n", name, ContainerName, VersionLabel(current), VersionLabel(want), len(before), VolumeFor(wantKind))
 	start := time.Now()
 	if err := BootWith(ctx, host, cfg, out, BootOptions{SkipNetwork: opts.SkipNetwork}); err != nil {
 		return nil, err
@@ -301,7 +325,16 @@ func verifyRoutes(ctx context.Context, host remote.Host, cfg config.ProxyConfig,
 				if lerr != nil {
 					problems = []string{lerr.Error()}
 				} else {
-					problems, unverified = CompareProbes(baseline, codes)
+					var tls map[string]bool
+					if KindOf(cfg) == KindCaddy {
+						tls = map[string]bool{}
+						for _, rt := range after {
+							if rt.TLS {
+								tls[rt.Service] = true
+							}
+						}
+					}
+					problems, unverified = CompareProbes(baseline, codes, tls)
 				}
 			}
 		}
@@ -376,7 +409,10 @@ func answered(code int) bool { return code > 0 && code < 500 }
 // that answered before must answer after. A route that did not answer before
 // is returned in unverified (its health could not be established), not as a
 // problem.
-func CompareProbes(before, after map[string]int) (problems, unverified []string) {
+func CompareProbes(before, after map[string]int, tls ...map[string]bool) (problems, unverified []string) {
+	if len(tls) > 0 && tls[0] != nil {
+		before, after = foldTLSRedirects(before, tls[0]), foldTLSRedirects(after, tls[0])
+	}
 	names := make([]string, 0, len(before))
 	for n := range before {
 		names = append(names, n)
@@ -393,6 +429,47 @@ func CompareProbes(before, after map[string]int) (problems, unverified []string)
 	return problems, unverified
 }
 
+func switchProbeOK(code int, tls bool) bool {
+	if code >= 200 && code < 300 {
+		return true
+	}
+	return !tls && code >= 300 && code < 400
+}
+
+func switchProblems(before, after map[string]int, tls map[string]bool) []string {
+	names := make([]string, 0, len(after))
+	seen := map[string]bool{}
+	for n := range after {
+		names = append(names, n)
+		seen[n] = true
+	}
+	for n := range before {
+		if !seen[n] {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	var problems []string
+	for _, n := range names {
+		if switchProbeOK(after[n], tls[n]) {
+			continue
+		}
+		problems = append(problems, fmt.Sprintf("route %s answered HTTP %d before, %s now", n, before[n], codeText(after[n])))
+	}
+	return problems
+}
+
+func foldTLSRedirects(codes map[string]int, tls map[string]bool) map[string]int {
+	out := make(map[string]int, len(codes))
+	for name, code := range codes {
+		if tls[name] && (code == 301 || code == 302 || code == 307 || code == 308) {
+			code = 0
+		}
+		out[name] = code
+	}
+	return out
+}
+
 func codeText(c int) string {
 	if c == 0 {
 		return "no answer"
@@ -406,6 +483,9 @@ func codeText(c int) string {
 // list comparison alone verifies. Result: Service -> HTTP status, 0 when
 // the request failed.
 func probeRoutes(ctx context.Context, host remote.Host, cfg config.ProxyConfig, routes []Route, paths map[string]string) (map[string]int, error) {
+	if KindOf(cfg) == KindCaddy {
+		return probeCaddyRoutes(ctx, host, cfg, routes, paths)
+	}
 	port := 80
 	if cfg.HTTPPort != nil {
 		port = *cfg.HTTPPort
@@ -448,6 +528,107 @@ func ProbeScript(base string, routes []Route, paths map[string]string) string {
 			args = append(args, "-H", "Host: "+h)
 		}
 		args = append(args, base+full)
+		b.WriteString("code=$(" + remote.QuoteArgs(args...) + " 2>/dev/null) || code=000\n")
+		b.WriteString("printf '%s %s\\n' " + remote.Quote(r.Service) + " \"$code\"\n")
+	}
+	return b.String()
+}
+
+func probeCaddyRoutes(ctx context.Context, host remote.Host, cfg config.ProxyConfig, routes []Route, paths map[string]string) (map[string]int, error) {
+	if len(routes) == 0 {
+		return map[string]int{}, nil
+	}
+	httpPort := 80
+	if cfg.HTTPPort != nil {
+		httpPort = *cfg.HTTPPort
+	}
+	httpsPort := 443
+	if cfg.HTTPSPort != nil {
+		httpsPort = *cfg.HTTPSPort
+	}
+	addr := probeBind(cfg.Bind)
+	var plain, secure []Route
+	for _, r := range routes {
+		if r.TLS && httpsPort == 0 {
+			continue
+		}
+		if r.TLS {
+			secure = append(secure, r)
+			continue
+		}
+		if httpPort == 0 {
+			continue
+		}
+		plain = append(plain, r)
+	}
+	out := map[string]int{}
+	if len(plain) > 0 {
+		base := "http://" + net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(httpPort))
+		part, err := runProbe(ctx, host, ProbeScript(base, plain, paths))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range part {
+			out[k] = v
+		}
+	}
+	if len(secure) > 0 {
+		part, err := runProbe(ctx, host, caddyTLSProbeScript(addr, httpsPort, secure, paths))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range part {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func probeBind(bind string) string {
+	switch bind {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	}
+	if strings.Contains(bind, ":") && !strings.HasPrefix(bind, "[") {
+		return "[" + bind + "]"
+	}
+	return bind
+}
+
+func runProbe(ctx context.Context, host remote.Host, script string) (map[string]int, error) {
+	out, err := host.Output(ctx, remote.Cmd{Script: script})
+	if err != nil {
+		return nil, fmt.Errorf("probe proxy routes: %w", err)
+	}
+	return ParseProbe(out)
+}
+
+// caddyTLSProbeScript probes TLS hosts through the published HTTPS port.
+// -k accepts staging and not-yet-issued certificates. --resolve sends the
+// name to the same bind address the HTTP probe uses.
+func caddyTLSProbeScript(addr string, port int, routes []Route, paths map[string]string) string {
+	var b strings.Builder
+	b.WriteString("set -eu\ncommand -v curl >/dev/null 2>&1 || { echo NOCURL; exit 0; }\n")
+	raw := strings.Trim(addr, "[]")
+	for _, r := range routes {
+		path := paths[r.Service]
+		if path == "" {
+			path = "/up"
+		}
+		prefix := "/"
+		if len(r.PathPrefixes) > 0 {
+			prefix = r.PathPrefixes[0]
+		}
+		full := strings.TrimRight(prefix, "/") + path
+		h := probeHost(r)
+		if h == "" {
+			h = "localhost"
+		}
+		target := fmt.Sprintf("https://%s:%d%s", h, port, full)
+		args := []string{"curl", "-k", "-s", "-o", "/dev/null", "-m", "5", "-w", "%{http_code}",
+			"--resolve", fmt.Sprintf("%s:%d:%s", h, port, raw), target}
 		b.WriteString("code=$(" + remote.QuoteArgs(args...) + " 2>/dev/null) || code=000\n")
 		b.WriteString("printf '%s %s\\n' " + remote.Quote(r.Service) + " \"$code\"\n")
 	}

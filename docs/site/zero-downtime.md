@@ -100,12 +100,19 @@ A move to an older version is refused unless `--allow-downgrade`: an older kamal
 
 **Downtime.** kamal-proxy has no handover between two running versions, and two containers cannot publish the same host port, so the upgrade is a container stop and start: connections to every App on the Server are refused for a moment. Measured on the QA Server (Docker 29, `curl` every ~40 ms for two Apps while running `yoho proxy upgrade` from v0.10.0 to v0.10.2): requests failed for about 0.5 s (12 failed requests per App, none before or after). The command reports its own recreate time (about 1.2 s including the start-up wait). Treat this as "brief interruption, around a second", not zero downtime, and plan a maintenance window or drain the Server in the `pre-proxy-reboot` Hook. Established connections (WebSockets, long downloads) are dropped. Kamal documents the same trade-off for `kamal proxy reboot`.
 
+## Caddy cutover
+
+With `proxy.kind: caddy`, a deploy probes each new target from inside `yoho-proxy` (health port or traffic port, `/up` unless `health_path` is set, 2xx only) and then reloads Caddy. A removed upstream stays listed until its requests finish. Yoho waits up to `drain_timeout` (default 30s). A timeout is a warning: the new route is already serving. A reload that does not change targets, including a Swarm VIP, does not drain. Custom domains still allow a hostname only on HTTP 200; the ask bridge on `127.0.0.1:9180` turns every other status into 403, and a Server has one on-demand route.
+
 ## Commands
 
 ```sh
 yoho proxy boot     # start or reconfigure the Proxy
 yoho proxy status   # container, routes, version
 yoho proxy upgrade  # recreate with the pinned kamal-proxy, verify routes
+yoho proxy switch --kind caddy   # snapshot routes, swap the Proxy, replay the snapshot
+yoho proxy switch --resume       # finalize a verified switch, otherwise roll it back
+yoho proxy switch --abort        # roll the recorded container back
 yoho proxy logs
 ```
 

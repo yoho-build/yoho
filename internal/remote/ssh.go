@@ -616,7 +616,7 @@ func (s *SSH) Output(ctx context.Context, cmd Cmd) (string, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := s.Run(ctx, cmd)
-	return strings.TrimSpace(out.String()), err
+	return TrimOutput(out.String()), err
 }
 
 // WriteFile implements Host: data streams over stdin into a temp file that is

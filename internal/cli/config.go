@@ -581,7 +581,7 @@ func (a *app) offlineConfigFindings(cmd *cobra.Command, r *composefile.Result, k
 // configFindings runs all offline config and compose checks for a Destination.
 // Shared by `yoho config check` and `yoho doctor`.
 func (a *app) configFindings(r *composefile.Result, keys []string) []composefile.Finding {
-	findings := composefile.Check(r, a.dest.Runtime, keys)
+	findings := composefile.CheckProxy(r, a.dest.Runtime, keys, a.proxyConfig())
 	findings = append(findings, composefile.CheckCloudflareSSH(a.destName, a.dest, r.Project)...)
 	findings = append(findings, composefile.CheckBackupCoverage(a.destName, a.cfg.Backups, r)...)
 	for _, warning := range config.RcloneWarnings(a.cfg) {
