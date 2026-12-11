@@ -1,6 +1,6 @@
 ---
 name: yoho
-description: Deploy and operate Docker Compose apps on your own servers with the yoho CLI (yoho.yml, x-yoho in compose.yaml, .yoho/secrets, zero-downtime deploys, backups, Cloudflare Tunnel). Use when the user wants to deploy a compose app over SSH, edit yoho.yml or x-yoho, run yoho commands, or migrate from Kamal, Coolify, Dokploy, Railway or Ansible rsync+compose playbooks. Also use for first-time setup: installing the yoho CLI and walking the user through their first deploy.
+description: Deploy and operate Docker Compose apps on your own servers with the yoho CLI (yoho.yml, x-yoho in compose.yaml, .yoho/secrets, zero-downtime deploys, backups, Cloudflare Tunnel). Use when the user wants to deploy a compose app over SSH, edit yoho.yml or x-yoho, run yoho commands, or migrate from Vercel, Supabase, Railway, Render, Fly.io, Heroku, Netlify, DigitalOcean App Platform, Google Cloud Run, Neon, Kamal, Coolify, Dokploy or Ansible rsync+compose playbooks. Also use for first-time setup: installing the yoho CLI and walking the user through their first deploy.
 ---
 
 # Yoho
@@ -13,7 +13,7 @@ Always run `yoho config check` after editing config. It warns when a Service's `
 
 Follow in order. Ask before installing anything, editing files, or running any command against a Server. Never use sudo.
 
-1. Ask what the user wants: new deploy, migrate from Kamal/Coolify/Dokploy/Railway/Ansible (read the matching migrate reference), or operate an existing App. Ask for the target Server (`ssh user@host`) and confirm before any remote command.
+1. Ask what the user wants: new deploy, migrate from a PaaS or self-hosted tool (Vercel, Supabase, Railway, Render, Fly.io, Heroku, Netlify, DigitalOcean App Platform, Google Cloud Run, Neon, Kamal, Coolify, Dokploy, or Ansible — read the matching `yoho-migrate-*` skill or migrate reference), or operate an existing App. Ask for the target Server (`ssh user@host`) and confirm before any remote command.
 2. Run `yoho version`. If missing, ask, then install with `curl -fsSL https://yohobuild.com/install.sh | sh` (fallback `curl -fsSL https://raw.githubusercontent.com/yoho-build/yoho/main/scripts/install.sh | sh`) or `go install github.com/yoho-build/yoho/cmd/yoho@latest`.
 3. Offer `yoho skill install` so this skill persists in the project. Once `yoho.yml` exists, `yoho skill install --project --only yoho` adds a generated `yoho-deploy-<app>` skill for this repo.
 4. Run `yoho init` (add `--template postgres,redis,clickhouse,rustfs` for databases or S3 storage; `--list-templates` lists them). Edit `yoho.yml` and `x-yoho` in `compose.yaml` using the config reference. Secrets only as refs in `.yoho/secrets`; never write values into the repo.
@@ -183,6 +183,16 @@ Fetch with `curl -sL <url>` (not a summarizing fetch tool). Relative paths are u
 - `references/config-reference.md`: every field of `yoho.yml` and `x-yoho`. https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho/references/config-reference.md
 - `references/migrate-kamal.md`: https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho/references/migrate-kamal.md
 - `references/migrate-coolify.md`: https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho/references/migrate-coolify.md
+- Skill `yoho-migrate-vercel` (Vercel Next.js/SSR/static app, Blob, KV, Postgres, Cron, Cloudflare): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-vercel/SKILL.md
+- Skill `yoho-migrate-supabase` (Supabase Cloud: decouple to Postgres+R2/RustFS or self-hosted Supabase Compose, Storage S3 sync, RLS): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-supabase/SKILL.md
+- Skill `yoho-migrate-railway` (Railway full playbook: `yoho migrate draft`, `${{Service.VAR}}`, Postgres dump, Buckets, cutover): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-railway/SKILL.md
+- Skill `yoho-migrate-render` (Render `render.yaml`, Web/Workers/Private Services, Render Postgres, Persistent Disks): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-render/SKILL.md
+- Skill `yoho-migrate-fly` (Fly.io `fly.toml`, Machines, Fly Postgres over `fly proxy`, Fly Volumes, Tigris): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-fly/SKILL.md
+- Skill `yoho-migrate-heroku` (Heroku `Procfile`, buildpacks to Dockerfile, Heroku Postgres `pg:backups`, config vars): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-heroku/SKILL.md
+- Skill `yoho-migrate-netlify` (Netlify `netlify.toml`, `_redirects`/`_headers`, static/SSR, Functions, Blobs, Forms): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-netlify/SKILL.md
+- Skill `yoho-migrate-digitalocean` (DigitalOcean App Platform `.do/app.yaml`, Managed Postgres/MySQL/Valkey, Spaces): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-digitalocean/SKILL.md
+- Skill `yoho-migrate-cloud-run` (Google Cloud Run services/jobs, Cloud SQL via `cloud-sql-proxy`, Secret Manager, GCS): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-cloud-run/SKILL.md
+- Skill `yoho-migrate-neon` (Neon / Vercel Postgres: direct non-pooler `pg_dump`, extensions, PgBouncer, branches): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-neon/SKILL.md
 - Skill `yoho-migrate-coolify` (full Coolify playbook: inventory, secrets, shared Server, cutover, tunnel): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-migrate-coolify/SKILL.md
 - Skill `yoho-team-access` (share one App with teammates and CI through the Gate: operator setup, Member use, CI keys, Cloudflare Tunnel, Gate refusals): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-team-access/SKILL.md
 - Skill `yoho-offsite-backup` (encrypted off-Server Backups with rclone: OneDrive/Google Drive/S3 remotes, 7z or zip with a password, `rclone_config_secret`, expired-token reconnect, restore without Yoho): https://raw.githubusercontent.com/yoho-build/yoho/main/skills/yoho-offsite-backup/SKILL.md

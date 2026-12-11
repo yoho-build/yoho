@@ -4,7 +4,9 @@ Read [What is in the deploy path](/deploy-path/) for outage dependencies and the
 
 Railway runs off the Yoho Server. Yoho cannot `docker stop` those containers or reuse those volumes. Move Postgres with a logical dump, keep Railway running until the new App is checked, and switch the hostname once. The cutover is the existing [`migrate` block](configuration.md#migration-cutover-migrate) ([ADR 0012](https://github.com/yoho-build/yoho/blob/main/docs/adr/0012-one-shot-migration-cutover.md)). `migrate.from` stays `coolify`, `dokploy`, or `compose`; record Railway as `compose`.
 
-The sample is `examples/quickstart`: web, worker, and Postgres. Its names-only inventory is `examples/quickstart/railway/inventory.json`. An agent can follow `skills/yoho/references/migrate-railway.md` after `yoho skill install`.
+Let your AI agent do it: the `yoho-migrate-railway` skill (installed by `yoho skill install`, or [read it on GitHub](https://github.com/yoho-build/yoho/blob/main/skills/yoho-migrate-railway/SKILL.md)) walks through inventory, `yoho migrate draft`, secrets rotation, Postgres dumps, bucket sync, rehearsal, cutover, and rollback.
+
+The sample is `examples/quickstart`: web, worker, and Postgres. Its names-only inventory is `examples/quickstart/railway/inventory.json`. The short reference is also bundled at `skills/yoho/references/migrate-railway.md`.
 
 Railway-specific commands below are from Railway's docs, retrieved 2026-10-23. Anything not on those pages is in [What was not verified](#what-was-not-verified).
 

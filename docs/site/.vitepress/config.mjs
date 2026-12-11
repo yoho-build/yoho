@@ -105,10 +105,19 @@ export default defineConfig({
       { text: 'Home', link: '/' },
       { text: 'Documentation', items: guide },
       { text: 'Migrating', items: [
+        { text: 'From Vercel', link: '/migrating-from-vercel/' },
+        { text: 'From Supabase', link: '/migrating-from-supabase/' },
+        { text: 'From Railway', link: '/migrating-from-railway/' },
+        { text: 'From Render', link: '/migrating-from-render/' },
+        { text: 'From Fly.io', link: '/migrating-from-fly/' },
+        { text: 'From Heroku', link: '/migrating-from-heroku/' },
+        { text: 'From Netlify', link: '/migrating-from-netlify/' },
+        { text: 'From DigitalOcean App Platform', link: '/migrating-from-digitalocean/' },
+        { text: 'From Google Cloud Run', link: '/migrating-from-cloud-run/' },
+        { text: 'From Neon', link: '/migrating-from-neon/' },
         { text: 'From Kamal', link: '/migrating-from-kamal/' },
         { text: 'From Coolify', link: '/migrating-from-coolify/' },
-        { text: 'From Dokploy', link: '/migrating-from-dokploy/' },
-        { text: 'From Railway', link: '/migrating-from-railway/' }
+        { text: 'From Dokploy', link: '/migrating-from-dokploy/' }
       ] },
       { text: 'FAQ', link: '/faq/' },
       { text: 'Contributing', link: '/contributing/' }
