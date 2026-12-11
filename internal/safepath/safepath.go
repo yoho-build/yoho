@@ -141,6 +141,29 @@ func AppLink(app, destination string) string {
 // A variable so tests do not sleep.
 var GateTries = 5
 
+// MkdirExcl defines yoho_mkdir_excl DIR, an exclusive directory create that
+// stays atomic even when /usr/bin/mkdir is non-atomic (e.g. Ubuntu 26.04
+// uutils coreutils 0.10.0, whose concurrent mkdir can return 0 to two callers).
+// When flock is available (Linux), it locks the parent directory fd briefly
+// around the existence check and mkdir so no extra lockfile is created.
+const MkdirExcl = `yoho_mkdir_excl() {
+ yoho_mp=${1%/*}; [ -n "$yoho_mp" ] || yoho_mp=/
+ if [ -d "$yoho_mp" ] && command -v flock >/dev/null 2>&1; then
+  yoho_me=0
+  (
+   flock -x 9 || exit 125
+   if [ -e "$1" ] || [ -L "$1" ]; then
+    printf 'mkdir: %s: File exists\n' "$1" >&2
+    exit 1
+   fi
+   LC_ALL=C mkdir "$1"
+  ) 9<"$yoho_mp" || yoho_me=$?
+  if [ "$yoho_me" -ne 125 ]; then return "$yoho_me"; fi
+ fi
+ LC_ALL=C mkdir "$1"
+}
+`
+
 // Gate defines the gate helpers. yoho_gate_take DIR takes a mkdir gate
 // (retrying GateTries times) and records $yoho_gate_info in DIR/info.json;
 // it returns 1 when the gate stays held, or 2 for filesystem errors.
@@ -148,7 +171,7 @@ var GateTries = 5
 // exit by the EXIT trap, so a refusal never leaves one behind. A killed
 // shell (SSH loss, SIGKILL) can; the held error names the gate to remove.
 func Gate() string {
-	return `yoho_gates=
+	return MkdirExcl + `yoho_gates=
 yoho_gate_drop() {
  if [ -n "$yoho_gates" ]; then
   printf '%s\n' "$yoho_gates" | while IFS= read -r yoho_g; do
@@ -162,7 +185,7 @@ trap 'yoho_gate_drop' EXIT
 trap 'exit 1' HUP INT TERM
 yoho_gate_take() {
  yoho_n=0
- while ! yoho_gate_error=$(LC_ALL=C mkdir "$1" 2>&1); do
+ while ! yoho_gate_error=$(yoho_mkdir_excl "$1" 2>&1); do
   case "$yoho_gate_error" in *": File exists") ;; *) printf '%s\n' "$yoho_gate_error" >&2; return 2 ;; esac
   yoho_n=$((yoho_n+1)); [ "$yoho_n" -lt ` + strconv.Itoa(max(GateTries, 1)) + ` ] || return 1
   sleep 1

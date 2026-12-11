@@ -643,7 +643,7 @@ func AcquirePreviewLock(ctx context.Context, host remote.Host, app string, info 
 	token := newLockToken()
 	dir := path.Join(release.AppDir(app, ""), "preview.lock")
 	q := remote.Quote(dir)
-	script := safepath.Script("preview lock") + safepath.Creation + lockShellHelpers +
+	script := safepath.Script("preview lock") + safepath.Creation + safepath.MkdirExcl + lockShellHelpers +
 		"yoho_tmp=\n" +
 		"yoho_lock_cleanup() { if [ -n \"${yoho_tmp:-}\" ]; then rm -rf \"$yoho_tmp\" 2>/dev/null || true; fi; }\n" +
 		"trap 'yoho_lock_cleanup' EXIT\n" +
@@ -724,7 +724,7 @@ func acquirePreviewDirectoryScript(q, token, opID string) string {
 		" rm -f \"$1/info.json\" \"$1/lease\"; rmdir \"$1\"\n" +
 		" echo 'cannot record Destination lock; check free disk space and permissions' >&2; return 1\n" +
 		"}\n" +
-		"if yoho_lock_error=$(LC_ALL=C mkdir " + q + " 2>&1); then yoho_lock_write " + q + "; echo acquired; else echo held; " +
+		"if yoho_lock_error=$(yoho_mkdir_excl " + q + " 2>&1); then yoho_lock_write " + q + "; echo acquired; else echo held; " +
 		"case \"$yoho_lock_error\" in *\": File exists\") ;; *) printf '%s\\n' \"$yoho_lock_error\" >&2; echo 'cannot create Destination lock; check free disk space and permissions' >&2; exit 1 ;; esac; " +
 		"cat " + q + "/info.json 2>/dev/null || true; fi\n"
 }
