@@ -93,6 +93,28 @@ type Deploy struct {
 	// rollback keeps the current Release's secret values and generated
 	// values, so rotated secrets never come back.
 	RollbackReleaseSecrets bool
+
+	// PinCommit ensures the Destination lock is pinned (<lock>/committing)
+	// before irreversible runtime/metadata writes. Optional; nil when TTL is off.
+	PinCommit func(context.Context) error
+	// OnIrreversible is called before the first irreversible rollout step
+	// (release_command, Proxy route switch, live Service replacement, orphan
+	// container removal, or stale route removal).
+	OnIrreversible func()
+	// OnCommitted is called for each Server immediately after its Release
+	// record and `current` symlink are updated.
+	OnCommitted func(server string)
+	// OnImageRestore reports whether RestoreVersionImages succeeded on server
+	// during failure recovery.
+	OnImageRestore func(server string, ok bool)
+	// OnCandidateCleanup reports whether candidate container cleanup succeeded
+	// on server during failure recovery.
+	OnCandidateCleanup func(server string, ok bool)
+	// BeginRecovery atomically fences off forward writers on server (rotating
+	// the lock token under the Destination gate only when writers/ is empty)
+	// and returns a recovery-authorized GuardedHost, or (nil, false) when
+	// forward writer completion cannot be confirmed.
+	BeginRecovery func(ctx context.Context, server string) (remote.Host, bool)
 }
 
 // Scoped is what the Gate adds to a runtime deploy or rollback.

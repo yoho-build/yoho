@@ -37,6 +37,7 @@ func (r *runner) removeStaleRoutes(ctx context.Context, plans []servicePlan) {
 			r.logf("keeping proxy route %s: it routes to %s", rt.Service, o)
 			continue
 		}
+		r.markIrreversible()
 		r.logf("removing stale proxy route %s", rt.Service)
 		if err := proxy.Remove(ctx, r.h, rt.Service); err != nil {
 			r.logf("warning: %v", err)

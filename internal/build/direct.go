@@ -50,7 +50,7 @@ func DirectProbe(ctx context.Context, src, dst remote.Host) error {
 
 // hopTo is the quoted `ssh ... dest` prefix run on the builder.
 func hopTo(ctx context.Context, dst remote.Host) (string, error) {
-	s, ok := dst.(*remote.SSH)
+	s, ok := remote.UnwrapHost(dst).(*remote.SSH)
 	if !ok {
 		return "", fmt.Errorf("%w: %s is not reached over SSH", ErrDirectUnavailable, dst.Name())
 	}

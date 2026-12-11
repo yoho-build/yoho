@@ -35,11 +35,11 @@ func (r Roles) lock(ctx context.Context, d *plan.Deploy) (func() error, error) {
 	if r.LockHeld {
 		return func() error { return nil }, nil
 	}
-	u, e := AcquireLocks(ctx, d.Servers, d.App, d.Destination, LockInfo{Performer: d.Performer, Version: d.Version, Command: "roles rollout"}, nil)
+	l, e := AcquireLocks(ctx, d.Servers, d.App, d.Destination, LockInfo{Performer: d.Performer, Version: d.Version, Command: "roles rollout", OperationID: d.OperationID}, nil)
 	if e != nil {
 		return nil, e
 	}
-	return func() error { return u(context.WithoutCancel(ctx)) }, nil
+	return func() error { return l.Unlock(context.WithoutCancel(ctx)) }, nil
 }
 
 // generatedOwner prefers the first sorted Stateful consumer, then Server name.
@@ -389,6 +389,12 @@ func (r Roles) Deploy(ctx context.Context, d *plan.Deploy) (rel *release.Release
 		if d.OnService != nil {
 			p.OnService = func(ctx context.Context, svc, state string) { d.OnService(ctx, name+"/"+svc, state) }
 		}
+		p.PinCommit = d.PinCommit
+		p.OnIrreversible = d.OnIrreversible
+		p.OnCommitted = d.OnCommitted
+		p.OnImageRestore = d.OnImageRestore
+		p.OnCandidateCleanup = d.OnCandidateCleanup
+		p.BeginRecovery = d.BeginRecovery
 		rel, err = (Compose{LockHeld: true}).Deploy(ctx, p)
 		red.Flush()
 		if err != nil {
@@ -647,6 +653,11 @@ func (r Roles) Rollback(ctx context.Context, d *plan.Deploy, version string) (re
 		if d.OnService != nil {
 			p.OnService = func(ctx context.Context, svc, state string) { d.OnService(ctx, name+"/"+svc, state) }
 		}
+		p.PinCommit = d.PinCommit
+		p.OnIrreversible = d.OnIrreversible
+		p.OnCommitted = d.OnCommitted
+		p.OnCandidateCleanup = d.OnCandidateCleanup
+		p.BeginRecovery = d.BeginRecovery
 		rel, err = (Compose{LockHeld: true}).Rollback(ctx, &p, version)
 		if err != nil {
 			return nil, failure(err)

@@ -69,11 +69,13 @@ func (a *app) moveService(ctx context.Context, service, target string, yes, clea
 		if err = a.confirmApply(applyInput, isTTY(), yes); err != nil {
 			return err
 		}
-		unlock, e := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "service move --cleanup-source"}, true)
+		lock, e := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "service move --cleanup-source"}, true)
 		if e != nil {
 			return e
 		}
-		defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+		defer func() { err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx))) }()
+		s.hosts = lock.GuardHosts(s.hosts)
+		d.Servers = s.hosts
 		if err = beginOperation(ctx); err != nil {
 			return err
 		}
@@ -110,11 +112,11 @@ func (a *app) moveService(ctx context.Context, service, target string, yes, clea
 	if err = a.confirmApply(applyInput, isTTY(), yes); err != nil {
 		return err
 	}
-	unlock, err := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "service move"}, true)
+	lock, err := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "service move"}, true)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+	defer func() { err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx))) }()
 	// Reload current images under every lock; never build or silently upgrade data.
 	images := map[string]string{}
 	built := []string{}

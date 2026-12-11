@@ -30,9 +30,44 @@ func TestRecordRecoveryAndAtomicUpdates(t *testing.T) {
 	if err = os.Mkdir(lock, 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Bare lock without matching lease does not prove ownership of operation1.
+	got, err = Read(ctx, h, "shop", "production", r.ID)
+	if err != nil || got.State != "running" || got.Outcome != "unknown" || got.LockHeld {
+		t.Fatalf("bare lock should not count as held for operation1: %+v %v", got, err)
+	}
+	// Matching unexpired non-manual lease proves ownership.
+	future := time.Now().Unix() + 600
+	if err = os.WriteFile(filepath.Join(lock, "lease"), []byte(fmt.Sprintf("tok1\n%d\n%s\n0\n", future, r.ID)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	got, err = Read(ctx, h, "shop", "production", r.ID)
 	if err != nil || got.State != "running" || got.Outcome != "unknown" || !got.LockHeld {
-		t.Fatalf("%+v %v", got, err)
+		t.Fatalf("matching unexpired lease: %+v %v", got, err)
+	}
+	// Expired lease is not held.
+	past := time.Now().Unix() - 10
+	if err = os.WriteFile(filepath.Join(lock, "lease"), []byte(fmt.Sprintf("tok1\n%d\n%s\n0\n", past, r.ID)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Read(ctx, h, "shop", "production", r.ID)
+	if err != nil || got.LockHeld {
+		t.Fatalf("expired lease should not count as held: %+v %v", got, err)
+	}
+	// Replacement operation's unexpired lease is not held for operation1.
+	if err = os.WriteFile(filepath.Join(lock, "lease"), []byte(fmt.Sprintf("tok2\n%d\nother-op\n0\n", future)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Read(ctx, h, "shop", "production", r.ID)
+	if err != nil || got.LockHeld {
+		t.Fatalf("other operation lease should not count as held: %+v %v", got, err)
+	}
+	// Manual lock never counts as ownership of operation1.
+	if err = os.WriteFile(filepath.Join(lock, "lease"), []byte(fmt.Sprintf("tok3\n0\n%s\n1\n", r.ID)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Read(ctx, h, "shop", "production", r.ID)
+	if err != nil || got.LockHeld {
+		t.Fatalf("manual lock should not count as held: %+v %v", got, err)
 	}
 	r.Services["web"] = "changed"
 	r.State = "finished"

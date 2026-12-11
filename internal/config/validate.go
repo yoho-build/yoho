@@ -45,6 +45,9 @@ func Validate(c *Config) []error {
 	if !appPattern.MatchString(c.App) {
 		add("app %q must match %s", c.App, appPattern)
 	}
+	if _, _, err := ParseLockTTL(c.LockTTL); err != nil {
+		add("%v", err)
+	}
 	if len(c.Servers) == 0 {
 		add("servers: at least one Server is required")
 	}
@@ -101,6 +104,9 @@ func Validate(c *Config) []error {
 		}
 		if d.AppDir != "" {
 			errs = append(errs, validateAppDir(c, n, d)...)
+		}
+		if _, _, err := ParseLockTTL(d.LockTTL); err != nil {
+			add("destinations.%s.%v", n, err)
 		}
 		switch d.Access {
 		case "", "operator":

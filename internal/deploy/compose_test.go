@@ -19,11 +19,11 @@ func TestComposeDeployWithCallerLock(t *testing.T) {
 	d.Project = loadProject(t, "services:\n  worker:\n    image: busybox\n    deploy: {replicas: 0}\n")
 	d.Ext = nil
 	d.ServiceSecrets = nil
-	unlock, err := AcquireLock(ctx, h, d.App, d.Destination, LockInfo{Command: "deploy --cutover"})
+	lock, err := AcquireLock(ctx, h, d.App, d.Destination, LockInfo{Command: "deploy --cutover"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(ctx)
+	defer lock.Unlock(ctx)
 	j := migrate.NewJournal(d.App, d.Destination, "", time.Now())
 	j.State = migrate.StateDone
 	j.Retired = []migrate.RetiredContainer{{ID: "retired1", Name: "old-worker", RestartPolicy: "unless-stopped"}}

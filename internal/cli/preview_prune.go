@@ -253,11 +253,11 @@ func (a *app) removePreviewOnHost(ctx context.Context, h plan.NamedHost, preview
 	target := *a
 	target.destName = dest
 	target.previewName = previewName
-	unlock, err := target.acquireLock(ctx, h.Host, deploy.LockInfo{Command: command})
+	lock, err := target.acquireLock(ctx, h.Host, deploy.LockInfo{Command: command})
 	if err != nil {
 		return nil, hintFor(err, ""), err
 	}
-	defer func() { _ = unlock(context.WithoutCancel(ctx)) }()
+	defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
 	current, err := deploy.CheckPreviewDir(ctx, h.Host, a.cfg.App, dest)
 	if err != nil {
 		return nil, "only valid marked previews or empty preview directories can be removed", err
@@ -284,14 +284,18 @@ var errPreviewChanged = errors.New("preview changed since selection")
 // admitPreview is called under the Destination lock. The App lock makes
 // counting and reserving a slot atomic across different preview names.
 func (a *app) admitPreview(ctx context.Context, h remote.Host, record deploy.PreviewRecord) (err error) {
-	unlock, err := a.waitLock(ctx, func(ctx context.Context) (func(context.Context) error, error) {
-		return deploy.AcquirePreviewLock(ctx, h, a.cfg.App, deploy.LockInfo{Performer: performer(), Command: "preview up"})
+	// Use the raw Host for App-wide preview.lock acquisition and token-checked
+	// retirement so an expired Destination lease cannot trap preview.lock;
+	// MarkPreview below still writes through the guarded h.
+	raw := remote.UnwrapHost(h)
+	lock, err := a.waitLock(ctx, func(ctx context.Context) (*deploy.Lock, error) {
+		return deploy.AcquirePreviewLock(ctx, raw, a.cfg.App, deploy.LockInfo{Performer: performer(), Command: "preview up"})
 	})
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+		if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
 			err = uerr
 		}
 	}()

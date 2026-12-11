@@ -67,7 +67,7 @@ func SHA256Hex(b []byte) string { return sha256Hex(b) }
 // SnapshotRelease returns the files of relDir when it holds a Release that is
 // not a failed attempt, else nil. Used with RestoreRelease so a failed
 // redeploy of a Version keeps the record of the working one.
-func SnapshotRelease(ctx context.Context, h remote.Host, relDir string) map[string][]byte {
+func SnapshotRelease(ctx context.Context, h remote.Host, relDir string) (map[string][]byte, error) {
 	return snapshotRelease(ctx, h, relDir)
 }
 

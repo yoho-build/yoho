@@ -118,6 +118,12 @@ type Options struct {
 	// and exec.LookPath.
 	GOOS, GOARCH string
 	LookPath     func(string) (string, error)
+	// AttemptToken, when set for local builds, builds into a bounded
+	// attempt-scoped local tag (<repo>:yoho-try-<hash12>-<token8>) so
+	// concurrent CI jobs sharing a Docker socket never overwrite each other's
+	// local image tags. Image.AttemptRef carries that tag; Image.Ref stays the
+	// final Server reference.
+	AttemptToken string
 }
 
 // SourceSummary is what a location=server build ships: the local transfer
@@ -139,6 +145,28 @@ type Image struct {
 	// live in Apple container's store, not Docker's; transport must export
 	// them with `container image save`.
 	Engine string
+	// AttemptRef is the local attempt-scoped tag built when Options.AttemptToken
+	// is set (empty otherwise, meaning the local tag equals Ref).
+	AttemptRef string
+}
+
+// AttemptImageRef derives a bounded temporary Docker tag (<= 34 chars) from
+// ref and token so even 128-character Versions stay within Docker's tag limit.
+func AttemptImageRef(ref, token string) string {
+	slash := strings.LastIndex(ref, "/")
+	repo, tag := ref, "latest"
+	if colon := strings.LastIndex(ref, ":"); colon > slash {
+		repo, tag = ref[:colon], ref[colon+1:]
+	}
+	sum := sha256.Sum256([]byte(tag))
+	h := hex.EncodeToString(sum[:6])
+	if len(token) > 8 {
+		token = token[:8]
+	}
+	if token == "" {
+		return repo + ":yoho-try-" + h
+	}
+	return repo + ":yoho-try-" + h + "-" + token
 }
 
 // ImageName is <prefix>/<app>-<destination>-<service>:<version>, lowercase.
@@ -267,6 +295,12 @@ func Images(ctx context.Context, o Options) (_ map[string]Image, err error) {
 		started := time.Now()
 		svc := o.Project.Services[name]
 		ref := ImageName(o.Registry, o.App, o.Destination, name, o.Version)
+		buildRef := ref
+		attemptRef := ""
+		if loc == "local" && o.AttemptToken != "" {
+			buildRef = AttemptImageRef(ref, o.AttemptToken)
+			attemptRef = buildRef
+		}
 		fmt.Fprintf(o.Out, "Building %s (%s) on %s builder\n", name, ref, loc)
 		var id string
 		var err error
@@ -274,9 +308,9 @@ func Images(ctx context.Context, o Options) (_ map[string]Image, err error) {
 		case loc == "server":
 			id, err = buildOnServer(ctx, o, name, svc, ref)
 		case engine == EngineContainer:
-			id, err = buildContainer(ctx, o, name, svc, ref)
+			id, err = buildContainer(ctx, o, name, svc, buildRef)
 		default:
-			id, err = buildLocal(ctx, o, name, svc, ref, builder)
+			id, err = buildLocal(ctx, o, name, svc, buildRef, builder)
 		}
 		if o.OnBuilt != nil {
 			o.OnBuilt(name, err, time.Since(started))
@@ -284,7 +318,7 @@ func Images(ctx context.Context, o Options) (_ map[string]Image, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("build %s: %w", name, err)
 		}
-		res[name] = Image{Ref: ref, ID: id, Built: true, Engine: engine}
+		res[name] = Image{Ref: ref, ID: id, Built: true, Engine: engine, AttemptRef: attemptRef}
 	}
 	return res, nil
 }
@@ -657,7 +691,7 @@ func RsyncArgv(o Options) ([]string, error) {
 	}
 	src := strings.TrimSuffix(root, "/") + "/"
 	dst := o.sourceDir() + "/"
-	switch h := o.Host.(type) {
+	switch h := remote.UnwrapHost(o.Host).(type) {
 	case *remote.SSH:
 		if o.RsyncTarget == "" {
 			return append(argv, "-e", h.RshCommand(), src, h.Destination()+":"+dst), nil

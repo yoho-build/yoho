@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -29,16 +31,28 @@ func TagImageIDs(ctx context.Context, h remote.Host, images map[string]string) m
 // without a deployed record or when the tags already match, runs without
 // ctx's cancellation (Ctrl-C), and only warns on failure: the original
 // failure is what the caller reports.
-func RestoreVersionImages(ctx context.Context, h remote.Host, out io.Writer, server, app, dest, version string) {
+// RestoreVersionImages returns true when no restore was needed or every
+// recorded Yoho-built tag was confirmed restored; false on read or retag failure
+// (including *LockLostError) so callers retain hold tags and commit pins.
+func RestoreVersionImages(ctx context.Context, h remote.Host, out io.Writer, server, app, dest, version string) bool {
 	ctx = context.WithoutCancel(ctx)
 	r := &runner{h: h, out: out, server: server, app: app, dest: dest}
 	prev, err := readRelease(ctx, h, path.Join(release.Dir(app, dest, version), "release.json"))
-	if err != nil || prev == nil || prev.Status != "deployed" || len(prev.ImageIDs) == 0 {
-		return
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		r.logf("warning: could not read Release %s to restore image tags: %v", version, err)
+		return false
+	}
+	if prev == nil || prev.Status != "deployed" || len(prev.ImageIDs) == 0 {
+		return true
 	}
 	if err := r.pinImages(ctx, prev.Images, prev.ImageIDs, prev.Built, version); err != nil {
 		r.logf("warning: could not restore the image tags of Release %s after the failed deploy: %v", version, err)
+		return false
 	}
+	return true
 }
 
 // imageIDs returns Service -> local image ID for images, as the deployed
@@ -56,7 +70,7 @@ func imageIDs(ctx context.Context, h remote.Host, project string, images map[str
 			out[svc] = id
 			continue
 		}
-		id, err := h.Output(ctx, remote.Cmd{Script: imageIDScript(images[svc])})
+		id, err := h.Output(ctx, remote.Cmd{Script: imageIDScript(images[svc]), ReadOnly: true})
 		if id = strings.TrimSpace(id); err == nil && strings.HasPrefix(id, "sha256:") {
 			out[svc] = id
 		}
@@ -72,7 +86,7 @@ func imageIDs(ctx context.Context, h remote.Host, project string, images map[str
 func containerImageIDs(ctx context.Context, h remote.Host, project string) map[string]string {
 	script := "ids=$(docker ps -aq --filter " + remote.Quote("label=com.docker.compose.project="+project) + ")\n" +
 		`[ -z "$ids" ] || docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.Image}}' $ids`
-	out, err := h.Output(ctx, remote.Cmd{Script: script})
+	out, err := h.Output(ctx, remote.Cmd{Script: script, ReadOnly: true})
 	if err != nil {
 		return nil
 	}
@@ -117,7 +131,7 @@ func (r *runner) pinImages(ctx context.Context, images, ids map[string]string, b
 		if ref == "" || strings.Contains(ref, "@") {
 			continue // pinned by digest already
 		}
-		cur, err := r.h.Output(ctx, remote.Cmd{Script: imageIDScript(ref)})
+		cur, err := r.h.Output(ctx, remote.Cmd{Script: imageIDScript(ref), ReadOnly: true})
 		if err != nil {
 			return fmt.Errorf("inspect image %s: %w", ref, err)
 		}

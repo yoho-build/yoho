@@ -127,10 +127,16 @@ func Preview(ctx context.Context, o PushOptions) (map[string]Decision, error) {
 	result := map[string]Decision{}
 	for _, h := range o.Hosts {
 		d := Decision{Mode: o.Mode, Reason: "explicit transport", Hint: ""}
-		if o.Engine == EngineContainer {
+		if o.ForceLoad && (o.Mode == "" || o.Mode == "auto") {
+			d = Decision{
+				Mode:   MethodLoad,
+				Reason: "guarded archive load (lock_ttl active)",
+				Hint:   `set lock_ttl: "0" to enable pussh or layer-aware pull in auto mode`,
+			}
+		} else if o.Engine == EngineContainer {
 			if o.Mode == MethodLoad {
 				d = Decision{Mode: MethodLoad, Reason: "explicit transport"}
-			} else if _, ok := h.(remote.ReverseForwarder); ok {
+			} else if _, ok := remote.UnwrapHost(h).(remote.ReverseForwarder); ok {
 				d = Decision{Mode: MethodLayers, Reason: "Apple container layer-aware pull over SSH tunnel"}
 			} else {
 				d = Fallback("container")

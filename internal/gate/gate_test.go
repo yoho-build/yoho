@@ -36,8 +36,10 @@ func (f *fakeHost) Run(_ context.Context, c remote.Cmd) error {
 	out, err := "", error(nil)
 	if f.reply != nil {
 		out, err = f.reply(c.Script)
-	} else if strings.Contains(c.Script, "echo acquired; else echo held") {
+	} else if strings.Contains(c.Script, "yoho_lock_stage") {
 		out = "acquired"
+	} else if strings.Contains(c.Script, "yoho_lock_retire") && strings.Contains(c.Script, "echo released") {
+		out = "released"
 	}
 	if c.Stdout != nil {
 		io.WriteString(c.Stdout, out)

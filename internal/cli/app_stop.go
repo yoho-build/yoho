@@ -187,11 +187,12 @@ func (a *app) stopService(ctx context.Context, service, chosen, reason string) (
 			a.ui.Finished(classifyMutation(err, !preMutation(ctx)), "")
 		}
 	}()
-	unlock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "app stop"}, true)
+	lock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "app stop"}, true)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+	defer func() { err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx))) }()
+	hosts = lock.GuardHosts(hosts)
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}
@@ -239,11 +240,12 @@ func (a *app) startService(ctx context.Context, service, chosen string) (err err
 			a.ui.Finished(classifyMutation(err, !preMutation(ctx)), "")
 		}
 	}()
-	unlock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "app start"}, true)
+	lock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "app start"}, true)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+	defer func() { err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx))) }()
+	hosts = lock.GuardHosts(hosts)
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}

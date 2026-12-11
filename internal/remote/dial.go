@@ -34,7 +34,7 @@ var (
 // Dial opens a connection to addr from Server h. It fails when h cannot dial
 // (it does not implement Dialer).
 func Dial(ctx context.Context, h Host, network, addr string) (net.Conn, error) {
-	d, ok := h.(Dialer)
+	d, ok := UnwrapHost(h).(Dialer)
 	if !ok {
 		return nil, fmt.Errorf("dial %s on Server %s: this connection to the Server cannot open network connections", addr, h.Name())
 	}

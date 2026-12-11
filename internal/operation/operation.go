@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yoho-build/yoho/internal/release"
@@ -65,14 +67,47 @@ func Read(ctx context.Context, h remote.Host, app, dest, id string) (Record, err
 		return r, err
 	}
 	if r.State == "running" {
-		held, err := h.Output(ctx, remote.Cmd{Script: "set -eu\nif [ -d " + remote.Quote(path.Join(release.AppDir(app, dest), "lock")) + " ]; then printf held; fi"})
+		// Read ownership, manual flag, and expiry from the single atomically
+		// published <lock>/lease inode alongside Server epoch time so takeover
+		// cannot mix fields across lock generations.
+		lockDir := remote.Quote(path.Join(release.AppDir(app, dest), "lock"))
+		script := "set -eu\nyoho_now=$(date +%s)\n" +
+			"if [ -d " + lockDir + " ] && [ ! -L " + lockDir + " ] && [ -f " + lockDir + "/lease ] && [ ! -L " + lockDir + "/lease ]; then\n" +
+			" yoho_ltok=''; yoho_lexp=0; yoho_lop=''; yoho_lman=0\n" +
+			" { IFS= read -r yoho_ltok || true; IFS= read -r yoho_lexp || true; IFS= read -r yoho_lop || true; IFS= read -r yoho_lman || true; } < " + lockDir + "/lease\n" +
+			" case \"$yoho_lexp\" in ''|*[!0-9]*) yoho_lexp=0 ;; esac\n" +
+			" case \"$yoho_lman\" in 1) ;; *) yoho_lman=0 ;; esac\n" +
+			" printf 'lease\\t%s\\t%s\\t%s\\t%s\\n' \"$yoho_now\" \"$yoho_lexp\" \"$yoho_lop\" \"$yoho_lman\"\n" +
+			"else\n" +
+			" printf 'none\\t%s\\n' \"$yoho_now\"\n" +
+			"fi\n"
+		held, err := h.Output(ctx, remote.Cmd{Script: script, ReadOnly: true})
 		if err != nil {
 			return r, err
 		}
 		r.Outcome = "unknown"
-		r.LockHeld = held != ""
+		r.LockHeld = leaseHeldForOperation(held, r.ID)
 	}
 	return r, nil
+}
+
+func leaseHeldForOperation(out, opID string) bool {
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	parts := strings.Split(line, "\t")
+	if len(parts) < 5 || parts[0] != "lease" {
+		return false
+	}
+	now, _ := strconv.ParseInt(parts[1], 10, 64)
+	exp, _ := strconv.ParseInt(parts[2], 10, 64)
+	leaseOp := parts[3]
+	manual := parts[4] == "1"
+	if manual || leaseOp != opID {
+		return false
+	}
+	if exp > 0 && now >= exp {
+		return false
+	}
+	return true
 }
 
 // Prune retains the newest 50 records, always retaining the current operation.

@@ -123,23 +123,27 @@ Retention keeps the newest `retain_releases` successful Releases (with their sec
 
 ## Locks
 
-Each App Destination has one lock, a `lock/` directory in the App directory on its (first) Server with `info.json` (who, command, Version, message, time). `deploy` and `apply` take it before they build and ship, and hold it through the rollout and Tunnel, so a second deploy is refused at once, before it builds or retags this Version's image on the Server, naming the holder:
+Each App Destination has one lock, a `lock/` directory in the App directory on its (first) Server (every Server for Roles) with `info.json` (who, command, Version, message, time) and an atomically published `lease` (ownership token, Server-clock expiry, operation ID, manual flag). `deploy` and `apply` take it before they build and ship, and hold it through the rollout and Tunnel, so a second deploy is refused at once, before it builds or retags this Version's image on the Server, naming the holder:
 
 ```
 ✗ [main] Acquire lock
-  locked by alice@laptop (deploy 3f2a…) since 2026-11-03T12:00:11Z; if the lock is stale (its run was killed), run `yoho lock release --force`
+  locked by alice@laptop (deploy 3f2a…) since 2026-11-03T12:00:11Z (expires in 9m45s); if the lock is stale (its run was killed), run `yoho lock release --force`
 ```
 
-`rollback`, `secrets rotate`, `backup run`, `backup restore`, `backup drill`, `schedule install` and Scheduled Backups take the same lock. With `--lock-wait` (15 minutes) or `--lock-wait=DURATION`, `deploy`, `apply`, `rollback`, `secrets rotate` and `backup run|restore|drill` wait instead, checking every 15 seconds and printing who holds it (`--json`: `step_wait` events with a `holder` object, then `lock_acquired`). The default is to refuse.
+**Automatic lock TTL (`lock_ttl`):** By default, automatic operational locks expire after **10 minutes** on the Server clock (`lock_ttl: 10m`, configurable globally or per Destination in `yoho.yml`, range `30s`–`24h`, or `"0"` to disable). When a CI runner or laptop is killed before Server mutations begin (for example during a local build, plan, or secret resolution), the next command automatically clears the expired lock and logs a warning plus a `lock_expired_cleared` JSON event and audit entry. Local builds run with attempt-scoped tags and stop before expiry; once Server mutations begin, Yoho pins ownership through commit (or confirmed pre-irreversible recovery) and tracks mutating Server commands in `lock/writers/` so automatic takeover never overlaps an in-flight or interrupted Server write. An interrupted Server mutation blocks automatic takeover (and causes `--lock-wait` to fail fast) until you inspect Server state and run `yoho lock release --force`.
+
+Exemptions (locks that keep `TTL = 0` and never auto-expire): manual locks (`yoho lock acquire`), Backups/restores and Scheduled Backups, `yoho app start`, `yoho db promote`, `yoho service move`, teardown (`remove`, `preview down`, `preview prune`), Swarm Destinations, WireGuard mesh Destinations, migration cutovers (`migrate`), `tunnel route`, deploys using `registry`, `transport.mode: pussh`, `builder.location: remote`, or `builder.location: server`, commands with active locked Hook scripts, and Gate locks (which use `PID + BootID` stale-lock detection). Upgrade all CLIs and CI runners that deploy to a Destination before relying on automatic expiry or `--force` takeover protection; older binaries do not check lock tokens on unlock.
+
+`rollback`, `secrets rotate`, `backup run`, `backup restore`, `backup drill`, `schedule install` and Scheduled Backups take the same lock. With `--lock-wait` (15 minutes, deliberately longer than the 10-minute default `lock_ttl`) or `--lock-wait=DURATION`, `deploy`, `apply`, `rollback`, `secrets rotate` and `backup run|restore|drill` wait instead, checking every 15 seconds and printing who holds it and when it expires (`--json`: `step_wait` events with a `holder` object, `lock_expired_cleared` if an expired lock was taken over, then `lock_acquired`). The default is to refuse.
 
 ```sh
-yoho lock acquire -m "database maintenance"   # hold it by hand
-yoho lock status                               # who holds it, since when, why
+yoho lock acquire -m "database maintenance"   # hold it by hand (never expires)
+yoho lock status                               # who holds it, since when, expiry, why
 yoho lock release                              # release a lock taken with acquire
-yoho lock release --force                      # also a lock a killed command left
+yoho lock release --force                      # also a lock a killed command left (refuses live Server writers)
 ```
 
-While a lock taken with `yoho lock acquire` is held, deploys and rollbacks refuse with its message, and a Scheduled Backup is skipped (``skipped: the Destination is locked by hand (…); this Scheduled Backup runs again at its next time after `yoho lock release` ``). `yoho lock release` without `--force` refuses a lock a command holds: wait for it, or use `--force` when that run was killed. `--json` emits a `lock` event (`action`, `locked`, `performer`, `command`, `version`, `message`, `since`, `manual`). A held Destination gate (`<root>/appdirs/<app>/d/<destination>/gate`, taken for a moment by every lock taker) is not the lock: remove it by hand when a killed run left it.
+While a lock taken with `yoho lock acquire` is held, deploys and rollbacks refuse with its message, and a Scheduled Backup is skipped (``skipped: the Destination is locked by hand (…); this Scheduled Backup runs again at its next time after `yoho lock release` ``). `yoho lock release` without `--force` refuses a lock a command holds: wait for it, or use `--force` when that run was killed. Even with `--force`, Yoho refuses to remove a lock whose Server command is provably still running. `--json` emits a `lock` event (`action`, `locked`, `performer`, `command`, `version`, `message`, `since`, `manual`, plus `expires_at`, `expired`, `ttl_seconds`, `active_writer`, `interrupted_writer`, `committing` when applicable). A held Destination gate (`<root>/appdirs/<app>/d/<destination>/gate`, taken for a moment by every lock taker) is not the lock: remove it by hand when a killed run left it.
 
 ## Failure behavior
 

@@ -141,7 +141,7 @@ func (m Mode) unitDir(ctx context.Context, h remote.Host) (string, error) {
 	if m.Sudo {
 		return systemUnitDir, nil
 	}
-	home, err := h.Output(ctx, remote.Cmd{Script: `printf '%s' "$HOME"`})
+	home, err := h.Output(ctx, remote.Cmd{Script: `printf '%s' "$HOME"`, ReadOnly: true})
 	if err != nil {
 		return "", err
 	}
@@ -321,7 +321,7 @@ func Install(ctx context.Context, h remote.Host, o InstallOptions) (*InstallResu
 	}
 
 	for _, s := range specs {
-		if err := h.Run(ctx, remote.Cmd{Script: "systemd-analyze calendar " + remote.Quote(s.Schedule) + " >/dev/null"}); err != nil {
+		if err := h.Run(ctx, remote.Cmd{Script: "systemd-analyze calendar " + remote.Quote(s.Schedule) + " >/dev/null", ReadOnly: true}); err != nil {
 			return nil, fmt.Errorf("job %s: invalid schedule %q: %w", s.Job, s.Schedule, err)
 		}
 	}
@@ -381,10 +381,10 @@ func Install(ctx context.Context, h remote.Host, o InstallOptions) (*InstallResu
 
 	if !m.Sudo {
 		// The marker file works without a login session, unlike loginctl show-user.
-		out, _ := h.Output(ctx, remote.Cmd{Script: `u="$(id -un)"; if [ -e "/var/lib/systemd/linger/$u" ]; then echo "on $u"; else echo "off $u"; fi`})
+		out, _ := h.Output(ctx, remote.Cmd{Script: `u="$(id -un)"; if [ -e "/var/lib/systemd/linger/$u" ]; then echo "on $u"; else echo "off $u"; fi`, ReadOnly: true})
 		if state, u, _ := strings.Cut(strings.TrimSpace(out), " "); state != "on" {
 			if u == "" {
-				u, _ = h.Output(ctx, remote.Cmd{Script: "id -un"})
+				u, _ = h.Output(ctx, remote.Cmd{Script: "id -un", ReadOnly: true})
 				u = strings.TrimSpace(u)
 			}
 			w := fmt.Sprintf("linger is off for %s: user timers stop when the user logs out. Run `yoho setup` (it enables linger), or on the Server: sudo loginctl enable-linger %s", u, u)
@@ -402,7 +402,7 @@ func Install(ctx context.Context, h remote.Host, o InstallOptions) (*InstallResu
 // the spec on the Server records who owns the name.
 func checkSpecOwner(ctx context.Context, h remote.Host, s Spec, sudo bool) error {
 	sp := SpecPath(s.App, s.Destination, s.Job)
-	out, err := h.Output(ctx, remote.Cmd{Script: "cat " + remote.Quote(sp) + " 2>/dev/null || true", Sudo: sudo})
+	out, err := h.Output(ctx, remote.Cmd{Script: "cat " + remote.Quote(sp) + " 2>/dev/null || true", Sudo: sudo, ReadOnly: true})
 	if err != nil || strings.TrimSpace(out) == "" {
 		return nil
 	}
@@ -427,7 +427,7 @@ func uploadBinary(ctx context.Context, h remote.Host, local string, m Mode, logf
 	want := hex.EncodeToString(sum[:])
 	bin := m.binPath()
 	shaCmd := "sha256sum " + remote.Quote(bin) + " 2>/dev/null | cut -d' ' -f1"
-	if got, _ := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: m.Sudo}); got == want {
+	if got, _ := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: m.Sudo, ReadOnly: true}); got == want {
 		return nil
 	}
 	if m.Sudo {
@@ -441,7 +441,7 @@ func uploadBinary(ctx context.Context, h remote.Host, local string, m Mode, logf
 	if err := h.WriteFile(ctx, bin, data, 0o755, m.Sudo); err != nil {
 		return fmt.Errorf("upload yoho binary: %w", err)
 	}
-	got, err := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: m.Sudo})
+	got, err := h.Output(ctx, remote.Cmd{Script: shaCmd, Sudo: m.Sudo, ReadOnly: true})
 	if err != nil || got != want {
 		return fmt.Errorf("yoho binary checksum mismatch on Server (got %q, want %s): %v", got, want, err)
 	}
@@ -501,7 +501,7 @@ func Remove(ctx context.Context, h remote.Host, o RemoveOptions) ([]string, erro
 // parsed spec avoids ambiguity of dashed names in file prefixes.
 func loadSpecs(ctx context.Context, h remote.Host, app, dest string, sudo bool) ([]Spec, error) {
 	dir := release.JobsDir()
-	out, err := h.Output(ctx, remote.Cmd{Script: "ls -1 " + remote.Quote(dir) + " 2>/dev/null || true", Sudo: sudo})
+	out, err := h.Output(ctx, remote.Cmd{Script: "ls -1 " + remote.Quote(dir) + " 2>/dev/null || true", Sudo: sudo, ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("list job specs: %w", err)
 	}

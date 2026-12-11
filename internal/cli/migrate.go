@@ -235,12 +235,12 @@ func (a *app) rollbackCutover(ctx context.Context, force bool) (err error) {
 		return err
 	}
 	h := hosts[0]
-	unlock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Command: "rollback --cutover"})
+	lock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Command: "rollback --cutover"})
 	if err != nil {
 		u.Step(h.Name, "Lock").Fail(err, "")
 		return &silentError{err}
 	}
-	defer unlock(context.WithoutCancel(ctx))
+	defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
 	return a.rollbackCutoverOn(ctx, h, store, force)
 }
 

@@ -110,12 +110,12 @@ func (a *app) rolesManualLock(ctx context.Context, verb, message string, force b
 	}
 	defer done()
 	if verb == "acquire" {
-		u, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Performer: performer(), Command: deploy.ManualLockCommand, Message: message, Time: time.Now().UTC()}, true)
+		l, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Performer: performer(), Command: deploy.ManualLockCommand, Message: message, Time: time.Now().UTC()}, true)
 		if e != nil {
 			return e
 		}
 		if e = beginOperation(ctx); e != nil {
-			_ = u(ctx)
+			_ = l.Unlock(ctx)
 			return e
 		}
 		a.ui.Event("lock", "Locked all Roles Servers", map[string]any{"action": verb, "locked": true})
@@ -124,30 +124,36 @@ func (a *app) rolesManualLock(ctx context.Context, verb, message string, force b
 	// Refuse the entire release before dropping any maintenance lock.
 	if verb == "release" && !force {
 		for _, h := range hosts {
-			info, held, e := deploy.ReadLock(ctx, h.Host, a.cfg.App, a.destName)
+			st, e := deploy.ReadLock(ctx, h.Host, a.cfg.App, a.destName)
 			if e != nil {
 				return e
 			}
-			if held && info.Command != deploy.ManualLockCommand {
-				return fmt.Errorf("Server %s lock is held by %s; wait or use --force for a killed run", h.Name, describeHolder(info))
+			if st.Held && st.Info.Command != deploy.ManualLockCommand {
+				return fmt.Errorf("Server %s lock is held by %s; wait or use --force for a killed run", h.Name, describeHolder(st.Info))
 			}
 		}
 	}
 	for _, h := range hosts {
 		var info deploy.LockInfo
 		var held bool
+		var fields map[string]any
 		if verb == "status" {
-			info, held, e = deploy.ReadLock(ctx, h.Host, a.cfg.App, a.destName)
+			st, se := deploy.ReadLock(ctx, h.Host, a.cfg.App, a.destName)
+			if se != nil {
+				return se
+			}
+			info, held = st.Info, st.Held
+			fields = withAction(lockFieldsWithMeta(st.Info, st.Held, st.ServerNow, st.ExpiresAtUnix, st.ActiveWriter, st.InterruptedWriter, st.Committing), verb)
 		} else {
 			if e = beginOperation(ctx); e != nil {
 				return e
 			}
 			info, held, e = deploy.ReleaseLock(ctx, h.Host, a.cfg.App, a.destName, force)
+			if e != nil {
+				return e
+			}
+			fields = withAction(lockFields(info, held), verb)
 		}
-		if e != nil {
-			return e
-		}
-		fields := withAction(lockFields(info, held), verb)
 		fields["server"] = h.Name
 		if verb == "release" {
 			fields["released"] = held

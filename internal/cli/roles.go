@@ -20,7 +20,7 @@ func privateAddresses(hosts []plan.NamedHost) map[string]string {
 	return out
 }
 
-func (a *app) deployLocks(ctx context.Context, hosts []plan.NamedHost, ver string) (func(context.Context) error, error) {
+func (a *app) deployLocks(ctx context.Context, hosts []plan.NamedHost, ver string) (*deploy.Lock, error) {
 	if a.dest.Roles == nil {
 		return a.deployLock(ctx, hosts[0], ver)
 	}
@@ -190,21 +190,21 @@ func (a *app) rolesStatus(ctx context.Context) error {
 	return nil
 }
 
-func (a *app) operationLocks(ctx context.Context, hosts []plan.NamedHost, info deploy.LockInfo, steps bool) (func(context.Context) error, error) {
+func (a *app) operationLocks(ctx context.Context, hosts []plan.NamedHost, info deploy.LockInfo, steps bool) (*deploy.Lock, error) {
 	if a.dest.Roles == nil && len(hosts) > 1 {
 		hosts = hosts[:1]
 	}
-	return deploy.AcquireLocks(ctx, hosts, a.cfg.App, a.destName, info, func(ctx context.Context, h plan.NamedHost, info deploy.LockInfo) (func(context.Context) error, error) {
+	return deploy.AcquireLocks(ctx, hosts, a.cfg.App, a.destName, info, func(ctx context.Context, h plan.NamedHost, info deploy.LockInfo) (*deploy.Lock, error) {
 		if !steps {
 			return a.acquireLock(ctx, h.Host, info)
 		}
 		step := a.ui.Step(h.Name, "Acquire lock")
-		u, e := a.acquireLock(ctx, h.Host, info)
+		l, e := a.acquireLock(ctx, h.Host, info)
 		if e != nil {
 			step.Fail(e, hintFor(e, "check that the Server is reachable"))
 			return nil, &silentError{e}
 		}
 		step.Done()
-		return u, nil
+		return l, nil
 	})
 }

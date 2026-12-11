@@ -21,7 +21,7 @@ func TestLock(t *testing.T) {
 	withRoot(t)
 	ctx := context.Background()
 	h := &remote.Local{}
-	unlock, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "alice", Version: "v1", Command: "deploy"})
+	lock, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "alice", Version: "v1", Command: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,19 +31,19 @@ func TestLock(t *testing.T) {
 		t.Fatalf("second acquire: %v", err)
 	}
 	// Other Destinations are independent.
-	u2, err := AcquireLock(ctx, h, "shop", "staging", LockInfo{Performer: "bob"})
+	l2, err := AcquireLock(ctx, h, "shop", "staging", LockInfo{Performer: "bob"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = u2(ctx)
-	if err := unlock(ctx); err != nil {
+	_ = l2.Unlock(ctx)
+	if err := lock.Unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
-	u3, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "bob"})
+	l3, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "bob"})
 	if err != nil {
 		t.Fatalf("after unlock: %v", err)
 	}
-	_ = u3(ctx)
+	_ = l3.Unlock(ctx)
 }
 
 // respond simulates docker for a deploy where web has one running container.
@@ -290,11 +290,11 @@ func TestReleaseCommandFailureAborts(t *testing.T) {
 func TestDeployLocked(t *testing.T) {
 	withRoot(t)
 	h := &dockerHost{local: &remote.Local{}}
-	unlock, err := AcquireLock(context.Background(), h, "shop", "production", LockInfo{Performer: "carol"})
+	lock, err := AcquireLock(context.Background(), h, "shop", "production", LockInfo{Performer: "carol"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(context.Background())
+	defer lock.Unlock(context.Background())
 	_, err = Compose{}.Deploy(context.Background(), testDeploy(t, h, nil))
 	if err == nil || !strings.Contains(err.Error(), "carol") {
 		t.Fatalf("err = %v", err)

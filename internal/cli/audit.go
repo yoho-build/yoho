@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/yoho-build/yoho/internal/audit"
+	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/operation"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
@@ -125,6 +126,24 @@ func auditNoteVersion(ctx context.Context, v string) {
 	if r, _ := ctx.Value(auditRunKey{}).(*auditRun); r != nil && v != "" && r.rec.Version == "" {
 		r.rec.Version = v
 	}
+}
+
+func auditNoteClearedExpiredLock(ctx context.Context, replaced []deploy.ExpiredLock) {
+	if ctx == nil || len(replaced) == 0 {
+		return
+	}
+	r, _ := ctx.Value(auditRunKey{}).(*auditRun)
+	if r == nil {
+		return
+	}
+	if r.rec.Args == nil {
+		r.rec.Args = map[string]any{}
+	}
+	var summaries []string
+	for _, rep := range replaced {
+		summaries = append(summaries, fmt.Sprintf("%s:%s", rep.Server, describeHolder(rep.Holder)))
+	}
+	r.rec.Args["cleared_expired_lock"] = strings.Join(summaries, "; ")
 }
 
 // auditRun is one audited command: the open Server connection and the

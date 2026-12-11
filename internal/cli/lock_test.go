@@ -40,22 +40,22 @@ func TestLockWaitWaitsForTheHolderThenProceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(80 * time.Millisecond)
-		_ = held(ctx)
+		time.Sleep(60 * time.Millisecond)
+		_ = held.Unlock(ctx)
 	}()
-	unlock, err := a.acquireLock(ctx, h, deploy.LockInfo{Command: "deploy", Version: "v2"})
+	lock, err := a.acquireLock(ctx, h, deploy.LockInfo{Command: "deploy", Version: "v2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(ctx)
+	defer lock.Unlock(ctx)
 	s := out.String()
 	if !strings.Contains(s, `"event":"step_wait"`) || !strings.Contains(s, "held by carol@laptop (yoho lock acquire)") ||
 		!strings.Contains(s, `"holder":{"command":"lock","locked":true,"manual":true,"message":"db maintenance","performer":"carol@laptop"`) || !strings.Contains(s, `"event":"lock_acquired"`) {
 		t.Fatalf("output:\n%s", s)
 	}
-	info, ok, err := deploy.ReadLock(ctx, h, "shop", "production")
-	if err != nil || !ok || info.Command != "deploy" || info.Version != "v2" {
-		t.Fatalf("holder %+v %v %v", info, ok, err)
+	st, err := deploy.ReadLock(ctx, h, "shop", "production")
+	if err != nil || !st.Held || st.Info.Command != "deploy" || st.Info.Version != "v2" {
+		t.Fatalf("holder %+v %v", st, err)
 	}
 }
 

@@ -57,7 +57,9 @@ func TestDeployAbortsWhenCurrentCannotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.scripts = nil
-	fh := &flakyHost{fakeHost: h, fail: func(s string) bool { return strings.Contains(s, "readlink") && !strings.Contains(s, "echo acquired") }}
+	fh := &flakyHost{fakeHost: h, fail: func(s string) bool {
+		return strings.Contains(s, "readlink") && !strings.Contains(s, "yoho_lock_stage") && !strings.Contains(s, "yoho_lock_retire")
+	}}
 	d := testDeploy(t, fh, nil)
 	d.Version = "v2"
 	_, err := (Runtime{}).Deploy(ctx, d)
@@ -169,13 +171,13 @@ type probePreflightHost struct {
 
 func (h *probePreflightHost) Output(ctx context.Context, c remote.Cmd) (string, error) {
 	// The pending-rotation check (deploy.PendingRotations) only lists files.
-	if !strings.Contains(c.Script, "echo acquired") && !strings.Contains(c.Script, "docker info -f") && !strings.Contains(c.Script, "readlink") && !strings.Contains(c.Script, `"$d"/*.next`) {
+	if !strings.Contains(c.Script, "yoho_lock_stage") && !strings.Contains(c.Script, "yoho_lock_retire") && !strings.Contains(c.Script, "docker info -f") && !strings.Contains(c.Script, "readlink") && !strings.Contains(c.Script, `"$d"/*.next`) {
 		h.mutations = append(h.mutations, c.Script)
 	}
 	return h.fakeHost.Output(ctx, c)
 }
 func (h *probePreflightHost) Run(ctx context.Context, c remote.Cmd) error {
-	if !strings.HasPrefix(c.Script, "rm -rf ") || !strings.Contains(c.Script, "/lock'") {
+	if !strings.Contains(c.Script, "yoho_lock_retire") {
 		h.mutations = append(h.mutations, c.Script)
 	}
 	return h.fakeHost.Run(ctx, c)

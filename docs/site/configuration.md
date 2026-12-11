@@ -27,6 +27,7 @@ Validate with `yoho config check`; print the resolved file with `yoho config sho
 | `destinations.<name>.subnet` | Optional IPv4 subnet (CIDR) for the App's compose `default` network, used when Docker's address pools are exhausted (`all predefined address pools have been fully subnetted`). A failed deploy prints a free `/24` found on the Server. Ignored when the compose file sets `ipam` for that network. Compose runtime only (rejected with `runtime: swarm`). Changing it on a deployed App is refused, because Docker would have to recreate the network. |
 | `destinations.<name>.migrate` | One-shot cutover from Coolify, Dokploy or plain compose on this Destination: `from`, `stop`, `claim`, `tunnel`, `on_failure`. Compose runtime and operator access only. See [Migration cutover](#migration-cutover-migrate). |
 | `destinations.<name>.app_dir` | Optional absolute directory on the Server for this Destination's App directory, outside `root`. See [App directory](#app-directory-app_dir). |
+| `destinations.<name>.lock_ttl` | Optional override of top-level `lock_ttl` for this Destination (Go duration `30s`–`24h`, or `"0"` to disable automatic expiry). Inherited by preview Destinations created from this template. |
 | `builder.location` | `local` (default), `remote` (dedicated build Server), `server` (build on the Destination's Server). |
 | `builder.engine` | `auto` (Apple `container` on Apple silicon if installed, else Docker), `docker`, `container`. |
 | `builder.remote` | SSH target; required when `location: remote`. |
@@ -49,6 +50,7 @@ Validate with `yoho config check`; print the resolved file with `yoho config sho
 | `setup` | `user` (default `yoho`), `authorized_keys` (unset: your `~/.ssh/*.pub`; `[]`: none), `packages`, `firewall`, `allow_ports`, `auto_updates`, `swap`, `timezone`. |
 | `hooks.path` | Default `.yoho/hooks`. |
 | `retain_releases` | Releases kept per Server for rollback. Default 5. |
+| `lock_ttl` | Maximum lifetime of an automatic Destination lock on the Server clock before a dead run's lock expires (Go duration `30s`–`24h` such as `10m` or `20m`, or `"0"` to disable). Default `10m`. Manual locks, Backups/restores, Scheduled Jobs, `app start`, `db promote`, `service move`, teardown, Swarm, WireGuard mesh Destinations, cutovers, `tunnel route`, Registry/`pussh`/remote-or-server-Builder builds, commands with locked Hooks, and Gate locks are exempt. See [Locks](zero-downtime.md#locks). |
 
 ## Destinations
 

@@ -467,7 +467,8 @@ script=$(cat)
 case "$* $script" in
   *"docker version"*) printf '29.0.0' ;;
   *"printf missing"*) printf missing ;;
-  *"echo acquired"*) printf acquired ;;
+  *"yoho_lock_stage"*) printf acquired ;;
+  *"yoho_lock_retire"*) printf released ;;
 esac
 `
 			if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0700); err != nil {

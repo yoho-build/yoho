@@ -208,17 +208,40 @@ func (a *app) rotateSecrets(ctx context.Context, services, generated []string, d
 			return err
 		}
 	}
+	var lock *deploy.Lock
+	pinned := false
+	irreversible := false
+	cleanupFailed := false
+	committed := false
+	pinOnce := func(ctx context.Context) error {
+		if pinned || lock == nil {
+			return nil
+		}
+		if perr := lock.PinCommit(ctx); perr != nil {
+			return perr
+		}
+		pinned = true
+		return nil
+	}
 	if !dryRun {
 		// Lock before reading the current Release, so no deploy can land
 		// between that read and the restart (or the database change).
-		unlock, lerr := a.acquireLock(ctx, hosts[0].Host, deploy.LockInfo{Command: "secrets rotate"})
+		var lerr error
+		lock, lerr = a.acquireLock(ctx, hosts[0].Host, deploy.LockInfo{Command: "secrets rotate"})
 		if lerr != nil {
 			err = lerr
 			u.Error(err, appDirHint(err))
 			return &silentError{err}
 		}
+		hosts = lock.GuardHosts(hosts)
+		s.hosts = hosts
 		defer func() {
-			if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+			if pinned && (committed || (!irreversible && !cleanupFailed)) {
+				if uerr := lock.UnpinCommit(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+					err = uerr
+				}
+			}
+			if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
 				err = uerr
 			}
 		}()
@@ -283,6 +306,10 @@ func (a *app) rotateSecrets(ctx context.Context, services, generated []string, d
 	// not: the rotated keys' consumers still restart, then rotate fails.
 	var partial error
 	if len(gens) > 0 && !dryRun {
+		if err = pinOnce(ctx); err != nil {
+			return err
+		}
+		irreversible = true
 		if err = beginOperation(ctx); err != nil {
 			return err
 		}
@@ -365,6 +392,7 @@ func (a *app) rotateSecrets(ctx context.Context, services, generated []string, d
 		}
 	}
 	if len(changed) == 0 {
+		committed = true
 		clearSwapped()
 		if partial != nil {
 			err = partial
@@ -381,6 +409,20 @@ func (a *app) rotateSecrets(ctx context.Context, services, generated []string, d
 		return err
 	}
 	d.Restart, d.RestartFrom = changed, cur
+	if err = pinOnce(ctx); err != nil {
+		return err
+	}
+	d.PinCommit = pinOnce
+	d.OnIrreversible = func() { irreversible = true }
+	d.OnCommitted = func(string) { committed = true }
+	d.OnCandidateCleanup = func(_ string, ok bool) {
+		if !ok {
+			cleanupFailed = true
+		}
+	}
+	d.BeginRecovery = func(rctx context.Context, server string) (remote.Host, bool) {
+		return lock.BeginRecovery(rctx, hosts[0].Host)
+	}
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}
@@ -396,7 +438,7 @@ func (a *app) rotateSecrets(ctx context.Context, services, generated []string, d
 	}
 	clearSwapped()
 	// Scoped deploys read the generation the operator last pushed.
-	if err := hosts[0].Host.Run(ctx, remote.Cmd{Script: "test -f " + remote.Quote(release.AccessSecretsFile(a.cfg.App, a.destName))}); err == nil {
+	if err := hosts[0].Host.Run(ctx, remote.Cmd{Script: "test -f " + remote.Quote(release.AccessSecretsFile(a.cfg.App, a.destName)), ReadOnly: true}); err == nil {
 		u.Warn("Members' scoped deploys still use the secrets last pushed; run `yoho access secrets push`")
 	}
 	if partial != nil {

@@ -233,7 +233,7 @@ func TestPreviewPruneRevalidatesUnderLock(t *testing.T) {
 					t.Fatal("teardown started for changed preview")
 				}
 				out, err := local.Output(ctx, c)
-				if out == "acquired" && err == nil {
+				if strings.HasPrefix(out, "acquired") && err == nil {
 					locked = true
 					write(changed)
 				}
@@ -309,11 +309,11 @@ func TestPreviewAdmissionHoldsAppLock(t *testing.T) {
 	if _, err := os.Stat(lockDir); !os.IsNotExist(err) {
 		t.Fatal("App lock leaked on refusal", err)
 	}
-	unlock, err := deploy.AcquirePreviewLock(ctx, local, "shop", deploy.LockInfo{})
+	lock, err := deploy.AcquirePreviewLock(ctx, local, "shop", deploy.LockInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(ctx)
+	defer lock.Unlock(ctx)
 	if err := a.admitPreview(ctx, h, record); err == nil {
 		t.Fatal("another preview bypassed App lock")
 	}
@@ -355,7 +355,7 @@ func TestPreviewPruneJSONOutcomes(t *testing.T) {
 					t.Fatal("unexpected teardown")
 				}
 				out, err := local.Output(ctx, c)
-				if changed && out == "acquired" && err == nil {
+				if changed && strings.HasPrefix(out, "acquired") && err == nil {
 					record.LastDeployedAt = time.Now().UTC()
 					write()
 				}

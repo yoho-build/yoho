@@ -140,16 +140,16 @@ func (h *Host) Output(_ context.Context, c remote.Cmd) (string, error) {
 		b, _ := io.ReadAll(c.Stdin)
 		h.Env = append(h.Env, string(b))
 	}
-	if strings.Contains(c.Script, "/info.json; echo acquired") {
+	if strings.Contains(c.Script, "yoho_lock_stage") {
 		if h.Locked {
 			return "held\n", nil
 		}
 		h.Locked = true
 		return "acquired\n", nil
 	}
-	if strings.HasPrefix(c.Script, "rm -rf ") && strings.Contains(c.Script, "/lock'") {
+	if strings.Contains(c.Script, "yoho_lock_retire") && strings.Contains(c.Script, "echo released") {
 		h.Locked = false
-		return "", nil
+		return "released\n", nil
 	}
 	var out []string
 	retired := strings.Contains(c.Script, "docker ps -aq")

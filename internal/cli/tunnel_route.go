@@ -439,7 +439,7 @@ func (r *tunnelRouter) run(ctx context.Context) error {
 	}
 
 	step = a.ui.Step(h0.Name, "Acquire lock")
-	unlock, err := a.acquireLock(ctx, h0.Host, deploy.LockInfo{Command: "tunnel route"})
+	lock, err := a.acquireLock(ctx, h0.Host, deploy.LockInfo{Command: "tunnel route"})
 	if err != nil {
 		step.Fail(err, hintFor(err, "check that the Server is reachable"))
 		a.ui.Finished(err, "")
@@ -447,7 +447,7 @@ func (r *tunnelRouter) run(ctx context.Context) error {
 	}
 	step.Done()
 	defer func() {
-		if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil {
+		if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil {
 			a.ui.Warn("%v", uerr)
 		}
 	}()

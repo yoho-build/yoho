@@ -122,6 +122,7 @@ func rolesReleasePhase(ctx context.Context, d *plan.Deploy, parts map[string]*pl
 	runners := map[string]*runner{}
 	plans := map[string][]servicePlan{}
 	for _, server := range sortedKeys(parts) {
+		parts[server].OnIrreversible = d.OnIrreversible
 		r, ps, e := prepareRoleCommands(ctx, parts[server])
 		if e != nil {
 			return e

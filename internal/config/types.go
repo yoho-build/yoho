@@ -39,6 +39,12 @@ type Config struct {
 
 	// Number of Releases kept per Server for rollback. Default 5.
 	RetainReleases int `json:"retain_releases,omitempty" jsonschema:"minimum=1"`
+
+	// Maximum lifetime of an automatic Destination lock before a dead run's
+	// lock expires (Go duration such as 10m or 20m; 0 disables automatic
+	// expiry). Default 10m; range 30s..24h or 0. Manual locks, Backups,
+	// Scheduled Jobs, Swarm, cutovers, and Gate locks are exempt.
+	LockTTL string `json:"lock_ttl,omitempty" jsonschema:"description=Automatic Destination lock TTL (Go duration 30s..24h such as 10m, or 0 to disable). Default 10m"`
 }
 
 // Server is a machine reachable over SSH.
@@ -151,6 +157,9 @@ type Destination struct {
 	// Cloudflare Tunnel ingress. Recorded in <app dir>/cutover.json; undo
 	// with `yoho rollback --cutover`. Compose runtime and operator access only.
 	Migrate *Migrate `json:"migrate,omitempty"`
+	// Optional override of top-level lock_ttl for this Destination (Go
+	// duration 30s..24h such as 20m, or 0 to disable automatic expiry).
+	LockTTL string `json:"lock_ttl,omitempty" jsonschema:"description=Per-Destination override of lock_ttl (Go duration 30s..24h, or 0 to disable)"`
 }
 
 // Migrate is a Destination's one-shot cutover from another platform (ADR 0012).

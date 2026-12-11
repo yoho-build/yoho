@@ -261,7 +261,7 @@ func (a *app) openSession(ctx context.Context, ver string, readOnly, refresh boo
 
 // buildAndShip builds (unless skipBuild) and ships images, returning
 // Service -> image reference for Services with a build section.
-func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions) (map[string]string, error) {
+func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions, lock *deploy.Lock, beforeServerWrite func(context.Context) error) (map[string]string, error) {
 	u := a.ui
 	images := map[string]string{}
 	if o.SkipBuild {
@@ -322,16 +322,51 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions) (map
 	if a.cfg.Builder.Location == "remote" && builder == nil {
 		u.Info("  remote builder: each image is downloaded to this machine after it builds")
 	}
+	// Server builds write directly to the Server: pin and hold images first.
+	if hasBuild && a.cfg.Builder.Location == "server" && beforeServerWrite != nil {
+		if err := beforeServerWrite(ctx); err != nil {
+			step.Fail(err, hintFor(err, "check the Destination lock and Server state"))
+			return nil, &silentError{err}
+		}
+	}
 	live := &buildLive{u: u, redact: store.RedactString}
 	var progress func(build.BuildProgress)
 	if !u.Verbose {
 		progress = live.progress
 	}
-	imgs, berr := build.Images(ctx, build.Options{
+	buildCtx := ctx
+	var cancelBuild context.CancelFunc
+	attemptToken := ""
+	var plannedAttemptRefs []string
+	if (a.cfg.Builder.Location == "" || a.cfg.Builder.Location == "local") && lock != nil && lock.ExpiresAtUnix > 0 {
+		buildCtx, cancelBuild = lock.Context(ctx)
+		defer cancelBuild()
+		attemptToken = lock.Token
+		for name, svc := range r.Project.Services {
+			if svc.Build != nil {
+				ref := build.ImageName(a.cfg.Registry, a.cfg.App, a.destName, name, ver)
+				plannedAttemptRefs = append(plannedAttemptRefs, build.AttemptImageRef(ref, attemptToken))
+			}
+		}
+		if len(plannedAttemptRefs) > 0 {
+			cleanEng, _ := build.ResolveEngine(a.cfg.Builder, runtime.GOOS, runtime.GOARCH, exec.LookPath, nil)
+			defer func() {
+				cleanBin := "docker"
+				if engine == build.EngineContainer || (engine == "" && cleanEng == build.EngineContainer) {
+					cleanBin = "container"
+				}
+				for _, ref := range plannedAttemptRefs {
+					_ = exec.Command(cleanBin, "image", "rm", ref).Run()
+				}
+			}()
+		}
+	}
+	imgs, berr := build.Images(buildCtx, build.Options{
 		Refresh: o.Refresh, Dir: a.dir, App: a.cfg.App, Destination: a.destName, Version: ver,
 		Project: r.Project, Builder: a.cfg.Builder, Registry: a.cfg.Registry, Direct: builder != nil,
 		Platforms: platforms, BuildEnv: benv, BuildSecretArgs: bargs,
 		Out: store.Redactor(step.Output()), Host: hosts[0].Host,
+		AttemptToken: attemptToken,
 		OnSource: func(src build.SourceSummary) {
 			u.Info("  source: %s (%d files, %s)", src.Root, src.Files, humanBytes(src.Bytes))
 		},
@@ -340,14 +375,21 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions) (map
 		Progress: progress,
 	})
 	if berr != nil {
-		step.Fail(berr, "rerun with -v to see the full build output")
+		if cancelBuild != nil && errors.Is(buildCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			berr = &deploy.LockLostError{Reason: "expired", TTLSeconds: lock.TTLSeconds}
+		}
+		step.Fail(berr, hintFor(berr, "rerun with -v to see the full build output"))
 		return nil, &silentError{berr}
 	}
+	localRefs := map[string]string{}
 	for svc, im := range imgs {
 		images[svc] = im.Ref
 		if im.Built {
 			built = append(built, im.Ref)
 			engine = im.Engine
+			if im.AttemptRef != "" {
+				localRefs[im.Ref] = im.AttemptRef
+			}
 		}
 	}
 	sort.Strings(built)
@@ -359,7 +401,24 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions) (map
 		case builder != nil:
 			u.Info("scan skipped: images remain on the remote Builder")
 		default:
-			build.ScanImages(ctx, built, engine, platform, u, nil)
+			scanRefs := built
+			if len(localRefs) > 0 {
+				scanRefs = make([]string, len(built))
+				for i, ref := range built {
+					if lr := localRefs[ref]; lr != "" {
+						scanRefs[i] = lr
+					} else {
+						scanRefs[i] = ref
+					}
+				}
+			}
+			build.ScanImages(ctx, scanRefs, engine, platform, u, nil)
+		}
+	}
+
+	if len(built) > 0 && a.cfg.Builder.Location != "server" && beforeServerWrite != nil {
+		if err := beforeServerWrite(ctx); err != nil {
+			return nil, err
 		}
 	}
 
@@ -415,6 +474,8 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions) (map
 			Images: built, Hosts: hs, Mode: a.cfg.Transport.Mode, Registry: a.cfg.Registry,
 			RegistryPassword: regPW, Out: shipOut, Platform: platform, Engine: engine,
 			OnDecision: a.transportDecision,
+			ForceLoad:  lock != nil && lock.ExpiresAtUnix > 0,
+			LocalRefs:  localRefs,
 		})
 		_ = shipOut.Flush()
 		if perr != nil {
@@ -918,18 +979,65 @@ func (a *app) rollback(ctx context.Context, v string, releaseSecrets bool) (err 
 	d.Hook = a.hookFunc(target, "rollback", hosts)
 	a.ui.Title("Rolling back %s on %s to %s", a.cfg.App, a.destName, shortVersion(target))
 	step := a.ui.Step(hosts[0].Name, "Acquire lock")
-	unlock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Version: target, Command: "rollback"}, false)
+	lock, err := a.operationLocks(ctx, hosts, deploy.LockInfo{Version: target, Command: "rollback"}, false)
 	if err != nil {
 		step.Fail(err, hintFor(err, "check that the Server is reachable"))
 		a.ui.Finished(err, "")
 		return &silentError{err}
 	}
 	step.Done()
+	guardedHosts := lock.GuardHosts(hosts)
+	d.Servers = guardedHosts
+	pinned := false
+	irreversible := false
+	cleanupFailed := false
+	committedHosts := map[string]bool{}
+	pinOnce := func(ctx context.Context) error {
+		if pinned {
+			return nil
+		}
+		if perr := lock.PinCommit(ctx); perr != nil {
+			return perr
+		}
+		pinned = true
+		return nil
+	}
 	defer func() {
-		if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+		allCommitted := len(guardedHosts) > 0
+		for _, h := range guardedHosts {
+			if !committedHosts[h.Name] {
+				allCommitted = false
+				break
+			}
+		}
+		if pinned && (allCommitted || (!irreversible && !cleanupFailed)) {
+			if uerr := lock.UnpinCommit(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+				err = uerr
+			}
+		}
+		if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
 			err = uerr
 		}
 	}()
+	if err = pinOnce(ctx); err != nil {
+		return err
+	}
+	d.PinCommit = pinOnce
+	d.OnIrreversible = func() { irreversible = true }
+	d.OnCommitted = func(server string) { committedHosts[server] = true }
+	d.OnCandidateCleanup = func(_ string, ok bool) {
+		if !ok {
+			cleanupFailed = true
+		}
+	}
+	d.BeginRecovery = func(rctx context.Context, server string) (remote.Host, bool) {
+		for _, h := range guardedHosts {
+			if h.Name == server {
+				return lock.BeginRecovery(rctx, h.Host)
+			}
+		}
+		return nil, false
+	}
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}
@@ -937,11 +1045,11 @@ func (a *app) rollback(ctx context.Context, v string, releaseSecrets bool) (err 
 	if releaseSecrets {
 		a.ui.Warn("--with-release-secrets: the Services start with Release %s's own secret values; every secret rotated since (a replaced API key, a leaked password) comes back until the next deploy", shortVersion(target))
 	}
-	for _, w := range deploy.RollbackWarnings(ctx, hosts[0].Host, a.cfg.App, a.destName, target, releaseSecrets) {
+	for _, w := range deploy.RollbackWarnings(ctx, guardedHosts[0].Host, a.cfg.App, a.destName, target, releaseSecrets) {
 		a.ui.Warn("%s", w)
 	}
-	a.warnTunnelBypass(ctx, hosts[0].Host, target)
-	step = a.ui.Step(hosts[0].Name, "Redeploy %s", shortVersion(target))
+	a.warnTunnelBypass(ctx, guardedHosts[0].Host, target)
+	step = a.ui.Step(guardedHosts[0].Name, "Redeploy %s", shortVersion(target))
 	rel, err := a.lockedRuntime().Rollback(ctx, d, target)
 	if err != nil {
 		step.Fail(err, hintFor(err, "see `yoho releases`"))

@@ -165,12 +165,12 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 		if len(d.Restart) > 0 {
 			cmd = "secrets rotate"
 		}
-		unlock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, deploy.LockInfo{Performer: d.Performer, Version: d.Version, Command: cmd, Time: start})
+		lock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, deploy.LockInfo{Performer: d.Performer, Version: d.Version, Command: cmd, Time: start, OperationID: d.OperationID})
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if uerr := unlock(ctx); uerr != nil && err == nil {
+			if uerr := lock.Unlock(ctx); uerr != nil && err == nil {
 				err = uerr
 			}
 		}()
@@ -254,7 +254,10 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 	// so plan and rollback keep comparing against what actually runs. Swarm
 	// rolls back only the Services whose update failed; once the stack was
 	// touched, restoreStack puts the others back on the recorded spec too.
-	prevFiles := deploy.SnapshotRelease(ctx, h, relDir)
+	prevFiles, err := deploy.SnapshotRelease(ctx, h, relDir)
+	if err != nil {
+		return nil, err
+	}
 	// What runs before this attempt is the current Release, which may not be
 	// the Version being (re)deployed.
 	liveDir := relDir
@@ -1221,12 +1224,12 @@ func (rt Runtime) Rollback(ctx context.Context, d *plan.Deploy, version string) 
 	stackFile := path.Join(relDir, "compose.yaml")
 
 	if !rt.LockHeld {
-		unlock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, deploy.LockInfo{Performer: d.Performer, Version: version, Command: "rollback", Time: start})
+		lock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, deploy.LockInfo{Performer: d.Performer, Version: version, Command: "rollback", Time: start, OperationID: d.OperationID})
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if uerr := unlock(ctx); uerr != nil && err == nil {
+			if uerr := lock.Unlock(ctx); uerr != nil && err == nil {
 				err = uerr
 			}
 		}()
@@ -1294,7 +1297,10 @@ func (rt Runtime) Rollback(ctx context.Context, d *plan.Deploy, version string) 
 		}
 	}
 	if sec.write {
-		snap := deploy.SnapshotRelease(ctx, h, relDir)
+		snap, serr := deploy.SnapshotRelease(ctx, h, relDir)
+		if serr != nil {
+			return nil, serr
+		}
 		defer func() {
 			if err != nil {
 				deploy.RestoreRelease(ctx, h, relDir, snap, r.logf)

@@ -58,7 +58,11 @@ func List(ctx context.Context, o ListOptions) (entries []Entry, err error) {
 		lock := o.Lock
 		if lock == nil {
 			lock = func(ctx context.Context) (func(context.Context) error, error) {
-				return deploy.AcquireLock(ctx, o.Host, o.App, o.Destination, deploy.LockInfo{Command: "backup list"})
+				lock, err := deploy.AcquireLock(ctx, o.Host, o.App, o.Destination, deploy.LockInfo{Command: "backup list"})
+				if err != nil {
+					return nil, err
+				}
+				return lock.Unlock, nil
 			}
 		}
 		unlock, lerr := lock(ctx)

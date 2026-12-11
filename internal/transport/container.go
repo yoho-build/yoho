@@ -36,13 +36,14 @@ func (p *pusher) buildExec() build.Exec {
 func (p *pusher) containerIDs(ctx context.Context) (map[string]string, error) {
 	res := map[string]string{}
 	for _, img := range p.o.Images {
-		ci, err := build.InspectContainerImage(ctx, p.buildExec(), img)
+		lr := p.localRef(img)
+		ci, err := build.InspectContainerImage(ctx, p.buildExec(), lr)
 		if err != nil {
 			return nil, fmt.Errorf("image not found in container's store: %w", err)
 		}
 		v, ok := ci.Variant(p.o.Platform)
 		if !ok {
-			return nil, fmt.Errorf("image %s has no %s variant in container's store", img, platformOr(p.o.Platform, "single"))
+			return nil, fmt.Errorf("image %s has no %s variant in container's store", lr, platformOr(p.o.Platform, "single"))
 		}
 		res[img] = v.Fingerprint
 	}
@@ -129,13 +130,14 @@ func (p *pusher) saveContainerTar(ctx context.Context, imgs []string) (*os.File,
 // docker pull over an SSH reverse tunnel to an ephemeral local OCI registry,
 // falling back to streaming the already-exported tar into `docker load`.
 func (p *pusher) pushContainer(ctx context.Context, h remote.Host, imgs []string) (string, int64, error) {
-	f, cleanup, err := p.saveContainerTar(ctx, imgs)
+	localImgs := p.localRefs(imgs)
+	f, cleanup, err := p.saveContainerTar(ctx, localImgs)
 	if err != nil {
 		return MethodLoad, 0, err
 	}
 	defer cleanup()
 
-	if p.o.Mode != MethodLoad {
+	if p.o.Mode != MethodLoad && !p.o.ForceLoad {
 		n, perr := p.pullContainer(ctx, h, f, imgs)
 		if perr == nil {
 			p.report(h, Decision{Mode: MethodLayers, Reason: "Apple container layer-aware pull over SSH tunnel"})
@@ -156,7 +158,7 @@ func (p *pusher) pushContainer(ctx context.Context, h remote.Host, imgs []string
 // forwarded to h via SSH reverse port forwarding so Docker on h skips any
 // layer digest already present in its store.
 func (p *pusher) pullContainer(ctx context.Context, h remote.Host, f *os.File, imgs []string) (int64, error) {
-	rf, ok := h.(remote.ReverseForwarder)
+	rf, ok := remote.UnwrapHost(h).(remote.ReverseForwarder)
 	if !ok {
 		return 0, &unavailableError{Fallback("container")}
 	}
@@ -207,13 +209,22 @@ func (p *pusher) streamContainerTar(ctx context.Context, h remote.Host, f *os.Fi
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	ids, extra, err := DockerArchiveManifest(f, p.o.Platform, imgs)
+	localImgs := p.localRefs(imgs)
+	rawIDs, extra, err := DockerArchiveManifest(f, p.o.Platform, localImgs)
 	if err != nil {
 		return 0, err
 	}
-	for _, img := range imgs {
-		if _, ok := ids[img]; !ok {
-			return 0, fmt.Errorf("image archive does not contain %s", img)
+	ids := make(map[string]ArchiveIDs, len(imgs))
+	var cleanupAttempt []string
+	for i, img := range imgs {
+		lr := localImgs[i]
+		id, ok := rawIDs[lr]
+		if !ok {
+			return 0, fmt.Errorf("image archive does not contain %s", lr)
+		}
+		ids[img] = id
+		if lr != img {
+			cleanupAttempt = append(cleanupAttempt, "docker image rm "+remote.Quote(lr)+" >/dev/null 2>&1 || true")
 		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -230,7 +241,11 @@ func (p *pusher) streamContainerTar(ctx context.Context, h remote.Host, f *os.Fi
 		pw.CloseWithError(err)
 		writeErr <- err
 	}()
-	runErr := h.Run(ctx, remote.Cmd{Script: ContainerLoadScript(ids, imgs), Stdin: pr, Stdout: p.out, Stderr: p.out})
+	script := ContainerLoadScript(ids, imgs)
+	if len(cleanupAttempt) > 0 {
+		script += "\n" + strings.Join(cleanupAttempt, "\n")
+	}
+	runErr := h.Run(ctx, remote.Cmd{Script: script, Stdin: pr, Stdout: p.out, Stderr: p.out})
 	pr.CloseWithError(errors.New("docker load ended"))
 	if runErr != nil {
 		cancel()

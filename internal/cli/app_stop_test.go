@@ -105,7 +105,9 @@ func TestAppStopAndStart(t *testing.T) {
 	if err != nil || json.Unmarshal(b, &stopped) != nil || stopped["db"].Reason != "maintenance" {
 		t.Fatalf("%s %v", b, err)
 	}
-	if !strings.Contains(strings.Join(h.scripts, "\n"), deploy.StopScript("shop", "staging", "db")) {
+	allScripts := strings.Join(h.scripts, "\n")
+	wantStop := deploy.StopScript("shop", "staging", "db")
+	if !strings.Contains(allScripts, wantStop) && !strings.Contains(strings.ReplaceAll(allScripts, `'\''`, `'`), wantStop) {
 		t.Fatalf("no stop script:\n%s", strings.Join(h.scripts, "\n---\n"))
 	}
 	if strings.Contains(strings.Join(h.scripts, "\n"), "volume") {

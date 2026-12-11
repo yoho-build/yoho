@@ -189,7 +189,8 @@ func (a *app) collectChanges(ctx context.Context, s *session, refresh bool) (cha
 		for _, h := range s.hosts {
 			hosts = append(hosts, h.Host)
 		}
-		choices, err := transport.Preview(ctx, transport.PushOptions{Hosts: hosts, Mode: a.cfg.Transport.Mode, Engine: engine})
+		forceLoad := a.lockTTL(deploy.LockInfo{Command: "deploy"}) > 0
+		choices, err := transport.Preview(ctx, transport.PushOptions{Hosts: hosts, Mode: a.cfg.Transport.Mode, Engine: engine, ForceLoad: forceLoad})
 		if err != nil {
 			return nil, false, err
 		}
@@ -487,13 +488,19 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 	// Take the Destination lock before building and shipping, and hold it
 	// through the rollout: a second deploy fails fast, before it retags
 	// this Version's images on the Server under a running one.
-	unlock, err := a.deployLocks(ctx, s.hosts, ver)
+	rawHosts := s.hosts
+	lock, err := a.deployLocks(ctx, rawHosts, ver)
 	if err != nil {
 		return err
 	}
+	s.hosts = lock.GuardHosts(rawHosts)
+	var finalizePin func(context.Context)
 	defer func() {
-		if unlock != nil {
-			if uerr := unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+		if finalizePin != nil {
+			finalizePin(ctx)
+		}
+		if lock != nil {
+			if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil && err == nil {
 				err = uerr
 			}
 		}
@@ -579,24 +586,139 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 	// store deletes an image whose last tag moves) until the Release is
 	// recorded or the tags are restored.
 	preRollout := true
-	var drops []func()
-	defer func() {
-		for _, h := range s.hosts {
-			if err != nil && preRollout && deployNeeded {
-				deploy.RestoreVersionImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver)
+	shipAttempted := false
+	pinned := false
+	holdUncertain := false
+	irreversible := false
+	cleanupFailed := false
+	committedHosts := map[string]bool{}
+	restoreResults := map[string]bool{}
+	hostDrops := map[string]func(remote.Host){}
+	rolloutNeeded := deployNeeded && (o.Refresh || !co.deployed(ver))
+	finalized := false
+
+	pinOnce := func(ctx context.Context) error {
+		if pinned || lock == nil {
+			return nil
+		}
+		if perr := lock.PinCommit(ctx); perr != nil {
+			return perr
+		}
+		pinned = true
+		return nil
+	}
+
+	prepareServerShip := func(ctx context.Context) error {
+		if err := pinOnce(ctx); err != nil {
+			return err
+		}
+		if deployNeeded && !o.SkipBuild {
+			for _, h := range s.hosts {
+				drop, uncertain, herr := deploy.HoldVersionImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver, lock.Token)
+				if drop != nil {
+					hostDrops[h.Name] = drop
+				}
+				if herr != nil {
+					if uncertain {
+						holdUncertain = true
+					} else {
+						// Pre-tag/read-only refusal: drop any partial holds created on earlier hosts.
+						for _, d := range hostDrops {
+							d(nil)
+						}
+						hostDrops = map[string]func(remote.Host){}
+					}
+					return herr
+				}
 			}
 		}
-		for _, drop := range drops {
-			drop()
+		// Mark image publication attempted ONLY after all holds succeeded.
+		shipAttempted = true
+		return nil
+	}
+
+	finalizePin = func(ctx context.Context) {
+		if finalized {
+			return
 		}
-	}()
-	if deployNeeded && !o.SkipBuild {
-		for _, h := range s.hosts {
-			drops = append(drops, deploy.HoldVersionImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver))
+		finalized = true
+		allCommitted := !rolloutNeeded
+		if rolloutNeeded {
+			allCommitted = len(s.hosts) > 0
+			for _, h := range s.hosts {
+				if !committedHosts[h.Name] {
+					allCommitted = false
+					break
+				}
+			}
+		}
+		if allCommitted {
+			for _, h := range s.hosts {
+				if drop := hostDrops[h.Name]; drop != nil {
+					drop(lock.Guard(remote.UnwrapHost(h.Host)))
+				}
+			}
+			if pinned && lock != nil {
+				if uerr := lock.UnpinCommit(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+					err = uerr
+				}
+			}
+			return
+		}
+		allRestored := !holdUncertain
+		var lockLost *deploy.LockLostError
+		if preRollout && shipAttempted && deployNeeded {
+			if !holdUncertain {
+				if errors.As(err, &lockLost) {
+					allRestored = false
+				} else {
+					for _, h := range s.hosts {
+						// Atomically fence off any late forward ship command under the
+						// Destination gate (confirming writers/ is empty and rotating
+						// the lease token) before restoring tags or dropping holds.
+						rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+						recHost, ok := lock.BeginRecovery(rctx, h.Host)
+						rcancel()
+						if !ok {
+							allRestored = false
+							continue
+						}
+						if deploy.RestoreVersionImages(ctx, recHost, os.Stdout, h.Name, a.cfg.App, a.destName, ver) {
+							if drop := hostDrops[h.Name]; drop != nil {
+								drop(recHost)
+							}
+						} else {
+							allRestored = false
+						}
+					}
+				}
+			}
+		} else if !preRollout {
+			for _, h := range s.hosts {
+				if committedHosts[h.Name] || restoreResults[h.Name] {
+					if drop := hostDrops[h.Name]; drop != nil {
+						drop(lock.Guard(remote.UnwrapHost(h.Host)))
+					}
+				} else {
+					allRestored = false
+				}
+			}
+		} else if !holdUncertain {
+			for _, h := range s.hosts {
+				if drop := hostDrops[h.Name]; drop != nil {
+					drop(lock.Guard(remote.UnwrapHost(h.Host)))
+				}
+			}
+		}
+		if pinned && lock != nil && !holdUncertain && !irreversible && allRestored && !cleanupFailed {
+			if uerr := lock.UnpinCommit(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+				err = uerr
+			}
 		}
 	}
-	if deployNeeded && (o.Refresh || !co.deployed(ver)) {
-		if images, err = a.buildAndShip(ctx, s, o); err != nil {
+
+	if rolloutNeeded {
+		if images, err = a.buildAndShip(ctx, s, o, lock, prepareServerShip); err != nil {
 			return err
 		}
 	}
@@ -616,7 +738,11 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		}
 	}
 	var rel *release.Release
-	if deployNeeded && (o.Refresh || !co.deployed(ver)) {
+	if rolloutNeeded {
+		// Ensure mutation pin is held even when --skip-build bypassed prepareServerShip.
+		if err = pinOnce(ctx); err != nil {
+			return co.failed(ctx, err)
+		}
 		d, derr := a.newDeploy(s, images, false)
 		if derr != nil {
 			return co.failed(ctx, derr)
@@ -624,6 +750,23 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		d.Refreshed = o.Refresh
 		if co != nil {
 			d.Cutover = co.j.ID
+		}
+		d.PinCommit = pinOnce
+		d.OnIrreversible = func() { irreversible = true }
+		d.OnCommitted = func(server string) { committedHosts[server] = true }
+		d.OnImageRestore = func(server string, ok bool) { restoreResults[server] = ok }
+		d.OnCandidateCleanup = func(_ string, ok bool) {
+			if !ok {
+				cleanupFailed = true
+			}
+		}
+		d.BeginRecovery = func(rctx context.Context, server string) (remote.Host, bool) {
+			for _, h := range s.hosts {
+				if h.Name == server {
+					return lock.BeginRecovery(rctx, h.Host)
+				}
+			}
+			return nil, false
 		}
 		if err = beginOperation(ctx); err != nil {
 			return err
@@ -661,12 +804,17 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 			return err
 		}
 	}
-	// Installing Scheduled Jobs takes the lock itself.
-	err, unlock = unlock(ctx), nil
+	// Finalize pin and hold tags BEFORE explicitly unlocking prior to Scheduled Jobs.
+	finalizePin(ctx)
 	if err != nil {
 		return err
 	}
-	if err = a.applySchedules(ctx, s.hosts, s.store); err != nil {
+	// Installing Scheduled Jobs takes the lock itself.
+	err, lock = lock.Unlock(ctx), nil
+	if err != nil {
+		return err
+	}
+	if err = a.applySchedules(ctx, rawHosts, s.store); err != nil {
 		u.Step("", "Scheduled Jobs").Fail(err, hintFor(err, "run `yoho schedule status`"))
 		return &silentError{&jobsFailedError{err: err, app: a.cfg.App, dest: a.destName, version: version}}
 	}
@@ -680,19 +828,19 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 
 // deployLock takes the Destination lock for a deploy or apply (waiting
 // with --lock-wait), as a step that shows the holder when it is refused.
-func (a *app) deployLock(ctx context.Context, h plan.NamedHost, ver string) (func(context.Context) error, error) {
+func (a *app) deployLock(ctx context.Context, h plan.NamedHost, ver string) (*deploy.Lock, error) {
 	command := "deploy"
 	if a.dest.Migrate != nil {
 		command = "deploy --cutover"
 	}
 	step := a.ui.Step(h.Name, "Acquire lock")
-	unlock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Version: ver, Command: command})
+	lock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Version: ver, Command: command})
 	if err != nil {
 		step.Fail(err, hintFor(err, "check that the Server is reachable"))
 		return nil, &silentError{err}
 	}
 	step.Done()
-	return unlock, nil
+	return lock, nil
 }
 
 // confirmPrecheck rejects an unconfirmable apply before connecting anywhere.

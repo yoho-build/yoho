@@ -46,7 +46,7 @@ func (h *rolesHost) Run(ctx context.Context, c remote.Cmd) error {
 	return err
 }
 func (h *rolesHost) Output(_ context.Context, c remote.Cmd) (string, error) {
-	if strings.Contains(c.Script, "echo acquired") {
+	if strings.Contains(c.Script, "yoho_lock_stage") {
 		if h.events != nil {
 			*h.events = append(*h.events, "lock "+h.name)
 		}
@@ -55,10 +55,11 @@ func (h *rolesHost) Output(_ context.Context, c remote.Cmd) (string, error) {
 		}
 		return "acquired", nil
 	}
-	if strings.HasPrefix(c.Script, "rm -rf ") && strings.Contains(c.Script, "/lock") {
+	if strings.Contains(c.Script, "yoho_lock_retire") && strings.Contains(c.Script, "echo released") {
 		if h.events != nil {
 			*h.events = append(*h.events, "unlock "+h.name)
 		}
+		return "released", nil
 	}
 	if c.Stdin != nil {
 		b, _ := io.ReadAll(c.Stdin)

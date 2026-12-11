@@ -102,11 +102,11 @@ func TestDeployLockedIsARefusal(t *testing.T) {
 	withRoot(t)
 	h := &dockerHost{local: &remote.Local{}}
 	ctx := context.Background()
-	unlock, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "carol", Command: "secrets rotate"})
+	lock, err := AcquireLock(ctx, h, "shop", "production", LockInfo{Performer: "carol", Command: "secrets rotate"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(ctx)
+	defer lock.Unlock(ctx)
 	for _, run := range []func() error{
 		func() error { _, err := (Compose{}).Deploy(ctx, testDeploy(t, h, nil)); return err },
 		func() error { _, err := (Compose{}).Rollback(ctx, testDeploy(t, h, nil), "v1"); return err },

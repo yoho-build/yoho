@@ -21,6 +21,10 @@ type Cmd struct {
 	Stderr io.Writer // nil: captured into the returned error message
 	// Run with sudo -n (no-op when already root or Host is not configured for sudo).
 	Sudo bool
+	// ReadOnly marks probes that never mutate the Server and may legitimately
+	// exit non-zero (e.g. `test -d`, readiness checks), so a lock-fencing Host
+	// does not record an uncertain writer marker on non-zero exit.
+	ReadOnly bool
 	// Extra environment variables for the script. Values are passed over
 	// stdin-safe channels, never on the ssh command line.
 	Env map[string]string
@@ -41,6 +45,25 @@ type Host interface {
 	ReadFile(ctx context.Context, path string, sudo bool) ([]byte, error)
 	// Close releases connections (ssh ControlMaster).
 	Close() error
+}
+
+// UnwrapHost returns the underlying Host when h wraps another Host (for
+// example a lock-fencing wrapper), repeating until the innermost Host is
+// reached. Callers that inspect *SSH options use UnwrapHost while still
+// executing commands through h.
+func UnwrapHost(h Host) Host {
+	for h != nil {
+		u, ok := h.(interface{ Unwrap() Host })
+		if !ok {
+			return h
+		}
+		next := u.Unwrap()
+		if next == nil || next == h {
+			return h
+		}
+		h = next
+	}
+	return h
 }
 
 // ExitError reports a failed remote command.

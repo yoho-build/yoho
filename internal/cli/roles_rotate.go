@@ -10,6 +10,7 @@ import (
 	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/plan"
 	"github.com/yoho-build/yoho/internal/release"
+	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/roles"
 )
 
@@ -29,12 +30,41 @@ func (a *app) rotateRoles(ctx context.Context, services, generated []string, dry
 			return &validationError{err}
 		}
 	}
+	var lock *deploy.Lock
+	pinned := false
+	irreversible := false
+	cleanupFailed := false
+	committedHosts := map[string]bool{}
+	pinOnce := func(ctx context.Context) error {
+		if pinned || lock == nil {
+			return nil
+		}
+		if perr := lock.PinCommit(ctx); perr != nil {
+			return perr
+		}
+		pinned = true
+		return nil
+	}
 	if !dry {
-		unlock, e := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "secrets rotate"}, true)
+		var e error
+		lock, e = a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "secrets rotate"}, true)
 		if e != nil {
 			return e
 		}
-		defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+		s.hosts = lock.GuardHosts(s.hosts)
+		defer func() {
+			allCommitted := len(s.hosts) > 0
+			for _, h := range s.hosts {
+				if !committedHosts[h.Name] {
+					allCommitted = false
+					break
+				}
+			}
+			if pinned && (allCommitted || (!irreversible && !cleanupFailed)) {
+				err = errors.Join(err, lock.UnpinCommit(context.WithoutCancel(ctx)))
+			}
+			err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx)))
+		}()
 	}
 	images := map[string]string{}
 	built := []string{}
@@ -84,6 +114,9 @@ func (a *app) rotateRoles(ctx context.Context, services, generated []string, dry
 		return err
 	}
 	if !dry {
+		if err = pinOnce(ctx); err != nil {
+			return err
+		}
 		if err = beginOperation(ctx); err != nil {
 			return err
 		}
@@ -108,6 +141,7 @@ func (a *app) rotateRoles(ctx context.Context, services, generated []string, dry
 			return e
 		}
 		if !swapped {
+			irreversible = true
 			if e = deploy.RotateGeneratedSecret(ctx, h.Host, a.cfg.App, a.destName, performer(), g, a.ui.Info, a.ui.Warn); e != nil {
 				return e
 			}
@@ -162,6 +196,27 @@ func (a *app) rotateRoles(ctx context.Context, services, generated []string, dry
 	d.Restart = restarts
 	d.Hook = a.hookFunc(version, "secrets rotate", s.hosts)
 	d.Out = s.store.Redactor(a.ui.Progress())
+	d.PinCommit = pinOnce
+	d.OnIrreversible = func() { irreversible = true }
+	d.OnCommitted = func(server string) { committedHosts[server] = true }
+	d.OnCandidateCleanup = func(_ string, ok bool) {
+		if !ok {
+			cleanupFailed = true
+		}
+	}
+	d.BeginRecovery = func(rctx context.Context, server string) (remote.Host, bool) {
+		for _, h := range s.hosts {
+			if h.Name == server {
+				return lock.BeginRecovery(rctx, h.Host)
+			}
+		}
+		return nil, false
+	}
+	if len(restarts) == 0 {
+		for _, h := range s.hosts {
+			committedHosts[h.Name] = true
+		}
+	}
 	err = deployRolesRotation(ctx, d, restarts)
 	if f, ok := d.Out.(interface{ Flush() error }); ok {
 		_ = f.Flush()

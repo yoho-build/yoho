@@ -133,11 +133,12 @@ func (a *app) planSchedules(ctx context.Context, hosts []plan.NamedHost, store *
 // applySchedules converges Scheduled Jobs to config (install/update/remove).
 func (a *app) applySchedules(ctx context.Context, hosts []plan.NamedHost, store *secrets.Store) error {
 	if a.dest.Roles != nil {
-		u, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule install"}, false)
+		l, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule install"}, false)
 		if e != nil {
 			return e
 		}
-		defer func() { _ = u(context.WithoutCancel(ctx)) }()
+		defer func() { _ = l.Unlock(context.WithoutCancel(ctx)) }()
+		hosts = l.GuardHosts(hosts)
 		for _, h := range hosts {
 			b, e := a.rolesJobsApp(ctx, hosts, h)
 			if e != nil {

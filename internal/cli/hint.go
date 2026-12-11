@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yoho-build/yoho/internal/composefile"
 	"github.com/yoho-build/yoho/internal/deploy"
@@ -43,6 +44,10 @@ func hintFor(err error, def string) string {
 	var lk *deploy.LockedError
 	if errors.As(err, &lk) {
 		return lockHint(lk)
+	}
+	var ll *deploy.LockLostError
+	if errors.As(err, &ll) {
+		return "the Destination lock expired or was replaced before the command finished; increase lock_ttl in yoho.yml (or destinations.<name>.lock_ttl) for longer builds/deploys and rerun"
 	}
 	var ms *deploy.MissingSecretsError
 	if errors.As(err, &ms) {
@@ -102,7 +107,18 @@ func lockHint(le *deploy.LockedError) string {
 	if le.Manual() {
 		return "nothing was changed: the Destination is locked by `yoho lock acquire`; ask the holder, run `yoho lock release` when it may proceed, or pass --lock-wait to wait for it"
 	}
-	h := "nothing was changed: another Yoho command holds the lock of this Destination; wait for it to finish and rerun (or pass --lock-wait). If none is running (a run was killed), the lock is stale: run `yoho lock release --force`, then rerun"
+	if le.ActiveWriter {
+		return "nothing was changed: the previous lock's TTL elapsed while a Server command is still running; wait for it to finish and rerun (or pass --lock-wait)"
+	}
+	if le.InterruptedWriter || le.Committing {
+		return "nothing was changed: a previous Server mutation or commit was interrupted (automatic takeover is blocked to avoid overlapping writes); inspect Server state (`yoho status`, `yoho releases`) and run `yoho lock release --force`, then rerun"
+	}
+	h := "nothing was changed: another Yoho command holds the lock of this Destination; wait for it to finish and rerun (or pass --lock-wait)"
+	if rem := le.Remaining(); rem > 0 {
+		h += fmt.Sprintf(". If that run was killed before starting Server writes, the lock will expire automatically in %s (or run `yoho lock release --force` now)", rem.Round(time.Second))
+	} else {
+		h += ". If none is running (a run was killed), the lock is stale: run `yoho lock release --force`, then rerun"
+	}
 	if le.Holder.Command == "secrets rotate" {
 		h += "; an interrupted `yoho secrets rotate --generated KEY` is finished by running it again"
 	}

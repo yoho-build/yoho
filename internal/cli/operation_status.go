@@ -61,18 +61,17 @@ func operationStatusCmd(g *globals) *cobra.Command {
 			return err
 		}
 		if a.dest.Roles != nil && r.State == "running" {
-			r.LockHeld = false
-			uncertain := false
+			allHeld := len(hosts) > 0
 			for _, h := range hosts {
-				_, held, e := deploy.ReadLock(cmd.Context(), h.Host, a.cfg.App, a.destName)
-				if e != nil {
-					uncertain = true
-					continue
+				st, e := deploy.ReadLock(cmd.Context(), h.Host, a.cfg.App, a.destName)
+				if e != nil || !st.Held || st.LeaseManual || st.LeaseOperationID != r.ID || st.Expired() {
+					allHeld = false
+					break
 				}
-				r.LockHeld = r.LockHeld || held
 			}
+			r.LockHeld = allHeld
 			r.Outcome = "unknown"
-			if r.LockHeld && !uncertain {
+			if allHeld {
 				r.Outcome = "running"
 			}
 		}

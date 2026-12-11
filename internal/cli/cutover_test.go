@@ -249,7 +249,7 @@ func TestCutoverLockSerializesAndRereadsJournal(t *testing.T) {
 	a, s, h, _, _ := cutoverFixture(t, "")
 	first, _ := a.beginCutover(ctx, s, false, false)
 	second, _ := a.beginCutover(ctx, s, false, false)
-	unlock, err := a.deployLock(ctx, s.hosts[0], "v1")
+	lock, err := a.deployLock(ctx, s.hosts[0], "v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestCutoverLockSerializesAndRereadsJournal(t *testing.T) {
 	if err := first.prepare(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := unlock(ctx); err != nil {
+	if err := lock.Unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// second began before first saved the journal; it must see the new state.
@@ -491,7 +491,7 @@ func TestMigratePlanDisplaysRollbackPortWarning(t *testing.T) {
 func TestCutoverLockHostSerializesWithoutAPI(t *testing.T) {
 	ctx := context.Background()
 	h := &migratetest.Host{}
-	unlock, err := deploy.AcquireLock(ctx, h, "shop", "production", deploy.LockInfo{Command: "deploy"})
+	lock, err := deploy.AcquireLock(ctx, h, "shop", "production", deploy.LockInfo{Command: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,17 +500,17 @@ func TestCutoverLockHostSerializesWithoutAPI(t *testing.T) {
 	if !errors.As(err, &locked) {
 		t.Fatalf("held lock: %v", err)
 	}
-	if err := unlock(ctx); err != nil {
+	if err := lock.Unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if h.Locked {
 		t.Fatal("unlock left the cutover Server locked")
 	}
-	unlock, err = deploy.AcquireLock(ctx, h, "shop", "production", deploy.LockInfo{Command: "deploy"})
+	lock, err = deploy.AcquireLock(ctx, h, "shop", "production", deploy.LockInfo{Command: "deploy"})
 	if err != nil {
 		t.Fatalf("reacquire: %v", err)
 	}
-	if err := unlock(ctx); err != nil {
+	if err := lock.Unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

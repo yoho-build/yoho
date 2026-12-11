@@ -20,15 +20,15 @@ func recordOperation(ctx context.Context, d *plan.Deploy, command string, run fu
 		return run()
 	}
 	h := d.Servers[0].Host
-	info := deploy.LockInfo{Command: command, Performer: d.Performer, Version: d.Version}
+	info := deploy.LockInfo{Command: command, Performer: d.Performer, Version: d.Version, OperationID: d.OperationID}
 	if d.Scoped != nil {
 		info.PID, info.Boot = d.Scoped.PID, d.Scoped.Boot
 	}
-	unlock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, info)
+	lock, err := deploy.AcquireLock(ctx, h, d.App, d.Destination, info)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = unlock(context.WithoutCancel(ctx)) }()
+	defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
 	r := operation.Record{ID: d.OperationID, Command: command, Started: time.Now().UTC(), State: "running", Services: map[string]string{}}
 	if err := operation.Save(ctx, h, d.App, d.Destination, r); err != nil {
 		return nil, err

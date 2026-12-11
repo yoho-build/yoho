@@ -82,6 +82,14 @@ type PushOptions struct {
 	Exec Exec
 	// OnDecision reports transport choices and fallback hints, including in JSON output.
 	OnDecision func(host string, decision Decision)
+	// ForceLoad routes both Docker and Apple container shipping through guarded
+	// `docker load` (skipping out-of-band `pussh` and container layer-pull)
+	// when a Destination lock TTL is active.
+	ForceLoad bool
+	// LocalRefs maps final Server image ref -> local attempt-scoped tag built
+	// for this invocation. Local inspection and export use LocalRefs[ref] while
+	// Server comparison and final tagging use ref.
+	LocalRefs map[string]string
 }
 
 // Result is the outcome for one Server.
@@ -162,10 +170,39 @@ func PusshTarget(h remote.Host) error {
 }
 
 func sshTarget(h remote.Host) string {
-	if s, ok := h.(interface{ Target() string }); ok {
+	if s, ok := remote.UnwrapHost(h).(interface{ Target() string }); ok {
 		return s.Target()
 	}
 	return ""
+}
+
+func (p *pusher) localRef(img string) string {
+	if r := p.o.LocalRefs[img]; r != "" {
+		return r
+	}
+	return img
+}
+
+func (p *pusher) localRefs(imgs []string) []string {
+	out := make([]string, len(imgs))
+	for i, img := range imgs {
+		out[i] = p.localRef(img)
+	}
+	return out
+}
+
+func (p *pusher) loadScript(imgs []string) string {
+	var retags []string
+	for _, img := range imgs {
+		lr := p.localRef(img)
+		if lr != img {
+			retags = append(retags, "docker tag "+remote.QuoteArgs(lr, img)+"\ndocker image rm "+remote.Quote(lr)+" >/dev/null 2>&1 || true")
+		}
+	}
+	if len(retags) == 0 {
+		return LoadScript
+	}
+	return "set -eu\n" + LoadScript + "\n" + strings.Join(retags, "\n")
 }
 
 type pusher struct {
@@ -210,13 +247,14 @@ func (p *pusher) localIDs(ctx context.Context) (map[string]string, error) {
 	if p.o.Engine == EngineContainer {
 		return p.containerIDs(ctx)
 	}
+	localImgs := p.localRefs(p.o.Images)
 	inspect := func(extra ...string) ([]string, error) {
 		var out bytes.Buffer
 		argv := append(append([]string{"docker", "image", "inspect"}, extra...), "--format", Fingerprint)
-		err := p.o.Exec(ctx, Command{Argv: append(argv, p.o.Images...), Stdout: &out, Stderr: io.Discard})
+		err := p.o.Exec(ctx, Command{Argv: append(argv, localImgs...), Stdout: &out, Stderr: io.Discard})
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		if err == nil && len(lines) != len(p.o.Images) {
-			err = fmt.Errorf("docker image inspect returned %d results for %d images", len(lines), len(p.o.Images))
+		if err == nil && len(lines) != len(localImgs) {
+			err = fmt.Errorf("docker image inspect returned %d results for %d images", len(lines), len(localImgs))
 		}
 		return lines, err
 	}
@@ -227,7 +265,7 @@ func (p *pusher) localIDs(ctx context.Context) (map[string]string, error) {
 	}
 	if fps == nil || err != nil {
 		if fps, err = inspect(); err != nil {
-			return nil, fmt.Errorf("images not found locally (%s): %w", strings.Join(p.o.Images, ", "), err)
+			return nil, fmt.Errorf("images not found locally (%s): %w", strings.Join(localImgs, ", "), err)
 		}
 	}
 	res := map[string]string{}
@@ -241,7 +279,7 @@ func (p *pusher) localIDs(ctx context.Context) (map[string]string, error) {
 func (p *pusher) missing(ctx context.Context, h remote.Host) []string {
 	var miss []string
 	for _, img := range p.o.Images {
-		fp, err := h.Output(ctx, remote.Cmd{Script: "docker image inspect --format " + remote.Quote(Fingerprint) + " " + remote.Quote(img) + " 2>/dev/null"})
+		fp, err := h.Output(ctx, remote.Cmd{Script: "docker image inspect --format " + remote.Quote(Fingerprint) + " " + remote.Quote(img) + " 2>/dev/null", ReadOnly: true})
 		if err != nil || strings.TrimSpace(fp) != p.ids[img] {
 			miss = append(miss, img)
 		}
@@ -267,7 +305,7 @@ func (p *pusher) pushHost(ctx context.Context, h remote.Host) (string, int64, er
 	}
 	var errs []error
 
-	if mode == "auto" || mode == MethodPussh {
+	if !p.o.ForceLoad && (mode == "auto" || mode == MethodPussh) {
 		err := p.pussh(ctx, h, imgs)
 		if err == nil {
 			return MethodPussh, 0, nil
@@ -386,11 +424,11 @@ func (p *pusher) load(ctx context.Context, h remote.Host, imgs []string) (int64,
 	saveErr := make(chan error, 1)
 	cw := &countWriter{w: pw}
 	go func() {
-		err := p.save(ctx, imgs, cw)
+		err := p.save(ctx, p.localRefs(imgs), cw)
 		pw.CloseWithError(err)
 		saveErr <- err
 	}()
-	runErr := h.Run(ctx, remote.Cmd{Script: LoadScript, Stdin: pr})
+	runErr := h.Run(ctx, remote.Cmd{Script: p.loadScript(imgs), Stdin: pr})
 	// Unblock save if load ended early.
 	pr.CloseWithError(errors.New("docker load ended"))
 	if runErr != nil {

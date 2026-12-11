@@ -45,6 +45,9 @@ func (l *Local) shellFiles(sudo bool) bool {
 
 var _ Host = (*Local)(nil)
 
+// UsesSudo reports whether this Local Host prefixes Sudo commands with sudo -n.
+func (l *Local) UsesSudo() bool { return l.UseSudo && os.Geteuid() != 0 }
+
 func (l *Local) Name() string {
 	if l.HostName == "" {
 		return "local"

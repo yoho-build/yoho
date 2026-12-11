@@ -18,12 +18,15 @@ func TestReviewGateOperationStartsAfterLock(t *testing.T) {
 			recorded := false
 			ran := false
 			h := &fakeHost{reply: func(script string) (string, error) {
-				if strings.Contains(script, "echo acquired; else echo held") {
+				if strings.Contains(script, "yoho_lock_stage") {
 					if held {
 						return "held", nil
 					}
 					locked = true
 					return "acquired", nil
+				}
+				if strings.Contains(script, "yoho_lock_retire") && strings.Contains(script, "echo released") {
+					return "released", nil
 				}
 				if strings.Contains(script, "operation record") {
 					if !locked {

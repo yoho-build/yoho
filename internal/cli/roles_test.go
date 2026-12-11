@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/yoho-build/yoho/internal/config"
@@ -43,7 +44,11 @@ type rolesLockHost struct {
 }
 
 func (h *rolesLockHost) Name() string { return h.name }
-func (h *rolesLockHost) Output(context.Context, remote.Cmd) (string, error) {
+func (h *rolesLockHost) Output(_ context.Context, c remote.Cmd) (string, error) {
+	if strings.Contains(c.Script, "echo released") {
+		*h.events = append(*h.events, "unlock "+h.name)
+		return "released", nil
+	}
 	*h.events = append(*h.events, "lock "+h.name)
 	if h.refuse {
 		return "held", nil
@@ -60,7 +65,7 @@ func TestRolesApplyLockOrderAndRefusal(t *testing.T) {
 			var events []string
 			a := &app{cfg: &config.Config{App: "shop"}, destName: "production", dest: config.Destination{Roles: map[string]config.Role{}}, ui: ui.New(io.Discard, ui.Human, false)}
 			hosts := []plan.NamedHost{{Name: "b", Host: &rolesLockHost{name: "b", events: &events, refuse: refuse}}, {Name: "a", Host: &rolesLockHost{name: "a", events: &events}}}
-			unlock, e := a.deployLocks(context.Background(), hosts, "v1")
+			lock, e := a.deployLocks(context.Background(), hosts, "v1")
 			if refuse {
 				var held *deploy.LockedError
 				if !errors.As(e, &held) || mutationCode(e, false) != 11 {
@@ -73,7 +78,7 @@ func TestRolesApplyLockOrderAndRefusal(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				if e = unlock(context.Background()); e != nil {
+				if e = lock.Unlock(context.Background()); e != nil {
 					t.Fatal(e)
 				}
 				if !reflect.DeepEqual(events, []string{"lock a", "lock b", "unlock b", "unlock a"}) {

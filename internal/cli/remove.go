@@ -194,13 +194,13 @@ func (a *app) remove(cmd *cobra.Command, f removeFlags) (err error) {
 
 	mgr := hosts[0]
 	step := u.Step(mgr.Name, "Lock %s/%s", a.cfg.App, a.destName)
-	unlock, err := a.operationLocks(ctx, targets, deploy.LockInfo{Performer: performer(), Command: "remove"}, false)
+	lock, err := a.operationLocks(ctx, targets, deploy.LockInfo{Performer: performer(), Command: "remove"}, false)
 	if err != nil {
 		step.Fail(err, "wait for the running deploy or Backup, or remove a stale lock as the message says")
 		return &silentError{err}
 	}
 	step.Done()
-	defer func() { _ = unlock(context.WithoutCancel(ctx)) }()
+	defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
 
 	if err = beginOperation(ctx); err != nil {
 		return err

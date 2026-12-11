@@ -486,11 +486,18 @@ func (a *app) checkPromotion(ctx context.Context, s *session, t promoteTarget, o
 
 // runPromotion fences, waits and promotes under every Server's lock.
 func (a *app) runPromotion(ctx context.Context, s *session, t promoteTarget, popts pgpromote.Options) (err error) {
-	unlock, err := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "db promote"}, true)
+	lock, err := a.operationLocks(ctx, s.hosts, deploy.LockInfo{Command: "db promote"}, true)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, unlock(context.WithoutCancel(ctx))) }()
+	defer func() { err = errors.Join(err, lock.Unlock(context.WithoutCancel(ctx))) }()
+	s.hosts = lock.GuardHosts(s.hosts)
+	if popts.Old.Host != nil {
+		popts.Old.Host = lock.Guard(popts.Old.Host)
+	}
+	if popts.New.Host != nil {
+		popts.New.Host = lock.Guard(popts.New.Host)
+	}
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}

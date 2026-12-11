@@ -212,6 +212,9 @@ func controlPath(dir, target string) (string, error) {
 
 func (s *SSH) Name() string { return s.name }
 
+// UsesSudo reports whether this SSH Host prefixes Sudo commands with sudo -n.
+func (s *SSH) UsesSudo() bool { return s.sudo }
+
 // Target returns the ssh target as [user@]host[:port] (IPv6 bracketed).
 func (s *SSH) Target() string {
 	h := s.host

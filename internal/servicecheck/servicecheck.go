@@ -79,7 +79,7 @@ func Addresses(ctx context.Context, h remote.Host, project string, ids []string)
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	out, err := h.Output(ctx, remote.Cmd{Script: "docker inspect --format " + remote.Quote(inspectFormat) + " " + remote.QuoteArgs(ids...)})
+	out, err := h.Output(ctx, remote.Cmd{Script: "docker inspect --format " + remote.Quote(inspectFormat) + " " + remote.QuoteArgs(ids...), ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("inspect containers: %w", err)
 	}
@@ -238,7 +238,7 @@ func Probe(ctx context.Context, h remote.Host, app, dest string) (map[string]Sta
 	}
 	project := release.ProjectName(app, dest)
 	out, err := h.Output(ctx, remote.Cmd{Script: "docker ps -a --no-trunc --filter " + remote.Quote("label=com.docker.compose.project="+project) +
-		` --format '{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}'`})
+		` --format '{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}'`, ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("list containers: %w", err)
 	}
@@ -276,7 +276,7 @@ func Probe(ctx context.Context, h remote.Host, app, dest string) (map[string]Sta
 	for i, ct := range cs {
 		c := checks[services[i]]
 		res[i] = Status{Service: services[i], Check: c.String()}
-		if _, ok := h.(remote.Dialer); !ok {
+		if _, ok := remote.UnwrapHost(h).(remote.Dialer); !ok {
 			res[i].State, res[i].Error = Unknown, "this connection to the Server cannot open network connections"
 			continue
 		}

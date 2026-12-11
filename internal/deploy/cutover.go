@@ -59,13 +59,16 @@ func RouteName(app, destination, service string) string {
 // runner executes cutover steps on one Server. All remote work goes through
 // h, so tests assert the exact command sequence with a fake Host.
 type runner struct {
-	onService func(context.Context, string, string)
-	h         remote.Host
-	out       io.Writer
-	server    string
-	app, dest string
-	registry  *config.Registry // names Yoho-built images (pinImages)
-	cc        composeCLI
+	onService          func(context.Context, string, string)
+	onIrreversible     func()
+	onCandidateCleanup func(string, bool)
+	beginRecovery      func(context.Context, string) (remote.Host, bool)
+	h                  remote.Host
+	out                io.Writer
+	server             string
+	app, dest          string
+	registry           *config.Registry // names Yoho-built images (pinImages)
+	cc                 composeCLI
 	// secretVals are the resolved and generated secret values of this
 	// deploy, masked in remote output that joins an error.
 	secretVals         []string
@@ -215,6 +218,7 @@ func (r *runner) releaseCommands(ctx context.Context, plans []servicePlan) error
 		if len(sp.ReleaseCommand) == 0 {
 			continue
 		}
+		r.markIrreversible()
 		r.phase = "release-command"
 		r.logf("release command for %s", sp.Name)
 		args := append([]string{"run", "--rm", "--no-deps", "-T", sp.Name}, sp.ReleaseCommand...)
@@ -470,6 +474,7 @@ func (r *runner) startBatch(ctx context.Context, batch []servicePlan, level, lev
 		r.fact(sp.Name).Convergence = "attempted"
 		r.report(ctx, sp.Name, "attempted")
 	}
+	r.markIrreversible()
 	if len(batch) == 1 {
 		r.logf("starting %s", names[0])
 	} else {
@@ -540,9 +545,28 @@ func (r *runner) removeCandidate(ctx context.Context, stage *stagedProxy) {
 	if len(stage.fresh) == 0 {
 		return
 	}
+	recHost := r.h
+	if r.beginRecovery != nil {
+		var ok bool
+		recHost, ok = r.beginRecovery(ctx, r.server)
+		if !ok {
+			r.logf("warning: skipping candidate removal on %s because an earlier Server command has not confirmed completion", r.server)
+			if r.onCandidateCleanup != nil {
+				r.onCandidateCleanup(r.server, false)
+			}
+			return
+		}
+	}
 	r.logf("removing unswitched new %s container(s); other Services may already have changed", stage.plan.Name)
-	if err := r.h.Run(ctx, remote.Cmd{Script: "docker rm -f " + remote.QuoteArgs(stage.fresh...) + " >/dev/null"}); err != nil {
+	if err := recHost.Run(ctx, remote.Cmd{Script: "docker rm -f " + remote.QuoteArgs(stage.fresh...) + " >/dev/null"}); err != nil {
 		r.logf("warning: could not remove new containers: %v", err)
+		if r.onCandidateCleanup != nil {
+			r.onCandidateCleanup(r.server, false)
+		}
+		return
+	}
+	if r.onCandidateCleanup != nil {
+		r.onCandidateCleanup(r.server, true)
 	}
 }
 
@@ -571,13 +595,28 @@ done
 		r.cc.containerIDs(sp.Name, true)})
 	if err != nil {
 		// Compose may have created only part of the requested replica set
-		// before failing or cancellation. The set -e script never reaches ps
-		// then, so discover candidates without relying on its partial output.
+		// before failing or cancellation. Fence forward writers first so a
+		// delayed start cannot finish after discovery and leave stray replicas.
 		discovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		ids, discoverErr := r.h.Output(discovery, remote.Cmd{Script: r.cc.containerIDs(sp.Name, true)})
+		recHost := r.h
+		if r.beginRecovery != nil {
+			var ok bool
+			recHost, ok = r.beginRecovery(discovery, r.server)
+			if !ok {
+				r.logf("warning: skipping candidate discovery on %s after startup failed because an earlier Server command has not confirmed completion", r.server)
+				if r.onCandidateCleanup != nil {
+					r.onCandidateCleanup(r.server, false)
+				}
+				return stage, fmt.Errorf("start new %s containers: %w", sp.Name, err)
+			}
+		}
+		ids, discoverErr := recHost.Output(discovery, remote.Cmd{Script: r.cc.containerIDs(sp.Name, true), ReadOnly: true})
 		if discoverErr != nil {
 			r.logf("warning: could not discover new %s containers after startup failed; no unverified containers will be removed: %v", sp.Name, discoverErr)
+			if r.onCandidateCleanup != nil {
+				r.onCandidateCleanup(r.server, false)
+			}
 		} else {
 			for _, id := range lines(ids) {
 				if !slices.Contains(stage.old, id) {
@@ -600,12 +639,12 @@ done
 
 	r.phase = "proxy-readiness"
 	r.logf("waiting for %s to become healthy", sp.Name)
-	if err := r.h.Run(ctx, remote.Cmd{Script: waitHealthyScript(fresh, sp.Proxy.DeployTimeout)}); err != nil {
+	if err := r.h.Run(ctx, remote.Cmd{Script: waitHealthyScript(fresh, sp.Proxy.DeployTimeout), ReadOnly: true}); err != nil {
 		return stage, fmt.Errorf("service %s did not become healthy: %w", sp.Name, err)
 	}
 
 	r.phase = "proxy-targets"
-	out, err = r.h.Output(ctx, remote.Cmd{Script: "docker inspect -f '{{.Name}}' " + remote.QuoteArgs(fresh...)})
+	out, err = r.h.Output(ctx, remote.Cmd{Script: "docker inspect -f '{{.Name}}' " + remote.QuoteArgs(fresh...), ReadOnly: true})
 	if err != nil {
 		return stage, fmt.Errorf("inspect new %s containers: %w", sp.Name, err)
 	}
@@ -618,6 +657,7 @@ done
 }
 
 func (r *runner) switchProxied(ctx context.Context, stage *stagedProxy) error {
+	r.markIrreversible()
 	sp, old, targets := stage.plan, stage.old, stage.targets
 	route := RouteName(r.app, r.dest, sp.Name)
 	r.logf("switching proxy route %s to %s", route, strings.Join(targets, ","))
@@ -757,7 +797,7 @@ func (r *runner) readiness(ctx context.Context, sp servicePlan, out io.Writer) e
 		"if [ \"$#\" -ne " + strconv.Itoa(sp.Replicas) + " ]; then echo " +
 		remote.Quote("Service "+sp.Name+": expected "+strconv.Itoa(sp.Replicas)+" container(s)") + " >&2; exit 1; fi\n" +
 		waitReadyBody(defaultDeployTimeout, completed, true, sp.Check != nil)
-	if err := r.h.Run(ctx, remote.Cmd{Script: script, Stdout: out}); err != nil {
+	if err := r.h.Run(ctx, remote.Cmd{Script: script, Stdout: out, ReadOnly: true}); err != nil {
 		return fmt.Errorf("Service %s did not become ready: %w", sp.Name, err)
 	}
 	if sp.Check != nil && !completed {
@@ -770,7 +810,7 @@ func (r *runner) readiness(ctx context.Context, sp servicePlan, out io.Writer) e
 // the Service until it passes or the check's timeout ends.
 func (r *runner) serviceCheck(ctx context.Context, sp servicePlan, out io.Writer) error {
 	c := *sp.Check
-	ids, err := r.h.Output(ctx, remote.Cmd{Script: r.cc.containerIDs(sp.Name, false)})
+	ids, err := r.h.Output(ctx, remote.Cmd{Script: r.cc.containerIDs(sp.Name, false), ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("Service %s check: list containers: %w", sp.Name, err)
 	}
@@ -945,7 +985,7 @@ done`
 // Service is no longer in the compiled file (like --remove-orphans, but
 // without asking compose to converge the proxied Services).
 func (r *runner) removeOrphans(ctx context.Context, plans []servicePlan) error {
-	out, err := r.h.Output(ctx, remote.Cmd{Script: "docker ps -a --filter " + remote.Quote("label=com.docker.compose.project="+r.cc.project) + ` --format '{{.ID}} {{.Label "com.docker.compose.service"}} {{.Label "com.docker.compose.oneoff"}}'`})
+	out, err := r.h.Output(ctx, remote.Cmd{Script: "docker ps -a --filter " + remote.Quote("label=com.docker.compose.project="+r.cc.project) + ` --format '{{.ID}} {{.Label "com.docker.compose.service"}} {{.Label "com.docker.compose.oneoff"}}'`, ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("list project containers: %w", err)
 	}
@@ -967,11 +1007,18 @@ func (r *runner) removeOrphans(ctx context.Context, plans []servicePlan) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	r.markIrreversible()
 	r.logf("removing containers of removed services: %s", strings.Join(names, ", "))
 	if err := r.h.Run(ctx, remote.Cmd{Script: "set -e\ndocker stop " + remote.QuoteArgs(ids...) + " >/dev/null\ndocker rm " + remote.QuoteArgs(ids...) + " >/dev/null"}); err != nil {
 		return fmt.Errorf("remove orphan containers: %w", err)
 	}
 	return nil
+}
+
+func (r *runner) markIrreversible() {
+	if r.onIrreversible != nil {
+		r.onIrreversible()
+	}
 }
 
 func (r *runner) report(ctx context.Context, service, state string) {

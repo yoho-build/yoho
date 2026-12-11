@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -50,9 +51,12 @@ func newRunner(d *plan.Deploy, composeFile string) *runner {
 	}
 	return &runner{
 		h: s.Host, out: out, server: s.Name, app: d.App, dest: d.Destination, registry: d.Registry,
-		cc:        composeCLI{project: release.ProjectName(d.App, d.Destination), dir: release.AppDir(d.App, d.Destination), file: composeFile},
-		restart:   d.Restart,
-		onService: d.OnService,
+		cc:                 composeCLI{project: release.ProjectName(d.App, d.Destination), dir: release.AppDir(d.App, d.Destination), file: composeFile},
+		restart:            d.Restart,
+		onService:          d.OnService,
+		onIrreversible:     d.OnIrreversible,
+		onCandidateCleanup: d.OnCandidateCleanup,
+		beginRecovery:      d.BeginRecovery,
 	}
 }
 
@@ -121,7 +125,17 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 	// Build and Ship already re-pointed them at the new build.
 	defer func() {
 		if err != nil && !committed {
-			RestoreVersionImages(ctx, h, r.out, r.server, d.App, d.Destination, d.Version)
+			recHost, ok := recoveryHost(ctx, d, r.server, h)
+			if !ok {
+				if d.OnImageRestore != nil {
+					d.OnImageRestore(r.server, false)
+				}
+				return
+			}
+			restored := RestoreVersionImages(ctx, recHost, r.out, r.server, d.App, d.Destination, d.Version)
+			if d.OnImageRestore != nil {
+				d.OnImageRestore(r.server, restored)
+			}
 		}
 	}()
 	defer func() {
@@ -137,12 +151,12 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 		if len(d.Restart) > 0 {
 			cmd = "secrets rotate"
 		}
-		unlock, err := AcquireLock(ctx, h, d.App, d.Destination, lockInfo(d, LockInfo{Performer: d.Performer, Version: d.Version, Command: cmd, Time: start}))
+		lock, err := AcquireLock(ctx, h, d.App, d.Destination, lockInfo(d, LockInfo{Performer: d.Performer, Version: d.Version, Command: cmd, Time: start, OperationID: d.OperationID}))
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if uerr := unlock(ctx); uerr != nil && err == nil {
+			if uerr := lock.Unlock(ctx); uerr != nil && err == nil {
 				err = uerr
 			}
 		}()
@@ -260,9 +274,19 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 	// Redeploying an unchanged Version (e.g. after rotating secrets) reuses
 	// the Release directory. Keep the deployed record to restore if this
 	// attempt fails, so rollback and plan still see the working config.
-	prevFiles := snapshotRelease(ctx, h, relDir)
+	prevFiles, err := snapshotRelease(ctx, h, relDir)
+	if err != nil {
+		return nil, err
+	}
 	if err := writeReleaseFiles(ctx, h, relDir, composeYAML, plans); err != nil {
-		restoreRelease(ctx, h, relDir, prevFiles, r.logf)
+		if prevFiles != nil {
+			recHost, ok := recoveryHost(ctx, d, r.server, h)
+			if !ok || !restoreRelease(ctx, recHost, relDir, prevFiles, r.logf) {
+				if d.OnCandidateCleanup != nil {
+					d.OnCandidateCleanup(r.server, false)
+				}
+			}
+		}
 		return nil, err
 	}
 
@@ -285,10 +309,18 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 		switch {
 		case err == nil || committed:
 		case prevFiles != nil:
-			restoreRelease(ctx, h, relDir, prevFiles, r.logf)
+			recHost, ok := recoveryHost(ctx, d, r.server, h)
+			if !ok || !restoreRelease(ctx, recHost, relDir, prevFiles, r.logf) {
+				if d.OnCandidateCleanup != nil {
+					d.OnCandidateCleanup(r.server, false)
+				}
+			}
 		default:
-			// Best effort: keep a record of the failed attempt.
-			_ = writeJSON(context.WithoutCancel(ctx), h, path.Join(relDir, "release.json"), rel)
+			// Best effort: keep a record of the failed attempt through the
+			// recovery token (skip if forward writers have not confirmed exit).
+			if recHost, ok := recoveryHost(ctx, d, r.server, h); ok {
+				_ = writeJSON(context.WithoutCancel(ctx), recHost, path.Join(relDir, "release.json"), rel)
+			}
 		}
 	}()
 
@@ -340,6 +372,9 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 		return nil, err
 	}
 	committed = true
+	if d.OnCommitted != nil {
+		d.OnCommitted(r.server)
+	}
 	r.phase = "post-app-boot"
 	if err := c.hook(ctx, d, d.Version, "post-app-boot", nil); err != nil {
 		return rel, err
@@ -356,6 +391,11 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 
 // finish records the Release, points `current` at it and prunes.
 func (c Compose) finish(ctx context.Context, d *plan.Deploy, r *runner, rel *release.Release) error {
+	if d.PinCommit != nil {
+		if err := d.PinCommit(ctx); err != nil {
+			return err
+		}
+	}
 	rel.OperationID = d.OperationID
 	dir := release.AppDir(d.App, d.Destination)
 	if err := writeJSON(ctx, r.h, path.Join(release.Dir(d.App, d.Destination, rel.Version), "release.json"), rel); err != nil {
@@ -385,19 +425,44 @@ func writeReleaseFiles(ctx context.Context, h remote.Host, relDir string, compos
 var releaseFiles = []string{"compose.yaml", "compose_sha256", "plan.json", "release.json"}
 
 // snapshotRelease returns the files of relDir when it holds a Release that
-// is not a failed attempt, else nil.
-func snapshotRelease(ctx context.Context, h remote.Host, relDir string) map[string][]byte {
+// is not a failed attempt, else nil. If an existing non-failed Release cannot
+// be snapshotted completely (e.g. transient read error on compose.yaml), it
+// returns an error so callers refuse to overwrite the Release before recovery
+// can be guaranteed.
+func snapshotRelease(ctx context.Context, h remote.Host, relDir string) (map[string][]byte, error) {
 	rel, err := readRelease(ctx, h, path.Join(relDir, "release.json"))
-	if err != nil || rel.Status == "failed" {
-		return nil
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("snapshot existing Release %s: %w", relDir, err)
+	}
+	if rel.Status == "failed" {
+		return nil, nil
 	}
 	snap := map[string][]byte{}
 	for _, f := range releaseFiles {
-		if b, err := h.ReadFile(ctx, path.Join(relDir, f), false); err == nil {
-			snap[f] = b
+		b, rerr := h.ReadFile(ctx, path.Join(relDir, f), false)
+		if rerr != nil {
+			// compose_sha256 and plan.json did not exist in older Releases;
+			// missing ones are allowed, but any real read failure aborts.
+			if (f == "compose_sha256" || f == "plan.json") && errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("snapshot existing Release %s (%s): %w", relDir, f, rerr)
 		}
+		snap[f] = b
 	}
-	return snap
+	return snap, nil
+}
+
+func recoveryHost(ctx context.Context, d *plan.Deploy, server string, fallback remote.Host) (remote.Host, bool) {
+	if d != nil && d.BeginRecovery != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return d.BeginRecovery(rctx, server)
+	}
+	return fallback, true
 }
 
 // restoreRelease writes a snapshotRelease back after a failed redeploy.
@@ -461,12 +526,12 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 	}()
 
 	if !c.LockHeld {
-		unlock, err := AcquireLock(ctx, h, d.App, d.Destination, lockInfo(d, LockInfo{Performer: d.Performer, Version: version, Command: "rollback", Time: start}))
+		lock, err := AcquireLock(ctx, h, d.App, d.Destination, lockInfo(d, LockInfo{Performer: d.Performer, Version: version, Command: "rollback", Time: start, OperationID: d.OperationID}))
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if uerr := unlock(ctx); uerr != nil && err == nil {
+			if uerr := lock.Unlock(ctx); uerr != nil && err == nil {
 				err = uerr
 			}
 		}()
@@ -533,11 +598,11 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 		return nil, err
 	}
 	for _, f := range rel.Files {
-		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(path.Join(dir, "files", f))}); err != nil {
+		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(path.Join(dir, "files", f)), ReadOnly: true}); err != nil {
 			return nil, fmt.Errorf("release %s: App files %s are gone", version, f)
 		}
 	}
-	prev, _ := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(dir, "current")) + " 2>/dev/null || true"})
+	prev, _ := h.Output(ctx, remote.Cmd{Script: "readlink " + remote.Quote(path.Join(dir, "current")) + " 2>/dev/null || true", ReadOnly: true})
 	prevVersion := path.Base(strings.TrimSpace(prev))
 
 	r.phase = "pre-deploy"
@@ -546,7 +611,7 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 	}
 	r.phase = "prepare-release"
 	if d.RollbackReleaseSecrets && baseGen != "" {
-		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(release.SecretsDir(d.App, d.Destination, baseGen))}); err != nil {
+		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(release.SecretsDir(d.App, d.Destination, baseGen)), ReadOnly: true}); err != nil {
 			return nil, fmt.Errorf("release %s: secrets generation %s is gone", version, baseGen)
 		}
 	}
@@ -555,17 +620,25 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 		return nil, err
 	}
 	if sec.gen != "" && sec.gen != baseGen {
-		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(release.SecretsDir(d.App, d.Destination, sec.gen))}); err != nil {
+		if err := h.Run(ctx, remote.Cmd{Script: "test -d " + remote.Quote(release.SecretsDir(d.App, d.Destination, sec.gen)), ReadOnly: true}); err != nil {
 			return nil, fmt.Errorf("release %s: secrets generation %s is gone", version, sec.gen)
 		}
 	}
 	r.secretVals = append(r.secretVals, sec.values...)
 	if sec.write {
 		// Keep the record to restore if this rollback fails.
-		snap := snapshotRelease(ctx, h, relDir)
+		snap, serr := snapshotRelease(ctx, h, relDir)
+		if serr != nil {
+			return nil, serr
+		}
 		defer func() {
-			if err != nil {
-				restoreRelease(ctx, h, relDir, snap, r.logf)
+			if err != nil && snap != nil {
+				recHost, ok := recoveryHost(ctx, d, r.server, h)
+				if !ok || !restoreRelease(ctx, recHost, relDir, snap, r.logf) {
+					if d.OnCandidateCleanup != nil {
+						d.OnCandidateCleanup(r.server, false)
+					}
+				}
 			}
 		}()
 		if err := writeRollbackFiles(ctx, h, relDir, sec); err != nil {
@@ -614,6 +687,9 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 	r.phase = "record-release"
 	if err := c.finish(ctx, d, r, rel); err != nil {
 		return nil, err
+	}
+	if d.OnCommitted != nil {
+		d.OnCommitted(r.server)
 	}
 	r.phase = "post-app-boot"
 	if err := c.hook(ctx, d, version, "post-app-boot", nil); err != nil {

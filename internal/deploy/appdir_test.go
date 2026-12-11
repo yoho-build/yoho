@@ -616,7 +616,7 @@ func TestLockThroughAppDirLink(t *testing.T) {
 	want := e.path("apps/engine")
 	e.mustEnsure(want, "forward")
 	ctx := context.Background()
-	unlock, err := AcquireLock(ctx, e.h, "shop", "prod", LockInfo{Performer: "alice", Command: "deploy"})
+	lock, err := AcquireLock(ctx, e.h, "shop", "prod", LockInfo{Performer: "alice", Command: "deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestLockThroughAppDirLink(t *testing.T) {
 	_, err = e.ensure("")
 	refused(t, err, "lock exists")
 	e.linked(want)
-	if err := unlock(ctx); err != nil {
+	if err := lock.Unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.noGates()
@@ -652,11 +652,11 @@ func TestLockRefusesDuringMigrationJournal(t *testing.T) {
 
 func TestLockCreatesMissingCanonicalAsDirectory(t *testing.T) {
 	e := newADEnv(t)
-	unlock, err := AcquireLock(context.Background(), e.h, "shop", "prod", LockInfo{Performer: "alice"})
+	lock, err := AcquireLock(context.Background(), e.h, "shop", "prod", LockInfo{Performer: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unlock(context.Background())
+	defer lock.Unlock(context.Background())
 	if fi, err := os.Lstat(e.canon); err != nil || !fi.IsDir() {
 		t.Fatal("canonical not created", err)
 	}

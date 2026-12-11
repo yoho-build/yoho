@@ -310,27 +310,27 @@ func (a *app) backupLock(h remote.Host, command string) backup.LockFunc {
 			if e != nil {
 				return nil, e
 			}
-			u, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: command}, false)
+			l, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: command}, false)
 			if e != nil {
 				closeHosts()
 				return nil, e
 			}
 			if e = beginOperation(ctx); e != nil {
-				_ = u(ctx)
+				_ = l.Unlock(ctx)
 				closeHosts()
 				return nil, e
 			}
-			return func(ctx context.Context) error { defer closeHosts(); return u(ctx) }, nil
+			return func(ctx context.Context) error { defer closeHosts(); return l.Unlock(ctx) }, nil
 		}
-		unlock, err := a.acquireLock(ctx, h, deploy.LockInfo{Command: command})
+		lock, err := a.acquireLock(ctx, h, deploy.LockInfo{Command: command})
 		if err != nil {
 			return nil, err
 		}
 		if err = beginOperation(ctx); err != nil {
-			_ = unlock(context.WithoutCancel(ctx))
+			_ = lock.Unlock(context.WithoutCancel(ctx))
 			return nil, err
 		}
-		return unlock, nil
+		return lock.Unlock, nil
 	}
 }
 

@@ -136,12 +136,12 @@ func TestReviewLegacyRollbackLockMetadataAndSingleStep(t *testing.T) {
 	a := &app{cfg: &config.Config{App: "shop"}, destName: "production", ui: ui.New(&out, ui.JSON, false)}
 	// This is rollback's caller-owned step; operationLocks must add none.
 	step := a.ui.Step("one", "Acquire lock")
-	u, e := a.operationLocks(context.Background(), []plan.NamedHost{{Name: "one", Host: h}}, deploy.LockInfo{Version: "v1", Command: "rollback"}, false)
+	l, e := a.operationLocks(context.Background(), []plan.NamedHost{{Name: "one", Host: h}}, deploy.LockInfo{Version: "v1", Command: "rollback"}, false)
 	if e != nil {
 		t.Fatal(e)
 	}
 	step.Done()
-	_ = u(context.Background())
+	_ = l.Unlock(context.Background())
 	if h.command != "rollback" || strings.Count(out.String(), `"event":"step_start"`) != 1 {
 		t.Fatal(h.command, out.String())
 	}
@@ -299,18 +299,18 @@ func TestReviewMaintenanceLockAndBackupCoverAllServers(t *testing.T) {
 				return "28.0", nil
 			}
 			info, _ := json.Marshal(deploy.LockInfo{Command: deploy.ManualLockCommand, Performer: "test", Message: "maintenance"})
-			if strings.Contains(c.Script, "echo acquired") {
+			if strings.Contains(c.Script, "yoho_lock_stage") {
 				if held[name] {
 					return "held\n" + string(info), nil
 				}
 				held[name] = true
 				return "acquired", nil
 			}
-			if strings.HasPrefix(c.Script, "rm -rf") {
+			if strings.Contains(c.Script, "yoho_lock_retire") && strings.Contains(c.Script, "echo released") {
 				held[name] = false
-				return "", nil
+				return "released\n" + string(info), nil
 			}
-			if strings.Contains(c.Script, "echo held") {
+			if strings.Contains(c.Script, "printf 'held\\t") {
 				if held[name] {
 					return "held\n" + string(info), nil
 				}

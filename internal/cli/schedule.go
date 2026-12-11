@@ -132,11 +132,12 @@ func scheduleInstallCmd(g *globals) *cobra.Command {
 // It prints steps and does not print a title or a finished line.
 func (a *app) installJobs(ctx context.Context, hosts []plan.NamedHost, names []string, binaryFlag string, store *secrets.Store) error {
 	if a.dest.Roles != nil {
-		u, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule install"}, false)
+		l, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule install"}, false)
 		if e != nil {
 			return e
 		}
-		defer func() { _ = u(context.WithoutCancel(ctx)) }()
+		defer func() { _ = l.Unlock(context.WithoutCancel(ctx)) }()
+		hosts = l.GuardHosts(hosts)
 
 		for _, h := range hosts {
 			b, e := a.rolesJobsApp(ctx, hosts, h)
@@ -256,13 +257,14 @@ func (a *app) installJobs(ctx context.Context, hosts []plan.NamedHost, names []s
 	// Every App directory write (hmac.key, scheduled/, credentials, the job
 	// spec) happens under the deploy lock, which passes through the app_dir
 	// gate, so a migration can never move the directory mid-install.
-	unlock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Performer: performer(), Command: "schedule install"})
+	lock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Performer: performer(), Command: "schedule install"})
 	if err != nil {
 		step.Fail(err, appDirHint(err))
 		return &silentError{err}
 	}
+	h.Host = lock.Guard(h.Host)
 	defer func() {
-		if uerr := unlock(ctx); uerr != nil {
+		if uerr := lock.Unlock(ctx); uerr != nil {
 			u.Warn("%v", uerr)
 		}
 	}()
@@ -699,16 +701,18 @@ func scheduleRemoveCmd(g *globals) *cobra.Command {
 func (a *app) removeJobs(ctx context.Context, hosts []plan.NamedHost, names []string) error {
 	if a.dest.Roles != nil {
 		if !a.rolesLocksHeld {
-			u, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule remove"}, false)
+			l, e := a.operationLocks(ctx, hosts, deploy.LockInfo{Command: "schedule remove"}, false)
 			if e != nil {
 				return e
 			}
-			defer func() { _ = u(context.WithoutCancel(ctx)) }()
+			defer func() { _ = l.Unlock(context.WithoutCancel(ctx)) }()
+			hosts = l.GuardHosts(hosts)
 		}
 		for _, h := range hosts {
 			b := *a
 			b.dest.Roles = nil
 			b.dest.Servers = []string{h.Name}
+			b.rolesLocksHeld = true
 			if e := b.removeJobs(ctx, []plan.NamedHost{h}, names); e != nil {
 				return e
 			}
@@ -721,6 +725,19 @@ func (a *app) removeJobs(ctx context.Context, hosts []plan.NamedHost, names []st
 	}
 	h := hosts[0]
 	step := a.ui.Step(h.Name, "Remove Scheduled Jobs")
+	if !a.rolesLocksHeld {
+		lock, err := a.acquireLock(ctx, h.Host, deploy.LockInfo{Performer: performer(), Command: "schedule remove"})
+		if err != nil {
+			step.Fail(err, appDirHint(err))
+			return &silentError{err}
+		}
+		h.Host = lock.Guard(h.Host)
+		defer func() {
+			if uerr := lock.Unlock(context.WithoutCancel(ctx)); uerr != nil {
+				a.ui.Warn("%v", uerr)
+			}
+		}()
+	}
 	if err := beginOperation(ctx); err != nil {
 		return err
 	}
@@ -762,10 +779,13 @@ func scheduleRunCmd(g *globals) *cobra.Command {
 			h := &remote.Local{}
 			host, _ := os.Hostname()
 			lock := func(ctx context.Context) (func(context.Context) error, error) {
-				unlock, err := deploy.AcquireLock(ctx, h, s.App, s.Destination, deploy.LockInfo{
+				lock, err := deploy.AcquireLock(ctx, h, s.App, s.Destination, deploy.LockInfo{
 					Performer: "schedule@" + host, Command: "backup " + s.Job,
 				})
-				return unlock, scheduledLockError(err)
+				if err != nil {
+					return nil, scheduledLockError(err)
+				}
+				return lock.Unlock, nil
 			}
 			start := time.Now()
 			out := cmd.OutOrStdout()

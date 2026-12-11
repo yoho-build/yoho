@@ -22,6 +22,34 @@ import (
 // DefaultDir is where Hooks live relative to the Yoho file.
 const DefaultDir = ".yoho/hooks"
 
+// LockedNames are the Hook names that execute while holding the Destination
+// lock (YOHO_LOCK=true).
+var LockedNames = []string{
+	"pre-build",
+	"pre-deploy",
+	"post-deploy",
+	"pre-app-boot",
+	"post-app-boot",
+	"pre-proxy-reboot",
+	"post-proxy-reboot",
+	"pre-cutover",
+	"post-cutover",
+}
+
+// HasAny reports whether any named Hook file exists in dir (including
+// non-executable files, conservatively matching Hook discovery).
+func HasAny(dir string, names ...string) bool {
+	if dir == "" {
+		dir = DefaultDir
+	}
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Names are the Hook names Yoho runs.
 var Names = []string{
 	"docker-setup",

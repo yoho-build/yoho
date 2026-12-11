@@ -110,6 +110,10 @@ func mutationCode(err error, started bool) int {
 	if errors.As(err, &locked) {
 		return 11
 	}
+	var lost *deploy.LockLostError
+	if !started && errors.As(err, &lost) {
+		return 11
+	}
 	if _, ok := remote.AsConnectError(err); ok {
 		return 12
 	}

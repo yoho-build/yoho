@@ -141,13 +141,17 @@ func TestHoldVersionImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.scripts = nil
-	drop := HoldVersionImages(ctx, h, &bytes.Buffer{}, "s1", "shop", "production", "v1")
-	if got := h.all(); !strings.Contains(got, "docker tag '"+restoreRef+"' '"+restoreRef+"-held'") || strings.Contains(got, "postgres") {
+	wantHold := BoundedTag(restoreRef, "hold", "tok12345678")
+	drop, uncertain, err := HoldVersionImages(ctx, h, &bytes.Buffer{}, "s1", "shop", "production", "v1", "tok12345678")
+	if err != nil || uncertain {
+		t.Fatalf("hold err=%v uncertain=%t", err, uncertain)
+	}
+	if got := h.all(); !strings.Contains(got, "docker tag '"+restoreRef+"' '"+wantHold+"'") || strings.Contains(got, "postgres") {
 		t.Fatalf("hold scripts:\n%s", got)
 	}
 	h.scripts = nil
-	drop()
-	if got := h.all(); !strings.Contains(got, "docker image rm '"+restoreRef+"-held'") {
+	drop(h)
+	if got := h.all(); !strings.Contains(got, "docker image rm '"+wantHold+"'") {
 		t.Fatalf("drop scripts:\n%s", got)
 	}
 }

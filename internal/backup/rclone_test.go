@@ -34,8 +34,11 @@ func rcloneTarget() config.BackupTarget {
 func rcloneHost() *fakeHost {
 	h := &fakeHost{files: map[string][]byte{}, modes: map[string]os.FileMode{}}
 	h.respond = func(_ context.Context, s string) (string, error) {
-		if strings.Contains(s, "echo acquired") {
+		if strings.Contains(s, "yoho_lock_stage") {
 			return "acquired", nil
+		}
+		if strings.Contains(s, "yoho_lock_retire") {
+			return "released", nil
 		}
 		if strings.Contains(s, "mv -f ") {
 			for _, line := range strings.Split(s, "\n") {
@@ -367,10 +370,10 @@ func TestRcloneListUsesDestinationLockByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	scripts := h.scripts()
-	acquired := strings.Index(scripts, "echo acquired")
+	acquired := strings.Index(scripts, "yoho_lock_stage")
 	seeded := strings.Index(scripts, "#writefile ")
 	listed := strings.Index(scripts, "rc lsf ")
-	unlocked := strings.LastIndex(scripts, "rm -rf '/var/lib/yoho/apps/shop/production/lock'")
+	unlocked := strings.LastIndex(scripts, "yoho_lock_retire '/var/lib/yoho/apps/shop/production/lock'")
 	if acquired < 0 || seeded < acquired || listed < seeded || unlocked < listed {
 		t.Fatal("Destination lock did not span seed and List")
 	}
