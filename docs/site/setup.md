@@ -13,7 +13,7 @@ yoho setup --no-containerd-image-store # opt out of automatic enablement
 # Enabling the store restarts Docker
 ```
 
-Setup validates `docker pussh --help` locally and prints an installation hint when unavailable; it does not install the plugin automatically. The containerd step remains part of the normal confirmation checklist. On a Server with running containers, or where Docker state cannot be inspected, it only prints a hint to use `--containerd-image-store` during a maintenance window. Automatic enablement checks again before applying. Switching stores hides images in the previous store until pulled or pushed again, including images of stopped containers. `--containerd-image-store` and `--no-containerd-image-store` are mutually exclusive.
+Setup checks the local Docker CLI plugin list for `pussh` and prints an installation hint when it is missing; it does not install the plugin automatically. The containerd step remains part of the normal confirmation checklist. On a Server with running containers, or where Docker state cannot be inspected, it only prints a hint to use `--containerd-image-store` during a maintenance window. Automatic enablement checks again before applying. Switching stores hides images in the previous store until pulled or pushed again, including images of stopped containers. `--containerd-image-store` and `--no-containerd-image-store` are mutually exclusive.
 
 Without a terminal (or with `--json`) and without `-y`, setup only shows the plan. Setup runs on every Server of the selected Destination. When you connect as a non-root user, that user is the deploy user and `setup.user` is not used.
 

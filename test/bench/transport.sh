@@ -46,7 +46,8 @@ for mode in $BENCH_MODES; do
  builder=${BENCH_BUILDER:-unused}
  case "$mode" in
  pussh)
-  if ! docker pussh --help >/dev/null 2>&1; then
+  # A non-empty Err means the plugin entry is unusable. An empty Err is valid.
+  if ! docker info --format '{{json .ClientInfo.Plugins}}' 2>/dev/null | tr '}' '\n' | grep '"Name":"pussh"' | grep -vq '"Err":"[^"]'; then
    printf '%s,-,-,-,-,SKIP: docker pussh missing\n' "$mode" >> "$BENCH_OUTPUT/results.csv"; continue
   fi
   transport=pussh;;

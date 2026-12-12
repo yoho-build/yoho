@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/setup"
+	"github.com/yoho-build/yoho/internal/transport"
 )
 
 func init() {
@@ -62,7 +62,7 @@ Supports Debian and Ubuntu.`,
 				u.Warn("no TTY to ask on; showing the plan only (pass --yes to apply every step)")
 				planOnly = true
 			}
-			if exec.CommandContext(ctx, "docker", "pussh", "--help").Run() != nil {
+			if !transport.LocalPusshAvailable(ctx, nil) {
 				u.Warn("docker pussh plugin not available locally; install docker pussh for layer-diff transport (full archives remain available)")
 			} else {
 				u.Info("docker pussh plugin available locally")

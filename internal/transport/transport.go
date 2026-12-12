@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -339,12 +340,44 @@ func (p *pusher) pushHost(ctx context.Context, h remote.Host) (string, int64, er
 }
 
 // LocalPusshAvailable reports whether the local `docker pussh` CLI plugin is
-// installed.
+// installed and usable. `docker pussh --help` cannot be used: Docker exits 0
+// for `--help` on any unknown subcommand, so a missing plugin looks installed.
 func LocalPusshAvailable(ctx context.Context, execFn Exec) bool {
 	if execFn == nil {
 		execFn = osExec
 	}
-	return execFn(ctx, Command{Argv: []string{"docker", "pussh", "--help"}, Stdout: io.Discard, Stderr: io.Discard}) == nil
+	var out bytes.Buffer
+	err := execFn(ctx, Command{
+		Argv:   []string{"docker", "info", "--format", "{{json .ClientInfo.Plugins}}"},
+		Stdout: &out,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		return false
+	}
+	return pusshInPlugins(out.Bytes())
+}
+
+// pusshInPlugins reports whether Docker's ClientInfo.Plugins JSON lists a
+// pussh plugin with an empty Err. Empty output and invalid JSON are not installed.
+func pusshInPlugins(out []byte) bool {
+	out = bytes.TrimSpace(out)
+	if len(out) == 0 {
+		return false
+	}
+	var plugins []struct {
+		Name string
+		Err  string
+	}
+	if json.Unmarshal(out, &plugins) != nil {
+		return false
+	}
+	for _, p := range plugins {
+		if p.Name == "pussh" && p.Err == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ServerContainerdImageStore reports whether Docker on h uses the containerd

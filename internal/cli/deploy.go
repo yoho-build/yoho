@@ -207,11 +207,7 @@ func (a *app) openSession(ctx context.Context, ver string, readOnly, refresh boo
 		return nil, &silentError{&validationError{err}}
 	}
 	if refresh {
-		hasBuild := false
-		for _, svc := range r.Project.Services {
-			hasBuild = hasBuild || svc.Build != nil
-		}
-		if !hasBuild {
+		if hasBuild, _ := buildCacheTo(r); !hasBuild {
 			err = errors.New("nothing to refresh: no Service has build:")
 			step.Fail(err, "add build: to a Service, or deploy without --refresh")
 			return nil, &silentError{&validationError{err}}
@@ -301,14 +297,7 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions, lock
 	}
 	var builder *remote.SSH
 	var derr error
-	var cacheTo []string
-	hasBuild := false
-	for _, svc := range r.Project.Services {
-		if svc.Build != nil {
-			hasBuild = true
-			cacheTo = append(cacheTo, svc.Build.CacheTo...)
-		}
-	}
+	hasBuild, cacheTo := buildCacheTo(r)
 	if hasBuild {
 		builder, derr = a.directBuilder(ctx, hosts, platforms, cacheTo)
 	}
@@ -486,6 +475,24 @@ func (a *app) buildAndShip(ctx context.Context, s *session, o applyOptions, lock
 		step.DoneWith(detail, fields)
 	}
 	return images, nil
+}
+
+// buildCacheTo reports whether any Service builds an image and collects those
+// Services' cache_to entries. Deploy and doctor both feed this to
+// build.DirectPrecondition.
+func buildCacheTo(r *composefile.Result) (hasBuild bool, cacheTo []string) {
+	if r == nil || r.Project == nil {
+		return false, nil
+	}
+	for _, name := range r.Project.ServiceNames() {
+		svc := r.Project.Services[name]
+		if svc.Build == nil {
+			continue
+		}
+		hasBuild = true
+		cacheTo = append(cacheTo, svc.Build.CacheTo...)
+	}
+	return hasBuild, cacheTo
 }
 
 // directBuilder decides builder.direct for a location=remote build before

@@ -60,6 +60,11 @@ type doctorOptions struct {
 	connect       func(ctx context.Context, a *app) ([]plan.NamedHost, func(), error)
 	localExec     transport.Exec
 	now           func() time.Time
+	// connectBuilder dials the remote Builder. Nil uses defaultConnectBuilder.
+	// On error nothing needs closing: the host and close func are ignored
+	// (defaultConnectBuilder already closes). On success, runDoctor calls close.
+	connectBuilder func(ctx context.Context, a *app) (remote.Host, func(), error)
+	directProbe    func(ctx context.Context, src, dst remote.Host) error
 }
 
 func doctorCmd(g *globals) *cobra.Command {
@@ -70,7 +75,12 @@ func doctorCmd(g *globals) *cobra.Command {
 		Long: `Run a read-only health check for a Destination across config, Backups,
 restore drills, firewall, exposed ports, disk space, Proxy, pending secret
 rotations, image transport and the Gate (a tailnet Gate's tailscaled, Gate
-shell and OpenSSH refusal).
+shell and OpenSSH refusal). When a Service builds, a platform that cannot
+be chosen is an error, as it is for a deploy. When that build uses a remote
+Builder, doctor connects to it (a failure is an error even if direct ship is
+off, because the build itself needs it). With direct ship auto or on, it
+then applies the same preconditions as a deploy and probes whether the
+Builder can ssh to each Server. It never installs keys.
 
 It never resolves secrets from a password manager and never changes the
 Server, so it is safe to run from CI or a Scheduled Job.
@@ -169,6 +179,37 @@ func runDoctor(cmd *cobra.Command, g *globals, opts doctorOptions) error {
 		findings = append(findings, checkDoctorPendingRotations(ctx, a, h0)...)
 	}
 
+	ship := directShip{probe: opts.directProbe}
+	if ship.probe == nil {
+		ship.probe = build.DirectProbe
+	}
+	hasBuild, cacheTo := buildCacheTo(r)
+	platform, platformOK := "", false
+	if hasBuild && len(hosts) > 0 {
+		chosen, perr := deploymentPlatform(ctx, hosts, a.cfg.Builder.Platforms)
+		if perr != nil {
+			findings = append(findings, doctorFinding{
+				Check:    "transport",
+				Severity: severityError,
+				Subject:  "builder",
+				Message:  "cannot choose a build platform: " + perr.Error(),
+				Hint:     "use one architecture per Destination, or fix builder.platforms",
+			})
+		} else {
+			platform, platformOK = chosen, true
+		}
+	}
+	// A remote Builder is where the image is built, even when direct ship is
+	// off. Skip it only when no Service has a build section. A platform
+	// failure still connects, but does not probe direct ship.
+	if a.cfg.Builder.Location == "remote" && hasBuild && len(hosts) > 0 {
+		closeBuilder, extra := doctorBuilderShip(ctx, a, platform, platformOK, cacheTo, opts, &ship)
+		if closeBuilder != nil {
+			defer closeBuilder()
+		}
+		findings = append(findings, extra...)
+	}
+
 	// 3–7. Per-Server checks: firewall & public ports, disk, Proxy, transport.
 	for _, h := range hosts {
 		if a.dest.Roles != nil {
@@ -193,7 +234,7 @@ func runDoctor(cmd *cobra.Command, g *globals, opts doctorOptions) error {
 		} else {
 			findings = append(findings, checkDoctorProxy(ctx, a, h, needsProxy && a.serverHasProxy(h.Name, r.Ext))...)
 		}
-		findings = append(findings, checkDoctorTransport(ctx, a, h, pusshOK)...)
+		findings = append(findings, checkDoctorTransport(ctx, a, h, pusshOK, ship)...)
 	}
 	// 8. The Gate (scoped access), on the Server Members reach.
 	if len(hosts) > 0 {
@@ -1212,9 +1253,90 @@ func checkDoctorPendingRotations(ctx context.Context, a *app, h plan.NamedHost) 
 	}}
 }
 
+// directShip is what doctorRemoteTransport needs to probe one Server.
+// precondition is build.DirectPrecondition's reason; non-empty means do not
+// probe. A nil builder also skips the probe (direct off, connect failed, or
+// the deployment platform could not be chosen).
+type directShip struct {
+	builder      remote.Host
+	probe        func(ctx context.Context, src, dst remote.Host) error
+	precondition string
+}
+
+// doctorBuilderShip connects to the remote Builder once. A connect failure is
+// an error whatever builder.direct is. When direct ship is not off and
+// platformOK is set, it runs the same preconditions as deploy and leaves ship
+// ready to probe. platform is the deployment platform runDoctor already chose;
+// when platformOK is false the precondition and the probe are skipped.
+// The returned close runs after the per-Server probes; nil means nothing to
+// close. On error the connectBuilder contract already closed the host.
+func doctorBuilderShip(ctx context.Context, a *app, platform string, platformOK bool, cacheTo []string, opts doctorOptions, ship *directShip) (func(), []doctorFinding) {
+	connectBuilder := opts.connectBuilder
+	if connectBuilder == nil {
+		connectBuilder = defaultConnectBuilder
+	}
+	bh, closeBuilder, berr := connectBuilder(ctx, a)
+	if berr != nil {
+		return nil, []doctorFinding{{
+			Check:    "transport",
+			Severity: severityError,
+			Subject:  "builder",
+			Message:  fmt.Sprintf("could not connect to Builder %s: %v", a.cfg.Builder.Remote, berr),
+			Hint:     "check `" + sshCommand(a.cfg.Builder.Remote) + "` works without a password; run `yoho builder check`",
+		}}
+	}
+	if closeBuilder == nil {
+		closeBuilder = func() { _ = bh.Close() }
+	}
+	if a.cfg.Builder.Direct.Mode() == config.DirectOff || !platformOK {
+		return closeBuilder, nil
+	}
+	platforms := a.cfg.Builder.Platforms
+	if len(platforms) == 0 {
+		platforms = []string{platform}
+	}
+	why := build.DirectPrecondition(ctx, a.cfg.Builder, a.cfg.Transport.Mode, platforms, cacheTo, bh)
+	ship.precondition = why
+	if why == "" {
+		ship.builder = bh
+		return closeBuilder, nil
+	}
+	if a.cfg.Builder.Direct.Mode() == config.DirectOn {
+		return closeBuilder, []doctorFinding{{
+			Check:    "transport",
+			Severity: severityError,
+			Subject:  "builder",
+			Message:  "builder.direct is true but " + why,
+			Hint:     "run yoho builder check, or set builder.direct: auto",
+		}}
+	}
+	return closeBuilder, []doctorFinding{{
+		Check:    "transport",
+		Severity: severityInfo,
+		Subject:  "builder",
+		Message:  "direct ship off: " + why + "; images ship through this machine",
+	}}
+}
+
+// defaultConnectBuilder mirrors yoho builder check: dial the Builder and
+// confirm ssh runs `true`. On error the connection is already closed and the
+// close func is nil. On success the close func calls Close.
+func defaultConnectBuilder(ctx context.Context, a *app) (remote.Host, func(), error) {
+	h, err := remote.NewSSH("builder", a.cfg.Builder.Remote, false, remote.SSHOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = h.Output(ctx, remote.Cmd{Script: "true"}); err != nil {
+		_ = h.Close()
+		return nil, nil, err
+	}
+	return h, func() { _ = h.Close() }, nil
+}
+
 // checkDoctorTransport reports which image transport path is in use (pussh or
-// full archive) and why, reusing internal/transport detection.
-func checkDoctorTransport(ctx context.Context, a *app, h plan.NamedHost, pusshOK bool) []doctorFinding {
+// full archive) and why, reusing internal/transport detection. For a remote
+// Builder, ship probes direct ship and is otherwise left unused.
+func checkDoctorTransport(ctx context.Context, a *app, h plan.NamedHost, pusshOK bool, ship directShip) []doctorFinding {
 	switch a.cfg.Builder.Location {
 	case "server":
 		return []doctorFinding{{
@@ -1224,19 +1346,7 @@ func checkDoctorTransport(ctx context.Context, a *app, h plan.NamedHost, pusshOK
 			Message:  "transport: built on Server (no image shipping)",
 		}}
 	case "remote":
-		msg := "transport: remote Builder (direct ship auto)"
-		switch a.cfg.Builder.Direct.Mode() {
-		case config.DirectOn:
-			msg = "transport: remote Builder (direct ship to Server)"
-		case config.DirectOff:
-			msg = "transport: remote Builder (relayed through local machine)"
-		}
-		return []doctorFinding{{
-			Check:    "transport",
-			Severity: severityInfo,
-			Subject:  h.Name,
-			Message:  msg,
-		}}
+		return doctorRemoteTransport(ctx, a, h, ship)
 	}
 
 	engine, _ := build.ResolveEngine(a.cfg.Builder, runtime.GOOS, runtime.GOARCH, exec.LookPath, func() error {
@@ -1329,6 +1439,39 @@ func checkDoctorTransport(ctx context.Context, a *app, h plan.NamedHost, pusshOK
 		Message:  fmt.Sprintf("transport: full archive (docker save | docker load) because %s", why),
 		Hint:     hint,
 	}}
+}
+
+// doctorRemoteTransport reports the remote Builder shipping mode and, unless
+// direct ship is off, probes it. The probe only runs ssh on the Builder.
+func doctorRemoteTransport(ctx context.Context, a *app, h plan.NamedHost, ship directShip) []doctorFinding {
+	msg := "transport: remote Builder (direct ship auto)"
+	switch a.cfg.Builder.Direct.Mode() {
+	case config.DirectOn:
+		msg = "transport: remote Builder (direct ship to Server)"
+	case config.DirectOff:
+		msg = "transport: remote Builder (relayed through local machine)"
+	}
+	info := doctorFinding{Check: "transport", Severity: severityInfo, Subject: h.Name, Message: msg}
+	if a.cfg.Builder.Direct.Mode() == config.DirectOff || ship.precondition != "" || ship.builder == nil || ship.probe == nil {
+		return []doctorFinding{info}
+	}
+	if err := ship.probe(ctx, ship.builder, h.Host); err != nil {
+		sev := severityWarning
+		text := fmt.Sprintf("direct ship from %s to %s unavailable: %v; deploys ship every Server's images through this machine", a.cfg.Builder.Remote, h.Name, err)
+		if a.cfg.Builder.Direct.Mode() == config.DirectOn {
+			sev = severityError
+			text = fmt.Sprintf("direct ship from %s to %s unavailable: %v", a.cfg.Builder.Remote, h.Name, err)
+		}
+		return []doctorFinding{info, {
+			Check:    "transport",
+			Severity: sev,
+			Subject:  h.Name,
+			Message:  text,
+			Hint:     "run yoho builder check for setup steps",
+		}}
+	}
+	info.Message += "; probe ok"
+	return []doctorFinding{info}
 }
 
 func formatAge(d time.Duration) string {

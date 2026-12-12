@@ -102,10 +102,12 @@ func (f *fakeLocal) exec(ctx context.Context, c Command) error {
 		for _, img := range c.Argv[5:] {
 			io.WriteString(c.Stdout, "fp-"+img+"\n")
 		}
-	case strings.HasPrefix(a, "docker pussh --help"):
-		if !f.pussh {
-			return errors.New("not a docker command")
+	case strings.HasPrefix(a, "docker info --format"):
+		plugins := `[{"Name":"buildx"}]`
+		if f.pussh {
+			plugins = `[{"Name":"buildx"},{"Name":"pussh"}]`
 		}
+		io.WriteString(c.Stdout, plugins)
 	case a == "docker save --help":
 		io.WriteString(c.Stdout, "  --platform string  Save only the given platform\n")
 	case strings.HasPrefix(a, "docker save"):
@@ -286,5 +288,46 @@ func TestE2EPush(t *testing.T) {
 	}
 	if res[0].Method != MethodSkip {
 		t.Fatalf("second run did not skip: %v", res)
+	}
+}
+
+// TestLocalPusshAvailableIgnoresHelpExitZero rejects Docker's exit-0 --help
+// on an unknown subcommand. Only a plugin list entry named pussh with an
+// empty Err counts as installed.
+func TestLocalPusshAvailableIgnoresHelpExitZero(t *testing.T) {
+	execWith := func(info string, execErr error) Exec {
+		return func(_ context.Context, c Command) error {
+			if execErr != nil {
+				return execErr
+			}
+			joined := strings.Join(c.Argv, " ")
+			if strings.Contains(joined, "--help") {
+				io.WriteString(c.Stdout, "Usage:  docker [OPTIONS] COMMAND\n\nA self-sufficient runtime for containers\n")
+				return nil
+			}
+			if len(c.Argv) >= 2 && c.Argv[0] == "docker" && c.Argv[1] == "info" {
+				io.WriteString(c.Stdout, info)
+			}
+			return nil
+		}
+	}
+	ctx := context.Background()
+	if LocalPusshAvailable(ctx, execWith(`[{"Name":"buildx"}]`, nil)) {
+		t.Fatal("plugin list without pussh reported available")
+	}
+	if !LocalPusshAvailable(ctx, execWith(`[{"Name":"buildx"},{"Name":"pussh","Version":"v1"}]`, nil)) {
+		t.Fatal("pussh plugin not reported available")
+	}
+	if LocalPusshAvailable(ctx, execWith(`[{"Name":"pussh","Err":"invalid plugin"}]`, nil)) {
+		t.Fatal("invalid pussh plugin reported available")
+	}
+	if LocalPusshAvailable(ctx, execWith("", errors.New("docker info failed"))) {
+		t.Fatal("exec error reported available")
+	}
+	if LocalPusshAvailable(ctx, execWith("", nil)) {
+		t.Fatal("empty output reported available")
+	}
+	if LocalPusshAvailable(ctx, execWith("not json", nil)) {
+		t.Fatal("garbage output reported available")
 	}
 }

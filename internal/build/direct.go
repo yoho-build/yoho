@@ -166,23 +166,7 @@ func UseDirect(ctx context.Context, b config.Builder, transportMode string, plat
 	if b.Location != "remote" || mode == config.DirectOff {
 		return false, "", nil
 	}
-	why := ""
-	switch {
-	case len(platforms) > 1:
-		why = fmt.Sprintf("%d platforms; a direct build holds one", len(platforms))
-	case transportMode == "pussh" || transportMode == "registry":
-		why = "transport.mode " + transportMode
-	case src == nil:
-		why = "no Builder host"
-	}
-	for _, c := range cacheTo {
-		if why == "" && !strings.Contains(c, "type=inline") {
-			why = "cache_to " + c + " needs the docker-container builder"
-		}
-	}
-	if why == "" {
-		why = builderPlatformMismatch(ctx, src, platforms[0])
-	}
+	why := DirectPrecondition(ctx, b, transportMode, platforms, cacheTo, src)
 	for _, d := range dsts {
 		if why != "" {
 			break
@@ -198,6 +182,59 @@ func UseDirect(ctx context.Context, b config.Builder, transportMode string, plat
 		return false, "", fmt.Errorf("builder.direct is true but %s", why)
 	}
 	return false, why, nil
+}
+
+// DirectPrecondition reports why direct ship is impossible before any
+// per-Server probe, or "" when the config and the Builder's own platform
+// allow it. The strings are the ones UseDirect returns. b is the Builder
+// UseDirect was given; the caller has already decided that it is remote and
+// that direct ship is not off. platforms must be non-empty when every earlier
+// check passes, as in UseDirect.
+func DirectPrecondition(ctx context.Context, b config.Builder, transportMode string, platforms, cacheTo []string, src remote.Host) string {
+	why := ""
+	switch {
+	case len(platforms) > 1:
+		why = fmt.Sprintf("%d platforms; a direct build holds one", len(platforms))
+	case transportMode == "pussh" || transportMode == "registry":
+		why = "transport.mode " + transportMode
+	case src == nil:
+		why = "no Builder host"
+	}
+	for _, c := range cacheTo {
+		if why != "" {
+			break
+		}
+		if reason := cacheToReason(c); reason != "" {
+			why = reason
+		}
+	}
+	if why == "" {
+		why = builderPlatformMismatch(ctx, src, platforms[0])
+	}
+	return why
+}
+
+// cacheToReason reports why a cache_to entry blocks direct ship, or "" for
+// an inline cache. Only the exporter type is named: the rest of the value
+// can hold a token.
+func cacheToReason(entry string) string {
+	typ := ""
+	for _, field := range strings.Split(entry, ",") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(field), "type=")
+		if !ok {
+			continue
+		}
+		typ = strings.TrimSpace(value)
+		break
+	}
+	switch typ {
+	case "inline":
+		return ""
+	case "":
+		return "a cache_to exporter needs the docker-container builder"
+	default:
+		return "cache_to type=" + typ + " needs the docker-container builder"
+	}
 }
 
 // builderPlatformMismatch says why the Builder's Docker can't build target

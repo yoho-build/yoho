@@ -267,6 +267,45 @@ func TestUseDirect(t *testing.T) {
 	}
 }
 
+func TestDirectPrecondition(t *testing.T) {
+	ctx := context.Background()
+	b := config.Builder{Location: "remote", Remote: "b@builder", Direct: config.DirectAuto}
+	one := []string{"linux/amd64"}
+	ok := &dockerHost{name: "builder"}
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		platforms []string
+		cacheTo   []string
+		src       remote.Host
+		want      string
+	}{
+		{"two platforms", "", []string{"linux/amd64", "linux/arm64"}, nil, ok, "2 platforms; a direct build holds one"},
+		{"pussh", "pussh", one, nil, ok, "transport.mode pussh"},
+		{"registry", "registry", one, nil, ok, "transport.mode registry"},
+		{"no builder", "", one, nil, nil, "no Builder host"},
+		{"cache export", "", one, []string{"type=registry,ref=r/c"}, ok, "cache_to type=registry needs the docker-container builder"},
+		{"cache secret", "", one, []string{"type=registry,ref=x,token=SECRET"}, ok, "cache_to type=registry needs the docker-container builder"},
+		{"cache no type", "", one, []string{"ref=x,token=SECRET"}, ok, "a cache_to exporter needs the docker-container builder"},
+		{"inline cache", "", one, []string{"type=inline"}, ok, ""},
+		{"inline with options", "", one, []string{"type=inline,mode=max"}, ok, ""},
+		{"platform mismatch", "", one, nil, &dockerHost{platform: "linux/aarch64"}, "Builder is linux/arm64, target is linux/amd64"},
+		{"platform unreadable", "", one, nil, infoErrHost{}, "cannot read the Builder's platform: denied"},
+		{"ready", "load", one, nil, ok, ""},
+	} {
+		if got := DirectPrecondition(ctx, b, tc.mode, tc.platforms, tc.cacheTo, tc.src); got != tc.want || strings.Contains(got, "SECRET") {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// infoErrHost fails the Builder's docker info read.
+type infoErrHost struct{ remote.Host }
+
+func (infoErrHost) Output(context.Context, remote.Cmd) (string, error) {
+	return "", errors.New("denied")
+}
+
 func TestShipDirectSkipsPresentImages(t *testing.T) {
 	src := &dockerHost{name: "builder", images: map[string]string{"app-web:v1": "fp-web", "app-api:v1": "fp-api"}}
 	// Servers answer every command with no output: they have no images.

@@ -125,7 +125,7 @@ func TestRuntimeFallbackDecisions(t *testing.T) {
 			f := &fakeLocal{pussh: fail == "pussh"}
 			var got []Decision
 			localExec := func(ctx context.Context, c Command) error {
-				if fail == "pussh" && len(c.Argv) > 2 && c.Argv[1] == "pussh" && c.Argv[2] != "--help" {
+				if fail == "pussh" && len(c.Argv) > 1 && c.Argv[1] == "pussh" {
 					return fmt.Errorf("private diagnostic")
 				}
 				return f.exec(ctx, c)

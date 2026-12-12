@@ -573,7 +573,7 @@ func TestDoctorTransport(t *testing.T) {
 				name: "primary",
 				out:  func(remote.Cmd) (string, error) { return tc.driverJSON, nil },
 			}
-			fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, tc.pusshOK)
+			fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, tc.pusshOK, directShip{})
 			if len(fs) != 1 || fs[0].Severity != tc.wantSev || !strings.Contains(fs[0].Message, tc.wantSubstr) {
 				t.Fatalf("got %+v, want sev=%s substr=%q", fs, tc.wantSev, tc.wantSubstr)
 			}
@@ -827,7 +827,7 @@ func TestDoctorContainerTransportAndLocalPussh(t *testing.T) {
 				t.Fatal("Apple container should not probe Docker store")
 				return "", nil
 			}}
-			fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, true)
+			fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, true, directShip{})
 			if len(fs) != 1 {
 				t.Fatal(fs)
 			}
@@ -845,7 +845,7 @@ func TestDoctorContainerTransportAndLocalPussh(t *testing.T) {
 		})
 	}
 	a := makeDoctorApp(t, "services:\n  web: {build: .}\n", func(c *config.Config) { c.Transport.Mode = "pussh" })
-	fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "local", Host: &remote.Local{}}, true)
+	fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "local", Host: &remote.Local{}}, true, directShip{})
 	if len(fs) != 1 || fs[0].Severity != severityError || !strings.Contains(fs[0].Message, "no ssh target") {
 		t.Fatalf("local pussh: %+v", fs)
 	}
@@ -959,7 +959,7 @@ func TestDoctorAutoEngineOnAppleSilicon(t *testing.T) {
 		t.Fatal("auto Apple container should not probe Docker")
 		return "", nil
 	}}
-	fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, true)
+	fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, true, directShip{})
 	if len(fs) != 1 || fs[0].Severity != severityInfo || !strings.Contains(fs[0].Message, "layer-aware pull over SSH tunnel (Apple container)") {
 		t.Fatalf("auto engine: %+v", fs)
 	}
@@ -1183,5 +1183,473 @@ func TestRestoreHintKeepsEmergencyGuidanceFirst(t *testing.T) {
 	err = errors.New("unsafe Backup path: /var/lib/yoho/x (Services left stopped; no data rollback)")
 	if h = restoreHint(err); !strings.HasPrefix(h, "Services stay stopped") || !strings.Contains(h, "also:") {
 		t.Fatalf("hint = %q", h)
+	}
+}
+
+func TestDoctorDirectShipProbe(t *testing.T) {
+	builder := &doctorFakeHost{name: "builder"}
+	for _, tc := range []struct {
+		name     string
+		direct   config.BuilderDirect
+		probeErr error
+		wantSev  string
+		wantMsg  string
+		wantHint string
+		probes   int
+	}{
+		{"auto probe ok", config.DirectAuto, nil, severityInfo, "(direct ship auto); probe ok", "", 1},
+		{"auto probe fail", config.DirectAuto, errors.New("ssh failed"), severityWarning, "deploys ship every Server's images through this machine", "yoho builder check", 1},
+		{"on probe fail", config.DirectOn, errors.New("ssh failed"), severityError, "unavailable: ssh failed", "yoho builder check", 1},
+		{"off never probes", config.DirectOff, errors.New("should not run"), severityInfo, "relayed through local machine", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := makeDoctorApp(t, "services:\n  web: {image: nginx, restart: unless-stopped}\n", func(c *config.Config) {
+				c.Builder.Location = "remote"
+				c.Builder.Remote = "build@203.0.113.20"
+				c.Builder.Direct = tc.direct
+			})
+			called := 0
+			ship := directShip{builder: builder, probe: func(_ context.Context, src, dst remote.Host) error {
+				called++
+				if src.Name() != "builder" || dst.Name() != "primary" {
+					t.Fatalf("probe %s -> %s", src.Name(), dst.Name())
+				}
+				return tc.probeErr
+			}}
+			fs := checkDoctorTransport(context.Background(), a, plan.NamedHost{Name: "primary", Host: &doctorFakeHost{name: "primary"}}, false, ship)
+			if called != tc.probes {
+				t.Fatalf("probe calls %d, want %d", called, tc.probes)
+			}
+			got := fs[0]
+			if tc.probeErr != nil && tc.direct != config.DirectOff {
+				if len(fs) != 2 || fs[0].Severity != severityInfo {
+					t.Fatalf("mode finding: %+v", fs)
+				}
+				got = fs[1]
+			} else if len(fs) != 1 {
+				t.Fatalf("got %+v", fs)
+			}
+			if got.Check != "transport" || got.Severity != tc.wantSev || got.Subject != "primary" || !strings.Contains(got.Message, tc.wantMsg) {
+				t.Fatalf("got %+v", fs)
+			}
+			if tc.direct == config.DirectOn && tc.probeErr != nil && strings.Contains(got.Message, "images ship through this machine") {
+				t.Fatalf("required direct ship should not describe the fallback: %+v", got)
+			}
+			if tc.wantHint == "" && got.Hint != "" || tc.wantHint != "" && !strings.Contains(got.Hint, tc.wantHint) {
+				t.Fatalf("hint %q", got.Hint)
+			}
+		})
+	}
+}
+
+func TestDoctorBuilderConnectReportedOnce(t *testing.T) {
+	oldRoot := release.Root
+	t.Cleanup(func() { release.Root = oldRoot })
+	imageOnly := "services:\n  web: {image: nginx, restart: unless-stopped}\n"
+	withBuild := "services:\n  web:\n    build: .\n    restart: unless-stopped\n"
+	write := func(t *testing.T, compose, extra string) string {
+		t.Helper()
+		p := appDir(t, "compose", compose)
+		yoho := "app: shop\nservers:\n  primary:\n    ssh: yoho@203.0.113.10\n  edge:\n    ssh: yoho@203.0.113.11\ndestinations:\n  production:\n    servers: [primary]\nbuilder:\n  location: remote\n  remote: build@203.0.113.20\n  platforms: [linux/amd64]\n" + extra
+		if err := os.WriteFile(p, []byte(yoho), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	serverOut := func(c remote.Cmd) (string, error) {
+		if strings.Contains(c.Script, "docker version") {
+			return "linux/amd64\n", nil
+		}
+		return "", nil
+	}
+	hosts := func() []plan.NamedHost {
+		return []plan.NamedHost{
+			{Name: "primary", Host: &doctorFakeHost{name: "primary", out: serverOut}},
+			{Name: "edge", Host: &doctorFakeHost{name: "edge", out: serverOut}},
+		}
+	}
+	run := func(t *testing.T, compose, extra string, opts doctorOptions) (string, error) {
+		t.Helper()
+		g := &globals{configPath: write(t, compose, extra), json: true}
+		cmd := doctorCmd(g)
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetContext(context.Background())
+		err := runDoctor(cmd, g, opts)
+		return buf.String(), err
+	}
+	builderHost := func() remote.Host {
+		return &doctorFakeHost{name: "builder", out: func(c remote.Cmd) (string, error) {
+			if strings.Contains(c.Script, "{{.OSType}}/{{.Architecture}}") {
+				return "linux/amd64\n", nil
+			}
+			return "", fmt.Errorf("unexpected builder command: %s", c.Script)
+		}}
+	}
+	findings := func(t *testing.T, out string) []map[string]any {
+		t.Helper()
+		var got []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line == "" {
+				continue
+			}
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("invalid NDJSON %q: %v", line, err)
+			}
+			if ev["event"] == "finding" {
+				got = append(got, ev)
+			}
+		}
+		return got
+	}
+
+	t.Run("connect failure is one finding", func(t *testing.T) {
+		connects := 0
+		out, err := run(t, withBuild, "  direct: auto\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				connects++
+				return nil, nil, errors.New("no route")
+			},
+			directProbe: func(context.Context, remote.Host, remote.Host) error {
+				t.Fatal("probe ran after builder connect failure")
+				return nil
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if exitCodeOf(err) != 1 {
+			t.Fatalf("auto connect failure should error, exit %d\n%s", exitCodeOf(err), out)
+		}
+		if connects != 1 {
+			t.Fatalf("connectBuilder calls %d", connects)
+		}
+		var builder []map[string]any
+		for _, f := range findings(t, out) {
+			if f["subject"] == "builder" {
+				builder = append(builder, f)
+			}
+		}
+		if len(builder) != 1 || builder[0]["severity"] != severityError || builder[0]["check"] != "transport" ||
+			!strings.Contains(builder[0]["message"].(string), "build@203.0.113.20") || !strings.Contains(builder[0]["message"].(string), "no route") ||
+			!strings.Contains(builder[0]["hint"].(string), "ssh build@203.0.113.20") || !strings.Contains(builder[0]["hint"].(string), "yoho builder check") {
+			t.Fatalf("builder findings %+v", builder)
+		}
+	})
+
+	t.Run("required direct ship connect failure is an error", func(t *testing.T) {
+		out, err := run(t, withBuild, "  direct: true\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				return nil, nil, errors.New("no route")
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if exitCodeOf(err) != 1 {
+			t.Fatalf("want exit 1, got %v\n%s", err, out)
+		}
+		n := 0
+		for _, f := range findings(t, out) {
+			if f["subject"] == "builder" {
+				n++
+				if f["severity"] != severityError {
+					t.Fatalf("got %+v", f)
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("builder findings %d\n%s", n, out)
+		}
+	})
+
+	t.Run("direct off never connects or probes", func(t *testing.T) {
+		out, err := run(t, imageOnly, "  direct: false\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				t.Fatal("connected to builder when no Service builds")
+				return nil, nil, nil
+			},
+			directProbe: func(context.Context, remote.Host, remote.Host) error {
+				t.Fatal("probed with direct off")
+				return nil
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		var relayed int
+		for _, f := range findings(t, out) {
+			if f["check"] == "transport" {
+				msg, _ := f["message"].(string)
+				if strings.Contains(msg, "relayed through local machine") {
+					relayed++
+				} else {
+					t.Fatalf("unexpected transport finding %+v", f)
+				}
+			}
+		}
+		if relayed != 2 {
+			t.Fatalf("relayed findings %d\n%s", relayed, out)
+		}
+	})
+
+	t.Run("probe failure is one finding per server", func(t *testing.T) {
+		connects, probes := 0, 0
+		out, err := run(t, withBuild, "  direct: auto\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				connects++
+				return builderHost(), func() {}, nil
+			},
+			directProbe: func(_ context.Context, src, dst remote.Host) error {
+				probes++
+				if src.Name() != "builder" {
+					t.Fatalf("src %s", src.Name())
+				}
+				return fmt.Errorf("cannot reach %s", dst.Name())
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if err != nil {
+			t.Fatalf("auto probe failure should warn, %v\n%s", err, out)
+		}
+		if connects != 1 || probes != 2 {
+			t.Fatalf("connects %d probes %d", connects, probes)
+		}
+		var failed, modes int
+		for _, f := range findings(t, out) {
+			if f["check"] != "transport" {
+				continue
+			}
+			msg, _ := f["message"].(string)
+			if f["severity"] == severityInfo && strings.Contains(msg, "direct ship auto") && !strings.Contains(msg, "probe ok") {
+				modes++
+				continue
+			}
+			if f["severity"] != severityWarning || !strings.Contains(msg, "deploys ship every Server's images through this machine") || !strings.Contains(fmt.Sprint(f["hint"]), "yoho builder check") {
+				t.Fatalf("finding %+v", f)
+			}
+			failed++
+		}
+		if failed != 2 || modes != 2 {
+			t.Fatalf("probe findings %d mode findings %d\n%s", failed, modes, out)
+		}
+	})
+
+	t.Run("direct off connect failure is an error", func(t *testing.T) {
+		connects := 0
+		out, err := run(t, withBuild, "  direct: false\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				connects++
+				return nil, nil, errors.New("no route")
+			},
+			directProbe: func(context.Context, remote.Host, remote.Host) error {
+				t.Fatal("probed with direct off")
+				return nil
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if exitCodeOf(err) != 1 || connects != 1 {
+			t.Fatalf("exit %v connects %d\n%s", err, connects, out)
+		}
+		n := 0
+		for _, f := range findings(t, out) {
+			if f["subject"] == "builder" {
+				n++
+				if f["severity"] != severityError || !strings.Contains(fmt.Sprint(f["message"]), "no route") {
+					t.Fatalf("%+v", f)
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("builder findings %d\n%s", n, out)
+		}
+	})
+
+	t.Run("direct off does not probe after connecting", func(t *testing.T) {
+		connects := 0
+		out, err := run(t, withBuild, "  direct: false\n", doctorOptions{
+			connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+				return hosts(), func() {}, nil
+			},
+			connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+				connects++
+				return &doctorFakeHost{name: "builder", out: func(remote.Cmd) (string, error) {
+					t.Fatal("direct off read the Builder")
+					return "", nil
+				}}, func() {}, nil
+			},
+			directProbe: func(context.Context, remote.Host, remote.Host) error {
+				t.Fatal("probed with direct off")
+				return nil
+			},
+			localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+		})
+		if err != nil || connects != 1 {
+			t.Fatalf("exit %v connects %d\n%s", err, connects, out)
+		}
+		for _, f := range findings(t, out) {
+			if f["subject"] == "builder" {
+				t.Fatalf("unexpected builder finding %+v", f)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name, extra, sev, msg string
+	}{
+		{"registry auto", "  direct: auto\ntransport:\n  mode: registry\nregistry:\n  server: registry.example\n", severityInfo, "direct ship off: transport.mode registry; images ship through this machine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probes := 0
+			out, err := run(t, withBuild, tc.extra, doctorOptions{
+				connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+					return hosts(), func() {}, nil
+				},
+				connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+					return builderHost(), func() {}, nil
+				},
+				directProbe: func(context.Context, remote.Host, remote.Host) error {
+					probes++
+					return nil
+				},
+				localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+			})
+			if probes != 0 {
+				t.Fatalf("probe calls %d\n%s", probes, out)
+			}
+			if tc.sev == severityError && exitCodeOf(err) != 1 || tc.sev == severityInfo && err != nil {
+				t.Fatalf("exit %v\n%s", err, out)
+			}
+			n := 0
+			for _, f := range findings(t, out) {
+				if f["subject"] != "builder" {
+					continue
+				}
+				n++
+				if f["severity"] != tc.sev || f["message"] != tc.msg {
+					t.Fatalf("%+v", f)
+				}
+			}
+			if n != 1 {
+				t.Fatalf("builder findings %d\n%s", n, out)
+			}
+		})
+	}
+}
+
+func TestDoctorDirectTrueRegistryDoesNotProbe(t *testing.T) {
+	// config.Validate rejects this combination, so runDoctor never reaches
+	// the transport check. doctorBuilderShip still has to match deploy.
+	a := makeDoctorApp(t, "services:\n  web:\n    build: .\n", func(c *config.Config) {
+		c.Builder.Location = "remote"
+		c.Builder.Remote = "build@203.0.113.20"
+		c.Builder.Direct = config.DirectOn
+		c.Builder.Platforms = []string{"linux/amd64"}
+		c.Transport.Mode = "registry"
+	})
+	probes := 0
+	ship := directShip{}
+	opts := doctorOptions{
+		connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+			return &doctorFakeHost{name: "builder", out: func(remote.Cmd) (string, error) {
+				t.Fatal("registry mode read the Builder")
+				return "", nil
+			}}, func() {}, nil
+		},
+		directProbe: func(context.Context, remote.Host, remote.Host) error {
+			probes++
+			return nil
+		},
+	}
+	ship.probe = opts.directProbe
+	_, fs := doctorBuilderShip(context.Background(), a, "linux/amd64", true, nil, opts, &ship)
+	if probes != 0 || ship.builder != nil || ship.precondition != "transport.mode registry" {
+		t.Fatalf("probes %d precondition %q builder %v", probes, ship.precondition, ship.builder)
+	}
+	if len(fs) != 1 || fs[0].Severity != severityError || fs[0].Subject != "builder" || fs[0].Message != "builder.direct is true but transport.mode registry" || fs[0].Hint != "run yoho builder check, or set builder.direct: auto" {
+		t.Fatalf("%+v", fs)
+	}
+}
+
+func TestDoctorBuildPlatformError(t *testing.T) {
+	oldRoot := release.Root
+	t.Cleanup(func() { release.Root = oldRoot })
+	compose := "services:\n  web:\n    build: .\n"
+	for _, remoteBuilder := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%v", remoteBuilder), func(t *testing.T) {
+			p := appDir(t, "compose", compose)
+			if remoteBuilder {
+				yoho := "app: shop\nservers:\n  primary:\n    ssh: yoho@203.0.113.10\ndestinations:\n  production:\n    servers: [primary]\nbuilder:\n  location: remote\n  remote: build@203.0.113.20\n  direct: auto\n"
+				if err := os.WriteFile(p, []byte(yoho), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			connects, probes := 0, 0
+			g := &globals{configPath: p, json: true}
+			cmd := doctorCmd(g)
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetErr(&buf)
+			cmd.SetContext(context.Background())
+			err := runDoctor(cmd, g, doctorOptions{
+				connect: func(context.Context, *app) ([]plan.NamedHost, func(), error) {
+					h := &doctorFakeHost{name: "primary", out: func(c remote.Cmd) (string, error) {
+						if strings.Contains(c.Script, "docker version") {
+							return "", errors.New("docker down")
+						}
+						return "", nil
+					}}
+					return []plan.NamedHost{{Name: "primary", Host: h}}, func() {}, nil
+				},
+				connectBuilder: func(context.Context, *app) (remote.Host, func(), error) {
+					connects++
+					if !remoteBuilder {
+						t.Fatal("local build connected to a Builder")
+					}
+					return &doctorFakeHost{name: "builder"}, func() {}, nil
+				},
+				directProbe: func(context.Context, remote.Host, remote.Host) error {
+					probes++
+					return nil
+				},
+				localExec: func(context.Context, transport.Command) error { return errors.New("no docker") },
+			})
+			out := buf.String()
+			if exitCodeOf(err) != 1 || probes != 0 {
+				t.Fatalf("exit %v probes %d\n%s", err, probes, out)
+			}
+			if remoteBuilder && connects != 1 || !remoteBuilder && connects != 0 {
+				t.Fatalf("connects %d", connects)
+			}
+			n := 0
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				var ev map[string]any
+				if json.Unmarshal([]byte(line), &ev) != nil || ev["event"] != "finding" || ev["subject"] != "builder" {
+					continue
+				}
+				n++
+				msg, _ := ev["message"].(string)
+				if ev["check"] != "transport" || ev["severity"] != severityError || !strings.HasPrefix(msg, "cannot choose a build platform: ") || ev["hint"] != "use one architecture per Destination, or fix builder.platforms" {
+					t.Fatalf("%+v", ev)
+				}
+			}
+			if n != 1 {
+				t.Fatalf("builder findings %d\n%s", n, out)
+			}
+		})
 	}
 }
