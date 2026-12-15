@@ -14,5 +14,10 @@
   "devDependencies": {
     "playwright": "1.56.1",
     "vitepress": "1.6.4"
+  },
+  "overrides": {
+    "vitepress": {
+      "vite": "6.4.6"
+    }
   }
 }
