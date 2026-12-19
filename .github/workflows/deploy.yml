@@ -144,7 +144,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: yoho-build/yoho/.github/actions/setup-yoho@v0.12.1
+      - uses: yoho-build/yoho/.github/actions/setup-yoho@cc6d001b43e5a95ec975928255270872ef5b7ef5 # v0.13.1
         with:
           version: ${{ inputs.yoho-version }}
 
