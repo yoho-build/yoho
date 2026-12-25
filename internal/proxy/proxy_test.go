@@ -80,6 +80,121 @@ func TestRunArgsMetrics(t *testing.T) {
 	}
 }
 
+func TestRunArgsClientTimeouts(t *testing.T) {
+	strp := func(s string) *string { return &s }
+	off := runArgs(config.ProxyConfig{})
+	if s := strings.Join(off, " "); strings.Contains(s, "timeout") {
+		t.Fatalf("omitted timeouts must not emit flags: %s", s)
+	}
+	on := runArgs(config.ProxyConfig{
+		Metrics:            true,
+		ReadHeaderTimeout:  strp("15s"),
+		IdleTimeout:        strp("120s"),
+		RequestBodyTimeout: strp("0"),
+	})
+	got := strings.Join(on, " ")
+	wantSuffix := DefaultImage + " kamal-proxy run --metrics-port 9188 --read-header-timeout 15s --idle-timeout 2m0s --request-body-timeout 0s"
+	if !strings.HasSuffix(got, wantSuffix) {
+		t.Fatalf("timeout args = %q, want suffix %q", got, wantSuffix)
+	}
+	// Equivalent spellings ("120s" vs "2m", "0" vs "0s") must share the fingerprint.
+	same := runArgs(config.ProxyConfig{
+		Metrics:            true,
+		ReadHeaderTimeout:  strp("15s"),
+		IdleTimeout:        strp("2m"),
+		RequestBodyTimeout: strp("0s"),
+	})
+	if configHash(on) != configHash(same) {
+		t.Fatalf("equivalent timeout durations should share config hash")
+	}
+	if configHash(off) == configHash(on) {
+		t.Fatalf("timeouts must participate in config hash")
+	}
+}
+
+func TestSecurityAdvisorySurfacedWithoutBlocking(t *testing.T) {
+	ctx := context.Background()
+	// Running a vulnerable image even when pinned (label == want) must warn in
+	// BootWith and report Drift in PlanBoot without blocking or forcing recreate.
+	vulnCfg := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.0"}
+	h := &fakeHost{output: func(string) string {
+		return configHash(runArgs(vulnCfg)) + "|true|basecamp/kamal-proxy:v0.10.0|80/tcp=0.0.0.0,443/tcp=0.0.0.0,|running"
+	}}
+	bp, err := PlanBoot(ctx, h, vulnCfg, BootOptions{})
+	if err != nil {
+		t.Fatalf("PlanBoot must not block deploy: %v", err)
+	}
+	if bp.Need || bp.Recreate {
+		t.Fatalf("PlanBoot must not force recreate: %+v", bp)
+	}
+	if !strings.Contains(bp.Drift, "SECURITY:") || !strings.Contains(bp.Drift, "GHSA-g5gj-723m-2f9x") || !strings.Contains(bp.Drift, "GHSA-g8jf-9mcc-x4f2") {
+		t.Fatalf("PlanBoot missing security drift: %+v", bp)
+	}
+	var out bytes.Buffer
+	if err := BootWith(ctx, h, vulnCfg, &out, BootOptions{}); err != nil {
+		t.Fatalf("BootWith must not block deploy: %v", err)
+	}
+	if !strings.Contains(out.String(), "SECURITY:") || !strings.Contains(out.String(), "GHSA-g8jf-9mcc-x4f2") {
+		t.Fatalf("BootWith missing security warning: %q", out.String())
+	}
+	// Drifted vulnerable image includes SECURITY in driftNotice.
+	if got := driftNotice("basecamp/kamal-proxy:v0.10.4", DefaultImage, config.ProxyConfig{}); !strings.Contains(got, "SECURITY:") || !strings.Contains(got, "GO-2026-7037..7052") {
+		t.Fatalf("driftNotice(v0.10.4) = %q", got)
+	}
+	// Safe image produces no SECURITY prefix.
+	if got := driftNotice("basecamp/kamal-proxy:v0.10.5", "basecamp/kamal-proxy:v0.10.6", config.ProxyConfig{}); strings.Contains(got, "SECURITY:") {
+		t.Fatalf("driftNotice(v0.10.5) unexpectedly flagged security: %q", got)
+	}
+	// Creating a missing Proxy with an unsafe image warns in PlanBoot and BootWith.
+	unsafeCfg := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.4"}
+	hMissing := &fakeHost{}
+	bpMissing, err := PlanBoot(ctx, hMissing, unsafeCfg, BootOptions{})
+	if err != nil || !bpMissing.Create || !strings.Contains(bpMissing.Reason, "SECURITY:") {
+		t.Fatalf("PlanBoot create unsafe = %+v err=%v", bpMissing, err)
+	}
+	out.Reset()
+	if err := BootWith(ctx, hMissing, unsafeCfg, &out, BootOptions{}); err != nil {
+		t.Fatalf("BootWith create unsafe: %v", err)
+	}
+	if !strings.Contains(out.String(), "SECURITY:") {
+		t.Fatalf("BootWith create unsafe missing warning: %q", out.String())
+	}
+	// Forced downgrade to an unsafe image warns in PlanBoot and BootWith.
+	hSafe := &fakeHost{output: func(string) string {
+		return configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=0.0.0.0,443/tcp=0.0.0.0,|running"
+	}}
+	bpDown, err := PlanBoot(ctx, hSafe, unsafeCfg, BootOptions{Recreate: true, AllowDowngrade: true})
+	if err != nil || !bpDown.Recreate || !strings.Contains(bpDown.Reason, "SECURITY:") {
+		t.Fatalf("PlanBoot forced downgrade unsafe = %+v err=%v", bpDown, err)
+	}
+	out.Reset()
+	if err := BootWith(ctx, hSafe, unsafeCfg, &out, BootOptions{Recreate: true, AllowDowngrade: true}); err != nil {
+		t.Fatalf("BootWith forced downgrade unsafe: %v", err)
+	}
+	if !strings.Contains(out.String(), "SECURITY:") {
+		t.Fatalf("BootWith forced downgrade unsafe missing warning: %q", out.String())
+	}
+}
+
+func TestRejectUnsupportedTimeoutFlagsBeforeSwap(t *testing.T) {
+	ctx := context.Background()
+	strp := func(s string) *string { return &s }
+	badCfg := config.ProxyConfig{
+		Image:       "basecamp/kamal-proxy:v0.10.1",
+		IdleTimeout: strp("120s"),
+	}
+	h := &fakeHost{}
+	if _, err := PlanBoot(ctx, h, badCfg, BootOptions{Recreate: true}); err == nil || !strings.Contains(err.Error(), "v0.10.2") {
+		t.Fatalf("PlanBoot must reject timeout on v0.10.1, got %v", err)
+	}
+	if err := BootWith(ctx, h, badCfg, nil, BootOptions{Recreate: true}); err == nil || !strings.Contains(err.Error(), "v0.10.2") {
+		t.Fatalf("BootWith must reject timeout on v0.10.1, got %v", err)
+	}
+	if len(h.scripts) != 0 {
+		t.Fatalf("rejected BootWith must not run any docker commands, ran: %v", h.scripts)
+	}
+}
+
 func TestBootCreatesWhenMissing(t *testing.T) {
 	h := &fakeHost{}
 	var out bytes.Buffer
@@ -132,7 +247,7 @@ func TestBootOnRebootOnlyWhenRecreating(t *testing.T) {
 	} {
 		var calls []string
 		h := &fakeHost{output: func(string) string { return tc.state }}
-		opts := BootOptions{OnReboot: func(_ context.Context, name string) error {
+		opts := BootOptions{Recreate: true, OnReboot: func(_ context.Context, name string) error {
 			if name == "post-proxy-reboot" && strings.Contains(strings.Join(h.scripts, "\n"), "docker run -d") {
 				calls = append(calls, "run")
 			}
@@ -149,7 +264,7 @@ func TestBootOnRebootOnlyWhenRecreating(t *testing.T) {
 
 	// A failing pre-proxy-reboot leaves the Proxy alone.
 	h := &fakeHost{output: func(string) string { return "old|true" }}
-	err := BootWith(context.Background(), h, config.ProxyConfig{}, nil, BootOptions{OnReboot: func(context.Context, string) error {
+	err := BootWith(context.Background(), h, config.ProxyConfig{}, nil, BootOptions{Recreate: true, OnReboot: func(context.Context, string) error {
 		return errors.New("hook pre-proxy-reboot failed (exit 1), aborting")
 	}})
 	if err == nil || !strings.Contains(err.Error(), "pre-proxy-reboot") || strings.Contains(strings.Join(h.scripts, "\n"), "docker run") {
@@ -668,5 +783,405 @@ func TestServiceDeployOptionsTraffic(t *testing.T) {
 		if _, err := ServiceDeployOptions(b); err == nil {
 			t.Errorf("case %d: invalid traffic setting accepted", i)
 		}
+	}
+}
+
+func TestBootWithKeepsExistingProxyWithoutRecreate(t *testing.T) {
+	ctx := context.Background()
+	older := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.2"}
+	newer := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.4"}
+	metrics := config.ProxyConfig{Metrics: true}
+
+	for _, tc := range []struct {
+		name    string
+		state   string
+		cfg     config.ProxyConfig
+		wantOut string
+		started bool
+	}{
+		{
+			name:    "upgrade skipped while running",
+			state:   configHash(runArgs(older)) + "|true|" + older.Image,
+			cfg:     newer,
+			wantOut: "upgrade v0.10.2 -> v0.10.4 available",
+		},
+		{
+			name:    "downgrade skipped while running",
+			state:   configHash(runArgs(newer)) + "|true|" + newer.Image,
+			cfg:     older,
+			wantOut: "downgrade v0.10.4 -> v0.10.2 skipped",
+		},
+		{
+			name:    "config drift skipped while running",
+			state:   configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage,
+			cfg:     metrics,
+			wantOut: "proxy configuration differs",
+		},
+		{
+			name:    "stopped drifted proxy started without recreate",
+			state:   configHash(runArgs(newer)) + "|false|" + newer.Image,
+			cfg:     older,
+			wantOut: "downgrade v0.10.4 -> v0.10.2 skipped",
+			started: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &fakeHost{output: func(string) string { return tc.state }}
+			var out bytes.Buffer
+			hookCalled := false
+			err := BootWith(ctx, h, tc.cfg, &out, BootOptions{
+				OnReboot: func(context.Context, string) error {
+					hookCalled = true
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("BootWith: %v", err)
+			}
+			if hookCalled {
+				t.Error("OnReboot must not run when Recreate is false")
+			}
+			all := strings.Join(h.scripts, "\n")
+			for _, forbidden := range []string{"docker pull", "docker stop", "docker rename yoho-proxy yoho-proxy-old", "docker run -d"} {
+				if strings.Contains(all, forbidden) {
+					t.Errorf("unexpected %q without Recreate:\n%s", forbidden, all)
+				}
+			}
+			if strings.Contains(all, "docker start yoho-proxy") != tc.started {
+				t.Errorf("started=%v, scripts:\n%s", tc.started, all)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) || !strings.Contains(out.String(), "--force") {
+				t.Errorf("output %q missing %q or --force", out.String(), tc.wantOut)
+			}
+			if strings.Contains(tc.wantOut, "downgrade") && !strings.Contains(out.String(), "yoho upgrade") {
+				t.Errorf("downgrade notice should suggest `yoho upgrade`: %q", out.String())
+			}
+		})
+	}
+
+	// Missing proxy without Recreate still boots, and its locked script keeps
+	// any concurrently created proxy instead of stopping/renaming it.
+	h := &fakeHost{}
+	if err := BootWith(ctx, h, config.ProxyConfig{}, nil, BootOptions{}); err != nil {
+		t.Fatalf("first boot without Recreate: %v", err)
+	}
+	script := h.scripts[len(h.scripts)-1]
+	if !strings.Contains(script, "docker run -d") {
+		t.Fatalf("first boot did not run container:\n%s", script)
+	}
+	if strings.Contains(script, "docker stop yoho-proxy") || strings.Contains(script, "docker rename yoho-proxy yoho-proxy-old") {
+		t.Fatalf("non-Recreate lock script must not replace an existing container:\n%s", script)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("invalid POSIX script: %v %s", err, out)
+	}
+}
+
+func TestBootRefusesDowngradeWithoutAllowDowngrade(t *testing.T) {
+	ctx := context.Background()
+	older := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.2"}
+	newer := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.4"}
+	state := configHash(runArgs(newer)) + "|true|" + newer.Image
+
+	h := &fakeHost{output: func(string) string { return state }}
+	hookCalled := false
+	err := BootWith(ctx, h, older, nil, BootOptions{
+		Recreate: true,
+		OnReboot: func(context.Context, string) error {
+			hookCalled = true
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "newer than the configured") || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("want downgrade refusal, got %v", err)
+	}
+	if hookCalled {
+		t.Fatal("OnReboot ran on refused downgrade")
+	}
+	all := strings.Join(h.scripts, "\n")
+	if strings.Contains(all, "docker pull") || strings.Contains(all, "docker stop") || strings.Contains(all, "docker run") {
+		t.Fatalf("refused downgrade touched container or pulled image:\n%s", all)
+	}
+
+	// AllowDowngrade permits recreating.
+	h2 := &fakeHost{output: func(string) string { return state }}
+	if err := BootWith(ctx, h2, older, nil, BootOptions{Recreate: true, AllowDowngrade: true}); err != nil {
+		t.Fatalf("AllowDowngrade: %v", err)
+	}
+	if !strings.Contains(strings.Join(h2.scripts, "\n"), "docker run -d") {
+		t.Fatalf("AllowDowngrade did not recreate:\n%s", strings.Join(h2.scripts, "\n"))
+	}
+}
+
+func TestPlanBootWithoutRecreate(t *testing.T) {
+	ctx := context.Background()
+	older := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.2"}
+	newer := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.4"}
+
+	// Running older proxy: no recreate without Recreate; drift reported.
+	h := &fakeHost{output: func(string) string { return configHash(runArgs(older)) + "|true|" + older.Image }}
+	bp, err := PlanBoot(ctx, h, newer, BootOptions{})
+	if err != nil || bp.Need || bp.Recreate || !strings.Contains(bp.Drift, "upgrade v0.10.2 -> v0.10.4 available") {
+		t.Fatalf("running drift without Recreate: %+v err=%v", bp, err)
+	}
+	bp, err = PlanBoot(ctx, h, newer, BootOptions{Recreate: true, AllowDowngrade: true})
+	if err != nil || !bp.Need || !bp.Recreate || bp.Drift != "" || !strings.HasPrefix(bp.Reason, "upgrade v0.10.2 -> v0.10.4") {
+		t.Fatalf("running drift with Recreate: %+v err=%v", bp, err)
+	}
+
+	// Stopped newer proxy: starts without recreating when Recreate is false.
+	h = &fakeHost{output: func(string) string { return configHash(runArgs(newer)) + "|false|" + newer.Image }}
+	bp, err = PlanBoot(ctx, h, older, BootOptions{})
+	if err != nil || !bp.Need || bp.Recreate || !strings.Contains(bp.Reason, "stopped") || !strings.Contains(bp.Drift, "downgrade v0.10.4 -> v0.10.2 skipped") {
+		t.Fatalf("stopped drift without Recreate: %+v err=%v", bp, err)
+	}
+}
+
+func TestLockedDowngradeRevalidationAndStartErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+	older := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.2"}
+	newer := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.4"}
+
+	// Recreate without AllowDowngrade must revalidate the live image under the
+	// Server-wide lock before replacing.
+	h := &fakeHost{output: func(string) string { return configHash(runArgs(older)) + "|true|" + older.Image }}
+	if err := BootWith(ctx, h, newer, nil, BootOptions{Recreate: true}); err != nil {
+		t.Fatal(err)
+	}
+	script := h.scripts[len(h.scripts)-1]
+	if !strings.Contains(script, `cur_img=$(docker container inspect -f '{{.Config.Image}}' yoho-proxy`) ||
+		!strings.Contains(script, `proxy image changed while waiting for lock`) {
+		t.Fatalf("missing locked image revalidation:\n%s", script)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("invalid POSIX script: %v %s", err, out)
+	}
+
+	// Non-Recreate first-boot lock script must propagate docker start failures
+	// rather than silencing them with || true.
+	h2 := &fakeHost{}
+	if err := BootWith(ctx, h2, newer, nil, BootOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	script2 := h2.scripts[len(h2.scripts)-1]
+	if strings.Contains(script2, "docker start yoho-proxy >/dev/null 2>&1 || true") {
+		t.Fatalf("locked recovery silenced docker start failure:\n%s", script2)
+	}
+	if !strings.Contains(script2, `st=$(docker container inspect -f '{{.State.Status}}' yoho-proxy)`) || !strings.Contains(script2, "exited|created) docker start yoho-proxy >/dev/null ;;") {
+		t.Fatalf("missing status check / propagating start:\n%s", script2)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", script2).CombinedOutput(); err != nil {
+		t.Fatalf("invalid POSIX script: %v %s", err, out)
+	}
+}
+
+func TestListStoppedProxyAndPublishedHTTPPort(t *testing.T) {
+	ctx := context.Background()
+	h := &fakeHost{output: func(string) string { return "STOPPED\n" }}
+	if _, err := List(ctx, h); !errors.Is(err, ErrProxyStopped) {
+		t.Fatalf("want ErrProxyStopped, got %v", err)
+	}
+
+	// PublishedHTTPPort: bound port, tunnel-only (0), and stopped/missing.
+	for _, tc := range []struct {
+		out  string
+		port int
+		ok   bool
+	}{
+		{"true|8080,\n", 8080, true},
+		{"true|80,80,\n", 80, true},
+		{"true|\n", 0, true},
+		{"false|8080,\n", 0, false},
+		{"", 0, false},
+	} {
+		hp := &fakeHost{output: func(string) string { return tc.out }}
+		port, ok := PublishedHTTPPort(ctx, hp)
+		if port != tc.port || ok != tc.ok {
+			t.Errorf("PublishedHTTPPort(%q) = %d,%v want %d,%v", tc.out, port, ok, tc.port, tc.ok)
+		}
+	}
+}
+
+func TestTunnelOnlyRefusesPublicPortsWithoutForce(t *testing.T) {
+	ctx := context.Background()
+	zero := 0
+	tunnelCfg := config.ProxyConfig{HTTPPort: &zero, HTTPSPort: &zero}
+	pubState := configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=,443/tcp=,|running"
+
+	h := &fakeHost{output: func(string) string { return pubState }}
+	if _, err := PlanBoot(ctx, h, tunnelCfg, BootOptions{}); err == nil || !strings.Contains(err.Error(), "published ports") {
+		t.Fatalf("PlanBoot must refuse keeping public ports for Tunnel-only config, got %v", err)
+	}
+	if err := BootWith(ctx, h, tunnelCfg, nil, BootOptions{}); err == nil || !strings.Contains(err.Error(), "published ports") {
+		t.Fatalf("BootWith must refuse keeping public ports for Tunnel-only config, got %v", err)
+	}
+	// With Recreate: true (--force / proxy boot), reconfiguring a running Proxy is permitted.
+	if bp, err := PlanBoot(ctx, h, tunnelCfg, BootOptions{Recreate: true, AllowDowngrade: true}); err != nil || !bp.Recreate {
+		t.Fatalf("PlanBoot with Recreate: %+v err=%v", bp, err)
+	}
+
+	// Stopped Proxy with incompatible ports is rejected without Recreate,
+	// while Recreate: true (`yoho proxy boot`, `yoho proxy upgrade`, `--force`)
+	// allows recreating it directly.
+	stoppedPub := configHash(runArgs(config.ProxyConfig{})) + "|false|" + DefaultImage + "|80/tcp=,443/tcp=,|exited"
+	hs := &fakeHost{output: func(string) string { return stoppedPub }}
+	if _, err := PlanBoot(ctx, hs, tunnelCfg, BootOptions{}); err == nil || !strings.Contains(err.Error(), "published ports") {
+		t.Fatalf("PlanBoot without Recreate must reject stopped Proxy with disabled ports, got %v", err)
+	}
+	if need, _, err := NeedsBoot(ctx, hs, tunnelCfg); err != nil || !need {
+		t.Fatalf("NeedsBoot (proxy upgrade) must allow recreating a stopped incompatible Proxy: need=%v err=%v", need, err)
+	}
+
+	// Tunnel-only running Proxy (empty 4th field) and single-protocol Proxy
+	// (443 only) are refused when switching to direct ingress (80+443).
+	tunnelOnlyRunning := configHash(runArgs(tunnelCfg)) + "|true|" + DefaultImage + "||running"
+	ht := &fakeHost{output: func(string) string { return tunnelOnlyRunning }}
+	if _, err := PlanBoot(ctx, ht, config.ProxyConfig{}, BootOptions{}); err == nil || !strings.Contains(err.Error(), "without required published ports") {
+		t.Fatalf("switching from Tunnel-only to direct ingress must refuse without --force, got %v", err)
+	}
+	httpsOnlyRunning := "httpsonly|true|" + DefaultImage + "|443/tcp=,|running"
+	h443 := &fakeHost{output: func(string) string { return httpsOnlyRunning }}
+	if _, err := PlanBoot(ctx, h443, config.ProxyConfig{}, BootOptions{}); err == nil || !strings.Contains(err.Error(), "80/tcp") {
+		t.Fatalf("443-only Proxy must refuse direct ingress requiring 80/tcp, got %v", err)
+	}
+
+	// Paused/restarting Proxy fails closed without Recreate, but Status keeps
+	// working and Recreate (yoho proxy boot / upgrade) can repair it.
+	pausedState := configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=,443/tcp=,|paused"
+	hp := &fakeHost{output: func(string) string { return pausedState }}
+	if st, err := Status(ctx, hp, config.ProxyConfig{}); err != nil || !st.Exists || st.Running {
+		t.Fatalf("Status on paused Proxy must succeed with Running=false: %+v err=%v", st, err)
+	}
+	if _, err := PlanBoot(ctx, hp, config.ProxyConfig{}, BootOptions{}); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("paused Proxy without Recreate must fail closed, got %v", err)
+	}
+	if bp, err := PlanBoot(ctx, hp, config.ProxyConfig{}, BootOptions{Recreate: true}); err != nil || !bp.Recreate {
+		t.Fatalf("paused Proxy with Recreate must plan recovery recreate: %+v err=%v", bp, err)
+	}
+	restartingState := configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=,443/tcp=,|restarting"
+	hr := &fakeHost{output: func(string) string { return restartingState }}
+	if err := BootWith(ctx, hr, config.ProxyConfig{}, nil, BootOptions{Recreate: true}); err != nil {
+		t.Fatalf("BootWith Recreate must repair restarting Proxy: %v", err)
+	}
+	if !strings.Contains(strings.Join(hr.scripts, "\n"), "docker run -d") {
+		t.Fatalf("BootWith Recreate did not recreate restarting Proxy:\n%s", strings.Join(hr.scripts, "\n"))
+	}
+
+	// First-boot non-Recreate lock script fails closed on port inspection
+	// (no `|| true`), guards disabled ports, and reports RETAINED drift.
+	hm := &fakeHost{}
+	if err := BootWith(ctx, hm, tunnelCfg, nil, BootOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	lockScript := hm.scripts[len(hm.scripts)-1]
+	if !strings.Contains(lockScript, "has incompatible port bindings") || !strings.Contains(lockScript, "RETAINED|") {
+		t.Fatalf("missing under-lock port guard or RETAINED output:\n%s", lockScript)
+	}
+	if strings.Contains(lockScript, "PortBindings") && strings.Contains(lockScript, "yoho-proxy 2>/dev/null || true)\n  bad=") {
+		t.Fatalf("locked port inspection must fail closed (no || true):\n%s", lockScript)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", lockScript).CombinedOutput(); err != nil {
+		t.Fatalf("invalid POSIX script: %v %s", err, out)
+	}
+
+	// Explicit restricted proxy.bind rejects retaining a public 0.0.0.0 Proxy.
+	loopbackCfg := config.ProxyConfig{Bind: "127.0.0.1"}
+	publicBound := configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=0.0.0.0,443/tcp=0.0.0.0,|running"
+	hb := &fakeHost{output: func(string) string { return publicBound }}
+	if _, err := PlanBoot(ctx, hb, loopbackCfg, BootOptions{}); err == nil || !strings.Contains(err.Error(), "proxy.bind 127.0.0.1") {
+		t.Fatalf("PlanBoot must reject public binding when proxy.bind=127.0.0.1, got %v", err)
+	}
+	if err := BootWith(ctx, hb, loopbackCfg, nil, BootOptions{}); err == nil || !strings.Contains(err.Error(), "proxy.bind 127.0.0.1") {
+		t.Fatalf("BootWith must reject public binding when proxy.bind=127.0.0.1, got %v", err)
+	}
+	// Matching 127.0.0.1 binding with different image is accepted as normal drift.
+	localBound := "olderhash|true|basecamp/kamal-proxy:v0.10.2|80/tcp=127.0.0.1,443/tcp=127.0.0.1,|running"
+	hl := &fakeHost{output: func(string) string { return localBound }}
+	if bp, err := PlanBoot(ctx, hl, loopbackCfg, BootOptions{}); err != nil || bp.Drift == "" {
+		t.Fatalf("matching bind with image drift should be kept: %+v err=%v", bp, err)
+	}
+
+	// Execute disabledPortsGuardSh with a real local sh + stub docker across
+	// disabled ports, wildcard/empty bind, loopback, IPv6, and direct ingress.
+	dir := t.TempDir()
+	shim := "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$PROXY_TEST_PUB\"\n"
+	if err := os.WriteFile(dir+"/docker", []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		name   string
+		cfg    config.ProxyConfig
+		pub    string
+		wantOK bool
+	}{
+		{"tunnel-only rejects 80/tcp=", tunnelCfg, "80/tcp=,443/tcp=,", false},
+		{"tunnel-only accepts empty", tunnelCfg, "", true},
+		{"loopback rejects 0.0.0.0", loopbackCfg, "80/tcp=0.0.0.0,443/tcp=0.0.0.0,", false},
+		{"loopback rejects empty hostip", loopbackCfg, "80/tcp=,443/tcp=,", false},
+		{"loopback accepts 127.0.0.1", loopbackCfg, "80/tcp=127.0.0.1,443/tcp=127.0.0.1,", true},
+		{"ipv6 bind accepts ::1", config.ProxyConfig{Bind: "[::1]"}, "80/tcp=::1,443/tcp=::1,", true},
+		{"ipv6 bind rejects 127.0.0.1", config.ProxyConfig{Bind: "::1"}, "80/tcp=127.0.0.1,443/tcp=127.0.0.1,", false},
+		{"direct ingress rejects empty pub", config.ProxyConfig{}, "", false},
+		{"direct ingress rejects 443-only", config.ProxyConfig{}, "443/tcp=,", false},
+		{"direct ingress accepts 80+443", config.ProxyConfig{}, "80/tcp=,443/tcp=,", true},
+	} {
+		t.Run("guard/"+tc.name, func(t *testing.T) {
+			t.Setenv("PROXY_TEST_PUB", tc.pub)
+			script := "set -eu\n" + disabledPortsGuardSh(tc.cfg)
+			out, err := exec.Command("sh", "-c", script).CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("wantOK=%v err=%v out=%q", tc.wantOK, err, out)
+			}
+		})
+	}
+
+	// CheckDirectIngress rejects loopback-only or wrong-port retained Proxies
+	// before removing a managed Cloudflare Tunnel.
+	for _, tc := range []struct {
+		name   string
+		cfg    config.ProxyConfig
+		out    string
+		wantOK bool
+	}{
+		{"public 80+443 ok", config.ProxyConfig{}, "running|80/tcp=0.0.0.0=80,443/tcp=0.0.0.0=443,\n", true},
+		{"public ipv6 wildcard ok", config.ProxyConfig{}, "running|80/tcp=::=80,443/tcp=::=443,\n", true},
+		{"explicit 0.0.0.0 rejects ipv6-only", config.ProxyConfig{Bind: "0.0.0.0"}, "running|80/tcp=::=80,443/tcp=::=443,\n", false},
+		{"explicit :: rejects ipv4-only", config.ProxyConfig{Bind: "::"}, "running|80/tcp=0.0.0.0=80,443/tcp=0.0.0.0=443,\n", false},
+		{"empty effective ip rejected for public bind", config.ProxyConfig{}, "running|80/tcp==80,443/tcp==443,\n", false},
+		{"loopback rejected for public bind", config.ProxyConfig{}, "running|80/tcp=127.0.0.1=80,443/tcp=127.0.0.1=443,\n", false},
+		{"wrong host port rejected", config.ProxyConfig{}, "running|80/tcp=0.0.0.0=8080,443/tcp=0.0.0.0=443,\n", false},
+		{"matching custom bind ok", loopbackCfg, "running|80/tcp=127.0.0.1=80,443/tcp=127.0.0.1=443,\n", true},
+		{"expanded ipv6 bind matches compressed docker ip", config.ProxyConfig{Bind: "0:0:0:0:0:0:0:1"}, "running|80/tcp=::1=80,443/tcp=::1=443,\n", true},
+		{"stopped proxy rejected", config.ProxyConfig{}, "exited|80/tcp=0.0.0.0=80,443/tcp=0.0.0.0=443,\n", false},
+	} {
+		t.Run("direct-ingress/"+tc.name, func(t *testing.T) {
+			hd := &fakeHost{output: func(string) string { return tc.out }}
+			err := CheckDirectIngress(ctx, hd, tc.cfg)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("CheckDirectIngress wantOK=%v err=%v", tc.wantOK, err)
+			}
+		})
+	}
+
+	// Running fallback yoho-proxy-old must be reported as running=false so
+	// BootWith restores its canonical name under the lock.
+	hf := &fakeHost{output: func(string) string {
+		return "FALLBACK|" + configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=0.0.0.0,443/tcp=0.0.0.0,|running"
+	}}
+	if err := BootWith(ctx, hf, config.ProxyConfig{}, nil, BootOptions{}); err != nil {
+		t.Fatalf("BootWith running fallback: %v", err)
+	}
+	if !strings.Contains(strings.Join(hf.scripts, "\n"), "docker rename yoho-proxy-old yoho-proxy") {
+		t.Fatalf("BootWith did not restore running fallback:\n%s", strings.Join(hf.scripts, "\n"))
+	}
+
+	// PlanBoot refuses unapproved downgrade when Recreate=true, AllowDowngrade=false.
+	olderCfg := config.ProxyConfig{Image: "basecamp/kamal-proxy:v0.10.2"}
+	hNew := &fakeHost{output: func(string) string {
+		return configHash(runArgs(config.ProxyConfig{})) + "|true|" + DefaultImage + "|80/tcp=0.0.0.0,443/tcp=0.0.0.0,|running"
+	}}
+	if _, err := PlanBoot(ctx, hNew, olderCfg, BootOptions{Recreate: true, AllowDowngrade: false}); err == nil || !strings.Contains(err.Error(), "newer than the configured") {
+		t.Fatalf("PlanBoot must reject unapproved downgrade, got %v", err)
 	}
 }

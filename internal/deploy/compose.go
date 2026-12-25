@@ -191,6 +191,26 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 	if err := checkOwnership(ctx, h, d.App, d.Destination, preflightPlans); err != nil {
 		return nil, err
 	}
+	if !needsProxy(preflightPlans) {
+		cur, cerr := loadCurrent(ctx, h, d.App, d.Destination)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if anyProxyDeclared(preflightPlans, cur) {
+			if _, lerr := proxy.List(ctx, h); lerr != nil {
+				return nil, fmt.Errorf("verify Proxy routes on Server %s before changing the App: %w", h.Name(), lerr)
+			}
+		}
+	} else {
+		recreate, allowDown := d.ShouldForceProxy(srv.Name)
+		if _, err := proxy.PlanBoot(ctx, h, d.Proxy, proxy.BootOptions{
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(srv.Name),
+		}); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkStoppedProxy(ctx, h, d.App, d.Destination, preflightPlans); err != nil {
 		return nil, err
 	}
@@ -341,7 +361,13 @@ func (c Compose) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Release
 	}
 	if needsProxy(plans) {
 		r.phase = "proxy-boot"
-		if err := proxy.BootWith(ctx, h, d.Proxy, r.out, proxy.BootOptions{OnReboot: ProxyRebootHook(d, d.Version, srv)}); err != nil {
+		recreate, allowDown := d.ShouldForceProxy(srv.Name)
+		if err := proxy.BootWith(ctx, h, d.Proxy, r.out, proxy.BootOptions{
+			OnReboot:       ProxyRebootHook(d, d.Version, srv),
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(srv.Name),
+		}); err != nil {
 			return nil, err
 		}
 		if err := ensureScopedNetwork(ctx, h, d); err != nil {
@@ -590,11 +616,17 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 	if err := checkOwnership(ctx, h, d.App, d.Destination, plans); err != nil {
 		return nil, err
 	}
-	if err := checkStoppedProxy(ctx, h, d.App, d.Destination, plans); err != nil {
-		return nil, err
+	if needsProxy(plans) {
+		recreate, allowDown := d.ShouldForceProxy(srv.Name)
+		if _, err := proxy.PlanBoot(ctx, h, d.Proxy, proxy.BootOptions{
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(srv.Name),
+		}); err != nil {
+			return nil, err
+		}
 	}
-	// Stopped Services stay down through a rollback too (ADR 0021).
-	if plans, err = enforceStopped(ctx, r, plans); err != nil {
+	if err := checkStoppedProxy(ctx, h, d.App, d.Destination, plans); err != nil {
 		return nil, err
 	}
 	for _, f := range rel.Files {
@@ -607,6 +639,10 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 
 	r.phase = "pre-deploy"
 	if err := c.hook(ctx, d, version, "pre-deploy", nil); err != nil {
+		return nil, err
+	}
+	// Stopped Services stay down through a rollback too (ADR 0021).
+	if plans, err = enforceStopped(ctx, r, plans); err != nil {
 		return nil, err
 	}
 	r.phase = "prepare-release"
@@ -656,7 +692,13 @@ func (c Compose) Rollback(ctx context.Context, d *plan.Deploy, version string) (
 	}
 	if needsProxy(plans) {
 		r.phase = "proxy-boot"
-		if err := proxy.BootWith(ctx, h, d.Proxy, r.out, proxy.BootOptions{OnReboot: ProxyRebootHook(d, version, srv)}); err != nil {
+		recreate, allowDown := d.ShouldForceProxy(srv.Name)
+		if err := proxy.BootWith(ctx, h, d.Proxy, r.out, proxy.BootOptions{
+			OnReboot:       ProxyRebootHook(d, version, srv),
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(srv.Name),
+		}); err != nil {
 			return nil, err
 		}
 		if err := ensureScopedNetwork(ctx, h, d); err != nil {

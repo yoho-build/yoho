@@ -13,6 +13,7 @@ import (
 
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/release"
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/roles"
@@ -265,6 +266,28 @@ func (r Roles) Deploy(ctx context.Context, d *plan.Deploy) (rel *release.Release
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
+	enteredCompose := map[string]bool{}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, srv := range d.Servers {
+			if enteredCompose[srv.Name] {
+				continue
+			}
+			recHost, ok := recoveryHost(ctx, d, srv.Name, srv.Host)
+			if !ok {
+				if d.OnImageRestore != nil {
+					d.OnImageRestore(srv.Name, false)
+				}
+				continue
+			}
+			restored := RestoreVersionImages(ctx, recHost, d.Out, srv.Name, d.App, d.Destination, d.Version)
+			if d.OnImageRestore != nil {
+				d.OnImageRestore(srv.Name, restored)
+			}
+		}
+	}()
 	if e := checkRolesOwnership(ctx, d); e != nil {
 		return nil, e
 	}
@@ -395,6 +418,7 @@ func (r Roles) Deploy(ctx context.Context, d *plan.Deploy) (rel *release.Release
 		p.OnImageRestore = d.OnImageRestore
 		p.OnCandidateCleanup = d.OnCandidateCleanup
 		p.BeginRecovery = d.BeginRecovery
+		enteredCompose[name] = true
 		rel, err = (Compose{LockHeld: true}).Deploy(ctx, p)
 		red.Flush()
 		if err != nil {
@@ -541,8 +565,24 @@ func (r Roles) Rollback(ctx context.Context, d *plan.Deploy, version string) (re
 		if e != nil {
 			return nil, e
 		}
+		rollbackProxy := d.Proxy
+		if rollbackProxy.Tunnel != nil {
+			zero := 0
+			rollbackProxy.HTTPPort = &zero
+			rollbackProxy.HTTPSPort = &zero
+		}
 		if e = checkOwnership(ctx, h.Host, d.App, d.Destination, recorded); e != nil {
 			return nil, e
+		}
+		if needsProxy(recorded) {
+			recreate, allowDown := d.ShouldForceProxy(h.Name)
+			if _, e = proxy.PlanBoot(ctx, h.Host, rollbackProxy, proxy.BootOptions{
+				Recreate:       recreate,
+				AllowDowngrade: allowDown,
+				ExpectedImage:  d.ApprovedProxyImage(h.Name),
+			}); e != nil {
+				return nil, e
+			}
 		}
 		if e = checkStoppedProxy(ctx, h.Host, d.App, d.Destination, recorded); e != nil {
 			return nil, e
@@ -642,6 +682,11 @@ func (r Roles) Rollback(ctx context.Context, d *plan.Deploy, version string) (re
 			}
 		}
 		p := *d
+		if p.Proxy.Tunnel != nil {
+			zero := 0
+			p.Proxy.HTTPPort = &zero
+			p.Proxy.HTTPSPort = &zero
+		}
 		p.Servers = []plan.NamedHost{hosts[name]}
 		p.Hook = func(ctx context.Context, hook string, env map[string]string) error {
 			if hook == "pre-proxy-reboot" || hook == "post-proxy-reboot" {

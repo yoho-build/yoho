@@ -85,6 +85,9 @@ func validate(d *plan.Deploy) error {
 	if d.App == "" || d.Destination == "" {
 		return errors.New("app and destination are required")
 	}
+	if d.Scoped != nil && d.ForceProxy {
+		return errors.New("scoped access cannot force-recreate the shared Proxy")
+	}
 	if !versionRe.MatchString(d.Version) {
 		return fmt.Errorf("invalid version %q", d.Version)
 	}

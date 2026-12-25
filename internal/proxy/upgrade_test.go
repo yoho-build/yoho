@@ -36,8 +36,60 @@ func TestCompareVersions(t *testing.T) {
 	if CompareImages("basecamp/kamal-proxy:v0.10.2", "reg:5000/kamal-proxy:v0.9.0") <= 0 {
 		t.Error("image tags not compared")
 	}
-	if VersionLabel("reg:5000/kamal-proxy") != "reg:5000/kamal-proxy" || VersionLabel(DefaultImage) != "v0.10.4" {
+	if VersionLabel("reg:5000/kamal-proxy") != "reg:5000/kamal-proxy" || VersionLabel(DefaultImage) != "v0.10.5" {
 		t.Error("VersionLabel")
+	}
+}
+
+func TestSecurityAdvisory(t *testing.T) {
+	cases := []struct {
+		image     string
+		wantSub   []string
+		forbidSub []string
+		wantEmpty bool
+	}{
+		{
+			image:   "basecamp/kamal-proxy:v0.9.2",
+			wantSub: []string{"GHSA-g5gj-723m-2f9x", "GHSA-g8jf-9mcc-x4f2", "GO-2026-7037..7052", MinSafeVersion},
+		},
+		{
+			image:   "basecamp/kamal-proxy:v0.10.0",
+			wantSub: []string{"GHSA-g5gj-723m-2f9x", "GHSA-g8jf-9mcc-x4f2", "GO-2026-7037..7052"},
+		},
+		{
+			image:     "basecamp/kamal-proxy:v0.10.1",
+			wantSub:   []string{"GHSA-g8jf-9mcc-x4f2", "GO-2026-7037..7052"},
+			forbidSub: []string{"GHSA-g5gj-723m-2f9x"},
+		},
+		{
+			image:     "basecamp/kamal-proxy:v0.10.4",
+			wantSub:   []string{"GO-2026-7037..7052"},
+			forbidSub: []string{"GHSA-g5gj-723m-2f9x", "GHSA-g8jf-9mcc-x4f2"},
+		},
+		{image: "basecamp/kamal-proxy:v0.10.5", wantEmpty: true},
+		{image: "basecamp/kamal-proxy:v0.11.0", wantEmpty: true},
+		{image: "basecamp/kamal-proxy:latest", wantEmpty: true},
+		{image: "basecamp/kamal-proxy@sha256:deadbeef", wantEmpty: true},
+		{image: "", wantEmpty: true},
+	}
+	for _, tc := range cases {
+		got := SecurityAdvisory(tc.image)
+		if tc.wantEmpty {
+			if got != "" {
+				t.Errorf("SecurityAdvisory(%q) = %q, want empty", tc.image, got)
+			}
+			continue
+		}
+		for _, sub := range tc.wantSub {
+			if !strings.Contains(got, sub) {
+				t.Errorf("SecurityAdvisory(%q) = %q, missing %q", tc.image, got, sub)
+			}
+		}
+		for _, sub := range tc.forbidSub {
+			if strings.Contains(got, sub) {
+				t.Errorf("SecurityAdvisory(%q) = %q, unexpectedly contains %q", tc.image, got, sub)
+			}
+		}
 	}
 }
 
@@ -52,7 +104,7 @@ func TestImageInFingerprintAndPlanReason(t *testing.T) {
 		return configHash(runArgs(old)) + "|true|basecamp/kamal-proxy:v0.9.0"
 	}}
 	need, why, err := NeedsBoot(context.Background(), h, config.ProxyConfig{})
-	if err != nil || !need || !strings.HasPrefix(why, "upgrade v0.9.0 -> v0.10.4") {
+	if err != nil || !need || !strings.HasPrefix(why, "upgrade v0.9.0 -> v0.10.5") {
 		t.Fatalf("need=%v why=%q err=%v", need, why, err)
 	}
 	h.output = func(string) string {
@@ -60,7 +112,7 @@ func TestImageInFingerprintAndPlanReason(t *testing.T) {
 	}
 	if need, _, _ := NeedsBoot(context.Background(), h, old); !need {
 		t.Fatal("downgrade not detected")
-	} else if _, why, _ := NeedsBoot(context.Background(), h, old); !strings.HasPrefix(why, "downgrade v0.10.4 -> v0.9.0") {
+	} else if _, why, _ := NeedsBoot(context.Background(), h, old); !strings.HasPrefix(why, "downgrade v0.10.5 -> v0.9.0") {
 		t.Fatalf("why=%q", why)
 	}
 }
@@ -281,16 +333,23 @@ func TestParseProbeAndScript(t *testing.T) {
 
 func TestStatusSummary(t *testing.T) {
 	for _, c := range []struct {
-		s    StatusInfo
-		want string
+		s      StatusInfo
+		want   string
+		forbid string
 	}{
-		{StatusInfo{Exists: true, Image: DefaultImage, Want: DefaultImage}, "up to date"},
-		{StatusInfo{Exists: true, Image: "basecamp/kamal-proxy:v0.9.0", Want: DefaultImage}, "upgrade available: v0.10.4"},
-		{StatusInfo{Exists: true, Image: DefaultImage, Want: "basecamp/kamal-proxy:v0.9.0"}, "--allow-downgrade"},
-		{StatusInfo{Want: DefaultImage}, "not running"},
+		{StatusInfo{Exists: true, Image: DefaultImage, Want: DefaultImage}, "up to date", "SECURITY:"},
+		{StatusInfo{Exists: true, Image: "basecamp/kamal-proxy:v0.9.0", Want: DefaultImage}, "upgrade available: v0.10.5", ""},
+		{StatusInfo{Exists: true, Image: "basecamp/kamal-proxy:v0.9.0", Want: DefaultImage}, "SECURITY:", ""},
+		{StatusInfo{Exists: true, Image: "basecamp/kamal-proxy:v0.10.0", Want: "basecamp/kamal-proxy:v0.10.0"}, "SECURITY:", ""},
+		{StatusInfo{Exists: true, Image: DefaultImage, Want: "basecamp/kamal-proxy:v0.9.0"}, "--allow-downgrade", "SECURITY:"},
+		{StatusInfo{Want: DefaultImage}, "not running", "SECURITY:"},
 	} {
-		if got := c.s.Summary(); !strings.Contains(got, c.want) {
+		got := c.s.Summary()
+		if !strings.Contains(got, c.want) {
 			t.Errorf("%+v: %q lacks %q", c.s, got, c.want)
+		}
+		if c.forbid != "" && strings.Contains(got, c.forbid) {
+			t.Errorf("%+v: %q unexpectedly contains %q", c.s, got, c.forbid)
 		}
 	}
 }
@@ -303,7 +362,7 @@ func TestBootPullFailureRunsNoHook(t *testing.T) {
 	u := newUpgradeHost("basecamp/kamal-proxy:v0.9.0")
 	u.pullErr = errors.New("registry unreachable")
 	var hooks []string
-	err := BootWith(context.Background(), u, config.ProxyConfig{}, nil, BootOptions{OnReboot: func(_ context.Context, h string) error { hooks = append(hooks, h); return nil }})
+	err := BootWith(context.Background(), u, config.ProxyConfig{}, nil, BootOptions{Recreate: true, OnReboot: func(_ context.Context, h string) error { hooks = append(hooks, h); return nil }})
 	if err == nil || !strings.Contains(err.Error(), "not touched") {
 		t.Fatalf("err=%v", err)
 	}

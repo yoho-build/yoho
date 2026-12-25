@@ -30,6 +30,26 @@ func (Compose) Preflight(ctx context.Context, d *plan.Deploy) error {
 	if e = checkOwnership(ctx, h.Host, d.App, d.Destination, plans); e != nil {
 		return e
 	}
+	if !needsProxy(plans) {
+		cur, cerr := loadCurrent(ctx, h.Host, d.App, d.Destination)
+		if cerr != nil {
+			return cerr
+		}
+		if anyProxyDeclared(plans, cur) {
+			if _, lerr := proxy.List(ctx, h.Host); lerr != nil {
+				return fmt.Errorf("verify Proxy routes on Server %s: %w", h.Name, lerr)
+			}
+		}
+	} else {
+		recreate, allowDown := d.ShouldForceProxy(h.Name)
+		if _, e = proxy.PlanBoot(ctx, h.Host, d.Proxy, proxy.BootOptions{
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(h.Name),
+		}); e != nil {
+			return e
+		}
+	}
 	if e = checkStoppedProxy(ctx, h.Host, d.App, d.Destination, plans); e != nil {
 		return e
 	}
@@ -96,7 +116,13 @@ func prepareRoleCommands(ctx context.Context, d *plan.Deploy) (*runner, []servic
 	// Release containers and prerequisites can join the external yoho network
 	// before Compose.Deploy gets a chance to create it on a fresh Server.
 	if needsProxy(plans) {
-		if e := proxy.BootWith(ctx, h.Host, d.Proxy, r.out, proxy.BootOptions{OnReboot: ProxyRebootHook(d, d.Version, h)}); e != nil {
+		recreate, allowDown := d.ShouldForceProxy(h.Name)
+		if e := proxy.BootWith(ctx, h.Host, d.Proxy, r.out, proxy.BootOptions{
+			OnReboot:       ProxyRebootHook(d, d.Version, h),
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(h.Name),
+		}); e != nil {
 			return nil, nil, e
 		}
 		if e := ensureScopedNetwork(ctx, h.Host, d); e != nil {

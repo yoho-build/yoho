@@ -215,7 +215,7 @@ func TestRollbackCutoverArgs(t *testing.T) {
 		{[]string{"--cutover"}, true},
 		{[]string{"--cutover", "--force"}, true},
 		{[]string{"--cutover", "v1"}, false},
-		{[]string{"--force", "v1"}, false},
+		{[]string{"--force", "v1"}, true},
 		{nil, false},
 	} {
 		c := rollbackCmd(&globals{})

@@ -29,6 +29,7 @@ import (
 	"github.com/yoho-build/yoho/internal/remote"
 	"github.com/yoho-build/yoho/internal/secrets"
 	"github.com/yoho-build/yoho/internal/servicecheck"
+	"github.com/yoho-build/yoho/internal/swarm"
 	"github.com/yoho-build/yoho/internal/transport"
 	"github.com/yoho-build/yoho/internal/ui"
 	"github.com/yoho-build/yoho/internal/version"
@@ -136,6 +137,9 @@ func deployCmd(g *globals) *cobra.Command {
 				if o.Refresh || o.Scan {
 					return a.fail(&hintError{"--refresh and --scan require operator access", "deploy with operator access"})
 				}
+				if o.ForceProxy {
+					return a.fail(&hintError{"--force requires operator access", "ask the operator to run `yoho proxy upgrade` or `yoho proxy boot`"})
+				}
 				if a.dest.Migrate != nil {
 					return a.fail(&hintError{"destinations." + a.destName + ".migrate needs operator access: the cutover stops containers outside the App", "deploy with operator access, or remove the migrate block once `yoho migrate status` shows done"})
 				}
@@ -146,6 +150,7 @@ func deployCmd(g *globals) *cobra.Command {
 	}
 	c.Flags().StringVar(&o.Version, "version", "", "Version to deploy (default: git SHA)")
 	c.Flags().BoolVar(&o.SkipBuild, "skip-build", false, "Use images already built for this version")
+	c.Flags().BoolVar(&o.ForceProxy, "force", false, "Recreate the shared Proxy when its image or configuration differs (brief proxy downtime)")
 	addBuildFlags(c, &o)
 	addCutoverFlags(c, &o)
 	addLockWaitFlag(c)
@@ -682,10 +687,17 @@ func (a *app) reconcileTunnel(ctx context.Context, s *session) (string, error) {
 				continue
 			}
 			// The connector is per Server and shared by Apps: only remove one
-			// this App Destination deployed.
+			// this App Destination deployed. Before removing it, confirm the
+			// retained Proxy actually publishes the configured direct-ingress
+			// ports and bind address so direct ingress is reachable.
 			if !st.OwnedBy(owner) {
 				u.Info("  Cloudflare Tunnel on %s is not managed by %s; leaving it (remove with `yoho tunnel down`)", h.Name, owner)
 				continue
+			}
+			if composeNeedsProxy(s.r) && a.serverHasProxy(h.Name, s.r.Ext) {
+				if err := proxy.CheckDirectIngress(ctx, h.Host, a.proxyConfig()); err != nil {
+					return urls, err
+				}
 			}
 			step := u.Step(h.Name, "Remove Cloudflare Tunnel (no longer in config)")
 			if _, err := proxy.RemoveTunnelOwned(ctx, h.Host, owner, step.Output()); err != nil {
@@ -788,6 +800,15 @@ func (a *app) proxyConfig() config.ProxyConfig {
 		if o.Metrics {
 			p.Metrics = true
 		}
+		if o.ReadHeaderTimeout != nil {
+			p.ReadHeaderTimeout = o.ReadHeaderTimeout
+		}
+		if o.IdleTimeout != nil {
+			p.IdleTimeout = o.IdleTimeout
+		}
+		if o.RequestBodyTimeout != nil {
+			p.RequestBodyTimeout = o.RequestBodyTimeout
+		}
 		if o.Tunnel != nil {
 			p.Tunnel = o.Tunnel
 		}
@@ -805,8 +826,19 @@ func (a *app) proxyConfig() config.ProxyConfig {
 
 // urls returns a hint with where proxied Services answer.
 func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
+	return a.urlsWithContext(context.Background(), r, hosts)
+}
+
+// urlsWithContext returns a hint with where proxied Services answer, using the
+// running Proxy container's actual published HTTP port when it can be read
+// (e.g. when a drifted shared Proxy was kept without --force).
+func (a *app) urlsWithContext(ctx context.Context, r *composefile.Result, hosts []plan.NamedHost) string {
 	var urls []string
 	p := a.proxyConfig()
+	livePorts := map[string]struct {
+		port int
+		ok   bool
+	}{}
 	// kamal-proxy gives a path-prefix Service the TLS setting of the root
 	// Service of its first hostname, for all its hostnames.
 	rootTLS := map[string]bool{}
@@ -839,14 +871,6 @@ func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 			}
 			continue
 		}
-		port := 80
-		if p.HTTPPort != nil {
-			port = *p.HTTPPort
-		}
-		if port == 0 {
-			urls = append(urls, "http://"+proxy.ContainerName+":80 (Server-internal, e.g. Cloudflare Tunnel)")
-			continue
-		}
 		endpoint := hosts[0]
 		if a.dest.Roles != nil {
 			placement := a.dest.ServiceServers(name)
@@ -856,6 +880,24 @@ func (a *app) urls(r *composefile.Result, hosts []plan.NamedHost) string {
 					break
 				}
 			}
+		}
+		port := 80
+		if p.HTTPPort != nil {
+			port = *p.HTTPPort
+		}
+		if endpoint.Host != nil {
+			lp, cached := livePorts[endpoint.Name]
+			if !cached {
+				lp.port, lp.ok = proxy.PublishedHTTPPort(ctx, endpoint.Host)
+				livePorts[endpoint.Name] = lp
+			}
+			if lp.ok {
+				port = lp.port
+			}
+		}
+		if port == 0 {
+			urls = append(urls, "http://"+proxy.ContainerName+":80 (Server-internal, e.g. Cloudflare Tunnel)")
+			continue
 		}
 		_, host, _, _ := remote.ParseTarget(endpoint.Server.SSH)
 		u := "http://" + host
@@ -897,7 +939,7 @@ func runtimeName(d config.Destination) string {
 func rollbackCmd(g *globals) *cobra.Command {
 	var cutover, force, releaseSecrets bool
 	c := &cobra.Command{
-		Use:   "rollback VERSION | rollback --cutover [--force]",
+		Use:   "rollback VERSION [--force] | rollback --cutover [--force]",
 		Short: "Redeploy a previous Release with zero downtime (volumes and migrations are not reverted)",
 		Long: `Redeploy a previous Release with zero downtime: its images and compiled
 compose. Volumes and database migrations are not reverted.
@@ -908,6 +950,8 @@ comes back. A rollback refuses when the Release reads a secret the current
 Release does not have. --with-release-secrets runs the Release's own
 secrets generation instead: values rotated since then come back.
 
+A running shared Proxy is kept as-is unless --force is passed.
+
 With --cutover, undo the Destination's migration cutover instead: stop this
 App's containers (never removed, volumes kept), start the old containers it
 stopped, and restore the saved Cloudflare Tunnel ingress. It refuses when the
@@ -915,9 +959,6 @@ ingress changed since the cutover, unless --force.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if cutover {
 				return cobra.NoArgs(cmd, args)
-			}
-			if force {
-				return errors.New("--force applies to --cutover only")
 			}
 			return cobra.ExactArgs(1)(cmd, args)
 		},
@@ -943,13 +984,16 @@ ingress changed since the cutover, unless --force.`,
 				if releaseSecrets {
 					return a.fail(&hintError{"--with-release-secrets needs operator access", "roll back without it (the current secrets), or ask the operator"})
 				}
+				if force {
+					return a.fail(&hintError{"--force requires operator access", "ask the operator to run `yoho proxy upgrade` or `yoho proxy boot`"})
+				}
 				return a.scopedRollback(ctx, args[0])
 			}
-			return a.rollback(ctx, args[0], releaseSecrets)
+			return a.rollback(ctx, args[0], releaseSecrets, force)
 		},
 	}
 	c.Flags().BoolVar(&cutover, "cutover", false, "Undo the migration cutover (start the old containers, restore the tunnel ingress)")
-	c.Flags().BoolVar(&force, "force", false, "With --cutover: restore the saved ingress even when it changed since the cutover")
+	c.Flags().BoolVar(&force, "force", false, "Recreate the shared Proxy when its image or configuration differs (with --cutover: restore saved ingress even when it changed)")
 	c.Flags().BoolVar(&releaseSecrets, "with-release-secrets", false, "Run the Release's own secrets generation instead of the current values (rotated secrets come back)")
 	addLockWaitFlag(c)
 	return c
@@ -958,7 +1002,7 @@ ingress changed since the cutover, unless --force.`,
 // rollback is `yoho rollback VERSION`: under the Destination lock, the
 // runtime redeploys the Release with the current secrets (or, with
 // releaseSecrets, its own).
-func (a *app) rollback(ctx context.Context, v string, releaseSecrets bool) (err error) {
+func (a *app) rollback(ctx context.Context, v string, releaseSecrets, forceProxy bool) (err error) {
 	// Kamal runs pre-connect for rollback too; the Version is the one asked
 	// for (it is resolved once connected). No lock is held yet.
 	if err := a.hookFunc(v, "rollback", nil)(ctx, "pre-connect", nil); err != nil {
@@ -976,7 +1020,7 @@ func (a *app) rollback(ctx context.Context, v string, releaseSecrets bool) (err 
 		return err
 	}
 	d := &plan.Deploy{Roles: a.dest, PrivateAddresses: privateAddresses(hosts), OperationID: a.operation, OnService: a.progress, App: a.cfg.App, Destination: a.destName, Performer: performer(), Servers: hosts,
-		Proxy: a.proxyConfig(), Registry: a.cfg.Registry, RetainReleases: a.cfg.RetainReleases, Out: a.ui.Progress(),
+		Proxy: a.proxyConfig(), ForceProxy: forceProxy, Registry: a.cfg.Registry, RetainReleases: a.cfg.RetainReleases, Out: a.ui.Progress(),
 		RollbackReleaseSecrets: releaseSecrets}
 	target, err := a.resolveVersion(ctx, d, v)
 	if err != nil {
@@ -1189,6 +1233,23 @@ func releasesCmd(g *globals) *cobra.Command {
 	}
 }
 
+// composeNeedsProxy reports whether any Service in r configures x-yoho.proxy
+// or explicitly joins the shared `yoho` network (matching runtime needsProxy).
+func composeNeedsProxy(r *composefile.Result) bool {
+	if r == nil || r.Project == nil {
+		return false
+	}
+	for name, svc := range r.Project.Services {
+		if r.Ext[name].Proxy != nil {
+			return true
+		}
+		if _, ok := svc.Networks[proxy.Network]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // proxyHook runs `yoho proxy boot` Hooks: YOHO_COMMAND=proxy,
 // YOHO_SUBCOMMAND=boot, without the Destination lock.
 func (a *app) proxyHook(version string, hosts []plan.NamedHost) func(context.Context, string) error {
@@ -1197,11 +1258,13 @@ func (a *app) proxyHook(version string, hosts []plan.NamedHost) func(context.Con
 
 func proxyCmd(g *globals) *cobra.Command {
 	c := &cobra.Command{Use: "proxy", Short: "Manage the shared kamal-proxy on the Server"}
-	c.AddCommand(&cobra.Command{
+	var bootForce bool
+	boot := &cobra.Command{
 		Use:   "boot",
 		Short: "Start (or reconfigure) the Proxy",
 		Long: `Start (or reconfigure) the Proxy on each Server, one Server at a time.
 
+Refuses to downgrade a newer running kamal-proxy unless --force is passed.
 The pre-proxy-reboot and post-proxy-reboot Hooks run around each Server's
 boot (YOHO_COMMAND=proxy, YOHO_SUBCOMMAND=boot, YOHO_HOSTS=that Server),
 after pre-connect.`,
@@ -1227,6 +1290,48 @@ after pre-connect.`,
 				}
 				roleExt = r.Ext
 			}
+			cfg := a.proxyConfig()
+			// Run read-only downgrade checks across all Servers before any
+			// Server mutation (including Swarm overlay creation) or Hook.
+			if !bootForce {
+				for _, h := range hosts {
+					if !a.serverHasProxy(h.Name, roleExt) {
+						continue
+					}
+					st, err := proxy.Status(ctx, h.Host, cfg)
+					if err != nil {
+						step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
+						step.Fail(err, "check that Docker is running on the Server")
+						return &silentError{err}
+					}
+					if st.Exists && st.Image != "" && proxy.CompareImages(st.Image, st.Want) > 0 {
+						step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
+						err := fmt.Errorf("%s runs %s, newer than the configured %s; run `yoho upgrade` to update Yoho CLI, or pass --force to downgrade (older versions may not read the newer state file)", h.Name, proxy.VersionLabel(st.Image), proxy.VersionLabel(st.Want))
+						step.Fail(err, "run `yoho upgrade`, set proxy.image, or rerun `yoho proxy boot --force`")
+						return &silentError{err}
+					}
+				}
+			}
+			if a.dest.Runtime == "swarm" && len(hosts) > 0 {
+				// Refuse a stale node-local `yoho` bridge on any worker before
+				// creating the overlay or running reboot Hooks.
+				for _, h := range hosts[1:] {
+					if err := swarm.CheckStaleBridge(ctx, h, false); err != nil {
+						step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
+						step.Fail(err, "remove the stale node-local yoho bridge on the worker or run `yoho deploy --force`")
+						return &silentError{err}
+					}
+				}
+				if err := beginOperation(ctx); err != nil {
+					return err
+				}
+				step := a.ui.Step(hosts[0].Name, "Ensure Swarm overlay %s", proxy.Network)
+				if err := swarm.EnsureOverlayNetwork(ctx, hosts[0].Host); err != nil {
+					step.Fail(err, "check Swarm state on the manager")
+					return &silentError{err}
+				}
+				step.Done()
+			}
 			for _, h := range hosts {
 				if !a.serverHasProxy(h.Name, roleExt) {
 					continue
@@ -1235,7 +1340,7 @@ after pre-connect.`,
 				step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
 				// Pull before the Hook: a failed pull must not leave the
 				// Server drained.
-				if err := proxy.Pull(ctx, h.Host, proxy.Image(a.proxyConfig())); err != nil {
+				if err := proxy.Pull(ctx, h.Host, proxy.Image(cfg)); err != nil {
 					step.Fail(err, "check that the Server can pull the Proxy image")
 					return &silentError{err}
 				}
@@ -1245,7 +1350,11 @@ after pre-connect.`,
 				if err := beginOperation(ctx); err != nil {
 					return err
 				}
-				if err := proxy.Boot(ctx, h.Host, a.proxyConfig(), step.Output()); err != nil {
+				if err := proxy.BootWith(ctx, h.Host, cfg, step.Output(), proxy.BootOptions{
+					SkipNetwork:    a.dest.Runtime == "swarm",
+					Recreate:       true,
+					AllowDowngrade: bootForce,
+				}); err != nil {
 					step.Fail(err, "check that the Proxy ports are free on the Server")
 					return &silentError{err}
 				}
@@ -1256,7 +1365,9 @@ after pre-connect.`,
 			}
 			return nil
 		},
-	})
+	}
+	boot.Flags().BoolVar(&bootForce, "force", false, "Allow downgrading the shared Proxy to an older kamal-proxy image than the running one")
+	c.AddCommand(boot)
 	c.AddCommand(proxyUpgradeCmd(g), proxyStatusCmd(g))
 	c.AddCommand(remoteShow(g, "logs", "Show recent Proxy logs", "docker logs --tail 200 "+proxy.ContainerName+" 2>&1"))
 	return c

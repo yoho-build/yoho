@@ -175,6 +175,71 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 			}
 		}()
 	}
+	committed, stackTouched := false, false
+	// Restore the Version's image tags on every Server if deployment fails
+	// before commit (including early Proxy/network preflight failures), since
+	// Build and Ship already moved the tags before entering Runtime.Deploy.
+	// Swarm stores release.json only on the manager, so read it once from the
+	// manager and apply it to every Server (including workers).
+	defer func() {
+		if err == nil || committed {
+			return
+		}
+		recMgr := h
+		if d.BeginRecovery != nil {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			rh, ok := d.BeginRecovery(rctx, mgr.Name)
+			rcancel()
+			if !ok {
+				if d.OnImageRestore != nil {
+					for _, srv := range d.Servers {
+						d.OnImageRestore(srv.Name, false)
+					}
+				}
+				return
+			}
+			recMgr = rh
+		}
+		prevRel, rerr := deploy.ReadRelease(context.WithoutCancel(ctx), recMgr, path.Join(release.Dir(d.App, d.Destination, d.Version), "release.json"))
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				if d.OnImageRestore != nil {
+					for _, srv := range d.Servers {
+						d.OnImageRestore(srv.Name, true)
+					}
+				}
+				return
+			}
+			r.logf("warning: could not read Release %s to restore image tags: %v", d.Version, rerr)
+			if d.OnImageRestore != nil {
+				for _, srv := range d.Servers {
+					d.OnImageRestore(srv.Name, false)
+				}
+			}
+			return
+		}
+		for _, srv := range d.Servers {
+			recHost := srv.Host
+			if srv.Name == mgr.Name {
+				recHost = recMgr
+			} else if d.BeginRecovery != nil {
+				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				rh, ok := d.BeginRecovery(rctx, srv.Name)
+				rcancel()
+				if !ok {
+					if d.OnImageRestore != nil {
+						d.OnImageRestore(srv.Name, false)
+					}
+					continue
+				}
+				recHost = rh
+			}
+			restored := deploy.RestoreReleaseImages(ctx, recHost, r.out, srv.Name, d.App, d.Destination, d.Version, prevRel)
+			if d.OnImageRestore != nil {
+				d.OnImageRestore(srv.Name, restored)
+			}
+		}
+	}()
 	if err := deploy.CheckPendingRotations(ctx, h, d.App, d.Destination, nil); err != nil {
 		return nil, err
 	}
@@ -205,7 +270,11 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 	if err != nil {
 		return nil, err
 	}
-	if err := preflightRoutes(ctx, d, desiredRoutes); err != nil {
+	if _, err := planSwarmProxies(ctx, d, swarmNeedsProxy(d)); err != nil {
+		return nil, err
+	}
+	hasRoutes := len(desiredRoutes) > 0 || anySwarmProxyDeclared(d) || (livePlan != nil && livePlan.hasProxied())
+	if err := preflightRoutesCheck(ctx, d, desiredRoutes, hasRoutes); err != nil {
 		return nil, err
 	}
 	logDriver, err := deploy.DockerLogDriver(ctx, h)
@@ -264,14 +333,6 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 	if liveVersion != "" {
 		liveDir = release.Dir(d.App, d.Destination, liveVersion)
 	}
-	committed, stackTouched := false, false
-	// Runs after the cleanup below: put the Version's image tags back on the
-	// images the existing record names (Build and Ship moved them).
-	defer func() {
-		if err != nil && !committed {
-			deploy.RestoreVersionImages(ctx, h, r.out, r.server, d.App, d.Destination, d.Version)
-		}
-	}()
 	if err := h.WriteFile(ctx, stackFile, c.YAML, 0o600, false); err != nil {
 		deploy.RestoreRelease(ctx, h, relDir, prevFiles, r.logf)
 		return nil, fmt.Errorf("write stack file: %w", err)
@@ -350,6 +411,11 @@ func (rt Runtime) Deploy(ctx context.Context, d *plan.Deploy) (_ *release.Releas
 		return nil, err
 	}
 	committed = true
+	if d.OnCommitted != nil {
+		for _, srv := range d.Servers {
+			d.OnCommitted(srv.Name)
+		}
+	}
 	if err := hook(ctx, d, d.Version, "post-app-boot", nil); err != nil {
 		return rel, err
 	}
@@ -495,10 +561,9 @@ func (r *runner) createSecret(ctx context.Context, d *plan.Deploy, sn, value str
 	return nil
 }
 
-// bootProxy ensures the attachable overlay network `yoho` (cluster-wide, so
-// both kamal-proxy containers and Swarm tasks can join it) and boots the
-// Proxy on every Server. DNS or a Cloudflare Tunnel can point at any node.
-func (r *runner) bootProxy(ctx context.Context, d *plan.Deploy, version string) error {
+// EnsureOverlayNetwork creates the cluster-wide attachable `yoho` overlay
+// network on the Swarm manager if missing, refusing a non-overlay network.
+func EnsureOverlayNetwork(ctx context.Context, mgr remote.Host) error {
 	script := `set -eu
 s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}|{{.Attachable}}' ` + proxy.Network + ` 2>/dev/null || true)
 case "$s" in
@@ -506,7 +571,7 @@ case "$s" in
   "overlay|swarm|true") ;;
   *) echo "$s"; exit 3 ;;
 esac`
-	if out, err := r.h.Output(ctx, remote.Cmd{Script: script}); err != nil {
+	if out, err := mgr.Output(ctx, remote.Cmd{Script: script}); err != nil {
 		var ee *remote.ExitError
 		if errors.As(err, &ee) && ee.Code == 3 {
 			return fmt.Errorf("docker network %s exists but is not an attachable overlay (driver|scope|attachable = %s), probably from the compose runtime; "+
@@ -515,25 +580,138 @@ esac`
 		}
 		return fmt.Errorf("ensure overlay network %s: %w", proxy.Network, err)
 	}
+	return nil
+}
+
+// bootProxy ensures the attachable overlay network `yoho` (cluster-wide, so
+// both kamal-proxy containers and Swarm tasks can join it) and boots the
+// Proxy on every Server. DNS or a Cloudflare Tunnel can point at any node.
+func (r *runner) bootProxy(ctx context.Context, d *plan.Deploy, version string) error {
+	if err := EnsureOverlayNetwork(ctx, r.h); err != nil {
+		return err
+	}
 	for _, s := range d.Servers {
-		if err := r.removeStaleBridge(ctx, s); err != nil {
+		recreate, allowDown := d.ShouldForceProxy(s.Name)
+		expectedImage := d.ApprovedProxyImage(s.Name)
+		if recreate && (!allowDown || expectedImage != "") {
+			// Enforce downgrade/source-image approval before removeStaleBridge
+			// deletes the existing Proxy container, and revalidate
+			// expectedImage under the Server-wide Proxy lock.
+			st, err := proxy.Status(ctx, s.Host, d.Proxy)
+			if err != nil {
+				return fmt.Errorf("inspect proxy on %s: %w", s.Name, err)
+			}
+			if expectedImage != "" && st.Exists && st.Image != expectedImage {
+				return fmt.Errorf("%s runs %s, changed since approved %s; rerun to revalidate", s.Name, proxy.VersionLabel(st.Image), proxy.VersionLabel(expectedImage))
+			}
+			if !allowDown && st.Exists && st.Image != "" && proxy.CompareImages(st.Image, st.Want) > 0 {
+				return fmt.Errorf("%s runs %s, newer than the configured %s; downgrade was not approved", s.Name, proxy.VersionLabel(st.Image), proxy.VersionLabel(st.Want))
+			}
+			if expectedImage == "" {
+				expectedImage = st.Image
+			}
+		}
+		staleRecreate, _, err := inspectStaleBridge(ctx, s, recreate)
+		if err != nil {
+			return err
+		}
+		hook := deploy.ProxyRebootHook(d, version, s)
+		if staleRecreate {
+			// Pull before draining or deleting the running Proxy so a registry
+			// failure leaves the existing Proxy untouched.
+			if err := proxy.Pull(ctx, s.Host, proxy.Image(d.Proxy)); err != nil {
+				return fmt.Errorf("boot proxy on %s: %w", s.Name, err)
+			}
+			if hook != nil {
+				if err := hook(ctx, "pre-proxy-reboot"); err != nil {
+					return err
+				}
+			}
+			if err := r.removeStaleBridge(ctx, s, recreate, allowDown, expectedImage); err != nil {
+				return err
+			}
+			// removeStaleBridge already deleted the old Proxy; boot with
+			// Recreate: false so if another App concurrently created a newer
+			// Proxy in the gap, we never replace/downgrade it unapproved.
+			if err := proxy.BootWith(ctx, s.Host, d.Proxy, r.out, proxy.BootOptions{
+				SkipNetwork: true,
+			}); err != nil {
+				return fmt.Errorf("boot proxy on %s: %w", s.Name, err)
+			}
+			if hook != nil {
+				if err := hook(ctx, "post-proxy-reboot"); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := r.removeStaleBridge(ctx, s, recreate, allowDown, expectedImage); err != nil {
 			return err
 		}
 		// Never let the proxy create `yoho` here: on a worker that would be a
 		// local bridge instead of the manager's overlay.
-		if err := proxy.BootWith(ctx, s.Host, d.Proxy, r.out, proxy.BootOptions{SkipNetwork: true, OnReboot: deploy.ProxyRebootHook(d, version, s)}); err != nil {
+		if err := proxy.BootWith(ctx, s.Host, d.Proxy, r.out, proxy.BootOptions{
+			SkipNetwork:    true,
+			OnReboot:       hook,
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(s.Name),
+		}); err != nil {
 			return fmt.Errorf("boot proxy on %s: %w", s.Name, err)
 		}
 	}
 	return nil
 }
 
-// removeStaleBridge removes a node-local, non-overlay `yoho` network (left by
-// the compose runtime, or created by an older Yoho on a worker), which would
-// shadow the cluster overlay and reject Swarm tasks. Only the Proxy may be
-// attached; it is removed too and recreated by the proxy boot (its routes
-// live in the state volume). Other containers need the manual migration.
-func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost) error {
+// inspectManagerOverlayNetwork checks, read-only, whether the Swarm manager's
+// `yoho` network is absent or already an attachable Swarm overlay (matching
+// runner.bootProxy, which rejects any non-overlay network on the manager).
+func inspectManagerOverlayNetwork(ctx context.Context, mgr plan.NamedHost) error {
+	script := `set -eu
+s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}|{{.Attachable}}' ` + proxy.Network + ` 2>/dev/null || true)
+case "$s" in
+  ""|"overlay|swarm|true") ;;
+  *) echo "$s"; exit 3 ;;
+esac`
+	if out, err := mgr.Host.Output(ctx, remote.Cmd{Script: script, ReadOnly: true}); err != nil {
+		var ee *remote.ExitError
+		if errors.As(err, &ee) && ee.Code == 3 {
+			return fmt.Errorf("docker network %s exists but is not an attachable overlay (driver|scope|attachable = %s), probably from the compose runtime; "+
+				"switching a Server to swarm needs downtime: remove the compose Apps' proxied containers and %s, run `docker network rm %s`, then deploy again (ADR 0007)",
+				proxy.Network, strings.TrimSpace(out), proxy.ContainerName, proxy.Network)
+		}
+		return fmt.Errorf("check overlay network %s on %s: %w", proxy.Network, mgr.Name, err)
+	}
+	return nil
+}
+
+// CheckStaleBridge verifies, read-only, that a Swarm worker does not have a
+// node-local `yoho` bridge network that would shadow the cluster overlay.
+// Unlike Swarm deploy (which removes an empty local bridge automatically),
+// explicit `yoho proxy boot` rejects an empty local bridge too so `--network
+// yoho` never attaches yoho-proxy to the local bridge instead of the overlay.
+func CheckStaleBridge(ctx context.Context, s plan.NamedHost, forceProxy bool) error {
+	_, _, emptyLocal, err := inspectStaleBridgeWithEmpty(ctx, s, forceProxy)
+	if err != nil {
+		return err
+	}
+	if emptyLocal != "" {
+		return fmt.Errorf("%s has an empty node-local docker network %s (%s) that would shadow the Swarm overlay; run `docker network rm %s` on it (or run `yoho deploy`) before `yoho proxy boot`",
+			s.Name, proxy.Network, emptyLocal, proxy.Network)
+	}
+	return nil
+}
+
+// inspectStaleBridge checks, read-only, whether s has a node-local `yoho`
+// network that shadows the Swarm overlay. Returns recreate=true (with reason)
+// when forceProxy is set and yoho-proxy is attached, or an actionable error
+// when other containers are attached or forceProxy is false.
+func inspectStaleBridge(ctx context.Context, s plan.NamedHost, forceProxy bool) (recreate bool, reason string, err error) {
+	recreate, reason, _, err = inspectStaleBridgeWithEmpty(ctx, s, forceProxy)
+	return recreate, reason, err
+}
+
+func inspectStaleBridgeWithEmpty(ctx context.Context, s plan.NamedHost, forceProxy bool) (recreate bool, reason, emptyLocal string, err error) {
 	script := `set -eu
 s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
 case "$s" in
@@ -546,8 +724,76 @@ proxy_attached=""
 for n in $names; do
   if [ "$n" = ` + proxy.ContainerName + ` ]; then proxy_attached=1; else others="$others $n"; fi
 done
+if [ -z "$proxy_attached" ]; then
+  p_nets=$(docker container inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  case " $p_nets " in *" ` + proxy.Network + ` "*) proxy_attached=1 ;; esac
+fi
 if [ -n "$others" ]; then echo "$s:$others"; exit 3; fi
-if [ -n "$proxy_attached" ]; then docker rm -f ` + proxy.ContainerName + ` >/dev/null; fi
+if [ -n "$proxy_attached" ]; then echo "$s"; exit 4; fi
+echo "$s"; exit 5`
+	out, err := s.Host.Output(ctx, remote.Cmd{Script: script, ReadOnly: true})
+	if err != nil {
+		var ee *remote.ExitError
+		if errors.As(err, &ee) && ee.Code == 3 {
+			return false, "", "", fmt.Errorf("%s has a node-local docker network %s (%s) that Swarm tasks cannot use, probably from the compose runtime; "+
+				"switching a Server to swarm needs downtime: remove the compose Apps' proxied containers and %s, run `docker network rm %s` on it, then deploy again (ADR 0007)",
+				s.Name, proxy.Network, strings.TrimSpace(out), proxy.ContainerName, proxy.Network)
+		}
+		if errors.As(err, &ee) && ee.Code == 4 {
+			netInfo := strings.TrimSpace(out)
+			if !forceProxy {
+				return false, "", "", fmt.Errorf("%s has a node-local docker network %s (%s) with %s attached; rerun with --force to replace it with the Swarm overlay network (brief proxy downtime)",
+					s.Name, proxy.Network, netInfo, proxy.ContainerName)
+			}
+			return true, fmt.Sprintf("remove node-local docker network %s (%s) and recreate on Swarm overlay (brief proxy downtime)", proxy.Network, netInfo), "", nil
+		}
+		if errors.As(err, &ee) && ee.Code == 5 {
+			return false, "", strings.TrimSpace(out), nil
+		}
+		return false, "", "", fmt.Errorf("check docker network %s on %s: %w", proxy.Network, s.Name, err)
+	}
+	return false, "", "", nil
+}
+
+// removeStaleBridge removes a node-local, non-overlay `yoho` network (left by
+// the compose runtime, or created by an older Yoho on a worker), which would
+// shadow the cluster overlay and reject Swarm tasks. Only the Proxy may be
+// attached; removing an attached Proxy requires forceProxy (--force) so normal
+// deploys never drop the shared Proxy. Other containers need the manual migration.
+func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost, forceProxy, allowDowngrade bool, expectedImage string) error {
+	proxyAction := `if [ -n "$proxy_attached" ]; then echo "$s"; exit 4; fi`
+	if forceProxy {
+		revalidate := ""
+		if !allowDowngrade || expectedImage != "" {
+			revalidate = `cur_img=$(docker container inspect -f '{{.Config.Image}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  if [ "$cur_img" != ` + remote.Quote(expectedImage) + ` ]; then
+    echo "proxy image changed while waiting for lock ($cur_img); rerun to revalidate" >&2
+    exit 5
+  fi
+  `
+		}
+		proxyAction = `if [ -n "$proxy_attached" ]; then
+  ` + revalidate + `docker rm -f ` + proxy.ContainerName + ` >/dev/null
+fi`
+	}
+	script := "set -eu\n" +
+		proxy.LockScript() + `s=$(docker network inspect -f '{{.Driver}}|{{.Scope}}' ` + proxy.Network + ` 2>/dev/null || true)
+case "$s" in
+  *"|local") ;;
+  *) exit 0 ;;
+esac
+names=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' ` + proxy.Network + `)
+others=""
+proxy_attached=""
+for n in $names; do
+  if [ "$n" = ` + proxy.ContainerName + ` ]; then proxy_attached=1; else others="$others $n"; fi
+done
+if [ -z "$proxy_attached" ]; then
+  p_nets=$(docker container inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  case " $p_nets " in *" ` + proxy.Network + ` "*) proxy_attached=1 ;; esac
+fi
+if [ -n "$others" ]; then echo "$s:$others"; exit 3; fi
+` + proxyAction + `
 docker network rm ` + proxy.Network + ` >/dev/null
 echo "$s"`
 	out, err := s.Host.Output(ctx, remote.Cmd{Script: script})
@@ -557,6 +803,10 @@ echo "$s"`
 			return fmt.Errorf("%s has a node-local docker network %s (%s) that Swarm tasks cannot use, probably from the compose runtime; "+
 				"switching a Server to swarm needs downtime: remove the compose Apps' proxied containers and %s, run `docker network rm %s` on it, then deploy again (ADR 0007)",
 				s.Name, proxy.Network, strings.TrimSpace(out), proxy.ContainerName, proxy.Network)
+		}
+		if errors.As(err, &ee) && ee.Code == 4 {
+			return fmt.Errorf("%s has a node-local docker network %s (%s) with %s attached; rerun with --force to replace it with the Swarm overlay network (brief proxy downtime)",
+				s.Name, proxy.Network, strings.TrimSpace(out), proxy.ContainerName)
 		}
 		return fmt.Errorf("check docker network %s on %s: %w", proxy.Network, s.Name, err)
 	}
@@ -1275,7 +1525,11 @@ func (rt Runtime) Rollback(ctx context.Context, d *plan.Deploy, version string) 
 	if err != nil {
 		return nil, fmt.Errorf("release %s: %w", version, err)
 	}
-	if err := preflightRoutes(ctx, d, desiredRoutes); err != nil {
+	if _, err := planSwarmProxies(ctx, d, p.needsProxy()); err != nil {
+		return nil, err
+	}
+	hasRoutes := len(desiredRoutes) > 0 || p.hasProxied() || (prevPlan != nil && prevPlan.hasProxied())
+	if err := preflightRoutesCheck(ctx, d, desiredRoutes, hasRoutes); err != nil {
 		return nil, err
 	}
 	sec, err := r.planRollbackSecrets(ctx, d, rel, p, stackYAML, baseYAML, baseGen, start.Format("20060102T150405Z")+"-"+version)
@@ -1360,6 +1614,11 @@ func (rt Runtime) Rollback(ctx context.Context, d *plan.Deploy, version string) 
 	sec.record(rel)
 	if err := r.finish(ctx, d, rel); err != nil {
 		return nil, err
+	}
+	if d.OnCommitted != nil {
+		for _, srv := range d.Servers {
+			d.OnCommitted(srv.Name)
+		}
 	}
 	if err := hook(ctx, d, version, "post-app-boot", nil); err != nil {
 		return rel, err

@@ -45,11 +45,21 @@ func (Runtime) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := preflightRoutes(ctx, d, desiredRoutes); err != nil {
-		return nil, err
-	}
 	h := d.Servers[0].Host
 	dir := release.AppDir(d.App, d.Destination)
+	curPlan, err := currentPlan(ctx, h, d.App, d.Destination)
+	if err != nil {
+		return nil, err
+	}
+	needProxy := swarmNeedsProxy(d)
+	hasRoutes := len(desiredRoutes) > 0 || anySwarmProxyDeclared(d) || (curPlan != nil && curPlan.hasProxied())
+	if err := preflightRoutesCheck(ctx, d, desiredRoutes, hasRoutes); err != nil {
+		return nil, err
+	}
+	proxyChanges, err := planSwarmProxies(ctx, d, needProxy)
+	if err != nil {
+		return nil, err
+	}
 	key, haveKey, err := readHMAC(ctx, h, dir)
 	if err != nil {
 		return nil, err
@@ -63,7 +73,7 @@ func (Runtime) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error) 
 		return nil, err
 	}
 	if !haveKey {
-		return firstChanges(d, pending), nil
+		return append(proxyChanges, firstChanges(d, pending)...), nil
 	}
 	c, err := compileDesired(ctx, d, key, generated)
 	if err != nil {
@@ -74,11 +84,7 @@ func (Runtime) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error) 
 		return nil, err
 	}
 	if curYAML == nil {
-		return firstChanges(d, pending), nil
-	}
-	curPlan, err := currentPlan(ctx, h, d.App, d.Destination)
-	if err != nil {
-		return nil, err
+		return append(proxyChanges, firstChanges(d, pending)...), nil
 	}
 	// One remote call: the live Services of the stack.
 	live, err := newRunner(d).serviceStatus(ctx, c.Plan.Stack)
@@ -96,7 +102,105 @@ func (Runtime) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error) 
 	} else if partial {
 		markPartial(changes)
 	}
-	return changes, nil
+	return append(proxyChanges, changes...), nil
+}
+
+func anySwarmProxyDeclared(d *plan.Deploy) bool {
+	if d.Project == nil {
+		return false
+	}
+	for name := range d.Project.Services {
+		if d.Ext[name].Proxy != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// swarmNeedsProxy matches stackPlan.needsProxy: true whenever any Service
+// configures x-yoho.proxy (even at replicas: 0) or explicitly joins the
+// shared `yoho` network.
+func swarmNeedsProxy(d *plan.Deploy) bool {
+	if d.Project == nil {
+		return false
+	}
+	for name, svc := range d.Project.Services {
+		if d.Ext[name].Proxy != nil {
+			return true
+		}
+		if _, ok := svc.Networks[proxy.Network]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// planSwarmProxies inspects the shared Proxy (and stale node-local bridges)
+// on every Swarm Server using the same no-implicit-recreate policy as
+// Compose.Diff.
+func planSwarmProxies(ctx context.Context, d *plan.Deploy, needProxy bool) ([]plan.Change, error) {
+	if !needProxy {
+		return nil, nil
+	}
+	var out []plan.Change
+	for i, s := range d.Servers {
+		recreate, allowDown := d.ShouldForceProxy(s.Name)
+		opts := proxy.BootOptions{
+			SkipNetwork:    true,
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(s.Name),
+		}
+		var staleRecreate bool
+		var staleReason string
+		if i == 0 {
+			if err := inspectManagerOverlayNetwork(ctx, s); err != nil {
+				return nil, err
+			}
+		} else {
+			var err error
+			staleRecreate, staleReason, err = inspectStaleBridge(ctx, s, recreate)
+			if err != nil {
+				return nil, err
+			}
+		}
+		bp, err := proxy.PlanBoot(ctx, s.Host, d.Proxy, opts)
+		if err != nil {
+			return nil, fmt.Errorf("inspect proxy on %s: %w", s.Name, err)
+		}
+		if staleRecreate {
+			reasons := []string{staleReason}
+			if bp.Reason != "" {
+				reasons = append(reasons, bp.Reason)
+			}
+			out = append(out, plan.Change{
+				Kind: "proxy", Name: proxy.ContainerName, Server: s.Name,
+				Action: plan.ActionReplace, Downtime: true, Reasons: reasons,
+			})
+			continue
+		}
+		ch := plan.Change{Kind: "proxy", Name: proxy.ContainerName, Server: s.Name}
+		switch {
+		case bp.Create:
+			ch.Action = plan.ActionCreate
+			ch.Reasons = []string{bp.Reason}
+			out = append(out, ch)
+		case bp.Recreate:
+			ch.Action = plan.ActionReplace
+			ch.Downtime = true
+			ch.Reasons = []string{bp.Reason}
+			out = append(out, ch)
+		case bp.Need:
+			ch.Action = plan.ActionUpdate
+			ch.Reasons = []string{bp.Reason}
+			out = append(out, ch)
+		case bp.Drift != "":
+			ch.Action = plan.ActionNoop
+			ch.Reasons = []string{bp.Drift}
+			out = append(out, ch)
+		}
+	}
+	return out, nil
 }
 
 // markPartial makes every Service an update when the live stack may not

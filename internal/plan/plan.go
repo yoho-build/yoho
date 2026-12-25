@@ -59,10 +59,24 @@ type Deploy struct {
 	Subnet string
 
 	// Registry, when configured (swarm: --with-registry-auth).
-	Registry       *config.Registry
-	Proxy          config.ProxyConfig
-	RetainReleases int
-	Hook           HookFunc
+	Registry *config.Registry
+	Proxy    config.ProxyConfig
+	// ForceProxy allows deploy, apply and rollback to recreate an existing
+	// shared Proxy when its image or configuration differs (brief proxy
+	// downtime for every App on the Server). Always false for scoped deploys.
+	ForceProxy bool
+	// ForceProxyServers, when non-nil (saved plans), restricts ForceProxy
+	// recreation to the exact Servers whose approved plan replaced the Proxy.
+	ForceProxyServers map[string]bool
+	// ForceProxyDowngradeServers, when ForceProxyServers is non-nil, lists the
+	// exact Servers whose approved plan explicitly approved a Proxy downgrade.
+	ForceProxyDowngradeServers map[string]bool
+	// ApprovedProxyImages, when set for a Server (saved plans), binds Proxy
+	// replacement/downgrade to that exact inspected source image under the
+	// Server-wide Proxy lock.
+	ApprovedProxyImages map[string]string
+	RetainReleases      int
+	Hook                HookFunc
 
 	// Refreshed records a rebuild with newer base images and no layer cache.
 	Refreshed bool
@@ -115,6 +129,32 @@ type Deploy struct {
 	// and returns a recovery-authorized GuardedHost, or (nil, false) when
 	// forward writer completion cannot be confirmed.
 	BeginRecovery func(ctx context.Context, server string) (remote.Host, bool)
+}
+
+// ShouldForceProxy reports whether this Deploy permits recreating the shared
+// Proxy on server (and whether a downgrade is also permitted). Saved plans
+// narrow ForceProxy to only the Servers whose approved plan replaced the Proxy
+// and allow downgrade only when the approved plan explicitly planned one.
+func (d *Deploy) ShouldForceProxy(server string) (recreate, allowDowngrade bool) {
+	if !d.ForceProxy {
+		return false, false
+	}
+	if d.ForceProxyServers != nil {
+		if !d.ForceProxyServers[server] {
+			return false, false
+		}
+		return true, d.ForceProxyDowngradeServers[server]
+	}
+	return true, true
+}
+
+// ApprovedProxyImage returns the approved source Proxy image for server when
+// a saved plan bound replacement to an exact inspected image, or "".
+func (d *Deploy) ApprovedProxyImage(server string) string {
+	if d.ApprovedProxyImages == nil {
+		return ""
+	}
+	return d.ApprovedProxyImages[server]
 }
 
 // Scoped is what the Gate adds to a runtime deploy or rollback.

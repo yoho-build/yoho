@@ -128,18 +128,24 @@ func TestRouteDisplayedCatchallAmbiguity(t *testing.T) {
 func TestListFailsClosedLocalShell(t *testing.T) {
 	// Every docker command is a disposable local shim: no real Docker/Server.
 	dir := t.TempDir()
-	shim := "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n'container ls')\n  case \"$PROXY_TEST_MODE\" in missing) exit 0;; daemon) echo 'daemon unavailable' >&2; exit 42;; *) printf 'yoho-proxy\\n';; esac;;\n'exec yoho-proxy')\n  case \"$PROXY_TEST_MODE\" in query) echo 'proxy stopped' >&2; exit 43;; empty) exit 0;; malformed) printf 'invalid\\n';; *) printf '{}\\n';; esac;;\n*) echo 'unexpected docker command' >&2; exit 99;;\nesac\n"
+	shim := "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n'container ls')\n  case \"$PROXY_TEST_MODE\" in missing) exit 0;; stopped) printf 'exited\\n';; paused) printf 'paused\\n';; daemon) echo 'daemon unavailable' >&2; exit 42;; *) printf 'running\\n';; esac;;\n'exec yoho-proxy')\n  case \"$PROXY_TEST_MODE\" in query) echo 'proxy query failed' >&2; exit 43;; empty) exit 0;; malformed) printf 'invalid\\n';; *) printf '{}\\n';; esac;;\n*) echo 'unexpected docker command' >&2; exit 99;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(shim), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for _, mode := range []string{"missing", "running", "daemon", "query", "empty", "malformed"} {
+	for _, mode := range []string{"missing", "running", "stopped", "paused", "daemon", "query", "empty", "malformed"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("PROXY_TEST_MODE", mode)
 			routes, err := List(context.Background(), &remote.Local{})
-			wantErr := mode == "daemon" || mode == "query" || mode == "empty" || mode == "malformed"
+			wantErr := mode == "stopped" || mode == "paused" || mode == "daemon" || mode == "query" || mode == "empty" || mode == "malformed"
 			if (err != nil) != wantErr || len(routes) != 0 {
 				t.Fatalf("routes=%v err=%v", routes, err)
+			}
+			if mode == "stopped" && !errors.Is(err, ErrProxyStopped) {
+				t.Fatalf("stopped mode want ErrProxyStopped, got %v", err)
+			}
+			if mode == "paused" && errors.Is(err, ErrProxyStopped) {
+				t.Fatalf("paused mode must NOT be treated as ErrProxyStopped: %v", err)
 			}
 			if err != nil && strings.Contains(err.Error(), "unexpected docker") {
 				t.Fatal(err)

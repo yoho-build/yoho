@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/yoho-build/yoho/internal/build"
+	"github.com/yoho-build/yoho/internal/composefile"
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/migrate"
@@ -43,6 +45,7 @@ type applyOptions struct {
 	Refresh     bool
 	Scan        bool
 	AutoApprove bool
+	ForceProxy  bool
 	// ShowPlan prints the plan first and skips work when nothing changes
 	// (`yoho apply`). `yoho deploy` leaves it false.
 	ShowPlan bool
@@ -55,6 +58,7 @@ type applyOptions struct {
 func planCmd(g *globals) *cobra.Command {
 	var ver string
 	var detailed bool
+	var forceProxy bool
 	var out string
 	var ttl time.Duration
 	c := &cobra.Command{
@@ -73,8 +77,11 @@ grant.`,
 			if err != nil {
 				return err
 			}
+			if a.scoped && forceProxy {
+				return a.fail(&hintError{"--force requires operator access", "ask the operator to run `yoho proxy upgrade` or `yoho proxy boot`"})
+			}
 			if out != "" {
-				if err := a.savePlan(cmd.Context(), ver, out, ttl); err != nil {
+				if err := a.savePlan(cmd.Context(), ver, out, ttl, forceProxy); err != nil {
 					return planOutputError(err)
 				}
 				if detailed {
@@ -92,7 +99,7 @@ grant.`,
 			if a.scoped {
 				changes, err = a.scopedPlan(cmd.Context(), ver)
 			} else {
-				changes, err = a.plan(cmd.Context(), ver)
+				changes, err = a.plan(cmd.Context(), ver, forceProxy)
 			}
 			if err != nil {
 				return err
@@ -108,6 +115,7 @@ grant.`,
 	c.Flags().DurationVar(&ttl, "ttl", time.Hour, "Saved plan validity")
 	c.Flags().StringVar(&ver, "version", "", "Version to plan for (default: git SHA)")
 	c.Flags().BoolVar(&detailed, "detailed-exitcode", false, "Exit with code 2 when there are changes (0: none, 1: error)")
+	c.Flags().BoolVar(&forceProxy, "force", false, "Plan recreating the shared Proxy when its image or configuration differs")
 	return c
 }
 
@@ -124,6 +132,9 @@ from the configuration.`,
 			if err != nil {
 				return err
 			}
+			if a.scoped && o.ForceProxy {
+				return a.fail(&hintError{"--force requires operator access", "ask the operator to run `yoho proxy upgrade` or `yoho proxy boot`"})
+			}
 			o.ShowPlan = true
 			return a.apply(cmd.Context(), o)
 		},
@@ -132,17 +143,19 @@ from the configuration.`,
 	c.Flags().StringVar(&o.Version, "version", "", "Version to deploy (default: git SHA)")
 	c.Flags().BoolVar(&o.SkipBuild, "skip-build", false, "Use images already built for this version")
 	c.Flags().BoolVar(&o.AutoApprove, "auto-approve", false, "Apply without asking for confirmation")
+	c.Flags().BoolVar(&o.ForceProxy, "force", false, "Recreate the shared Proxy when its image or configuration differs (brief proxy downtime)")
 	addBuildFlags(c, &o)
 	c.MarkFlagsMutuallyExclusive("plan", "version")
 	c.MarkFlagsMutuallyExclusive("plan", "refresh")
 	c.MarkFlagsMutuallyExclusive("plan", "skip-build")
+	c.MarkFlagsMutuallyExclusive("plan", "force")
 	addCutoverFlags(c, &o)
 	addLockWaitFlag(c)
 	return c
 }
 
 // plan connects read-only, prints the plan and returns the changes.
-func (a *app) plan(ctx context.Context, ver string) (changes []plan.Change, err error) {
+func (a *app) plan(ctx context.Context, ver string, forceProxy bool) (changes []plan.Change, err error) {
 	u := a.ui
 	defer func() {
 		if err != nil {
@@ -160,7 +173,7 @@ func (a *app) plan(ctx context.Context, ver string) (changes []plan.Change, err 
 		return nil, err
 	}
 	defer s.close()
-	changes, _, err = a.collectChanges(ctx, s, false)
+	changes, _, err = a.collectChanges(ctx, s, false, forceProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +184,7 @@ func (a *app) plan(ctx context.Context, ver string) (changes []plan.Change, err 
 // collectChanges gathers changes from the runtime, Tunnel and Scheduled
 // Jobs. deployNeeded reports whether the runtime has anything to roll out
 // (always true when the runtime cannot plan).
-func (a *app) collectChanges(ctx context.Context, s *session, refresh bool) (changes []plan.Change, deployNeeded bool, err error) {
+func (a *app) collectChanges(ctx context.Context, s *session, refresh, forceProxy bool) (changes []plan.Change, deployNeeded bool, err error) {
 	// Image references the Version would produce, without building.
 	images := map[string]string{}
 	for _, name := range sortedKeys(s.r.Project.Services) {
@@ -202,6 +215,7 @@ func (a *app) collectChanges(ctx context.Context, s *session, refresh bool) (cha
 		}
 	}
 	d.Refreshed = refresh
+	d.ForceProxy = forceProxy
 	step := a.ui.Step("", "Read state of %s", s.hosts[0].Name)
 	ac, err := a.planAppDirs(ctx, s.hosts)
 	if err != nil {
@@ -235,7 +249,7 @@ func (a *app) collectChanges(ctx context.Context, s *session, refresh bool) (cha
 		step.Fail(err, "")
 		return nil, false, &silentError{err}
 	}
-	tc, err := a.planTunnel(ctx, s.hosts, token)
+	tc, err := a.planTunnelWith(ctx, s.hosts, token, s.r, forceProxy)
 	if err != nil {
 		step.Fail(err, "check that Docker is running on the Server")
 		return nil, false, &silentError{err}
@@ -269,19 +283,28 @@ func (a *app) collectChanges(ctx context.Context, s *session, refresh bool) (cha
 	if w := deploy.GateHardeningWarning(changes); w != "" {
 		a.ui.Warn("%s", w)
 	}
+	for _, w := range deploy.ProxyDriftWarnings(changes) {
+		a.ui.Warn("%s", w)
+	}
 	return changes, deployNeeded, nil
 }
 
 // planTunnel compares the Cloudflare Tunnel connector with config.
 func (a *app) planTunnel(ctx context.Context, hosts []plan.NamedHost, token string) ([]plan.Change, error) {
+	return a.planTunnelWith(ctx, hosts, token, nil, false)
+}
+
+func (a *app) planTunnelWith(ctx context.Context, hosts []plan.NamedHost, token string, r *composefile.Result, forceProxy bool) ([]plan.Change, error) {
 	cfg := a.proxyConfig().Tunnel
 	var roleExt map[string]config.ServiceExt
-	if a.dest.Roles != nil {
-		r, e := a.compose(ctx)
+	if r != nil {
+		roleExt = r.Ext
+	} else if a.dest.Roles != nil {
+		loaded, e := a.compose(ctx)
 		if e != nil {
 			return nil, e
 		}
-		roleExt = r.Ext
+		roleExt = loaded.Ext
 	}
 	owner := proxy.TunnelOwner(a.cfg.App, a.destName)
 	var out []plan.Change
@@ -297,6 +320,14 @@ func (a *app) planTunnel(ctx context.Context, hosts []plan.NamedHost, token stri
 		ch := plan.Change{Kind: "tunnel", Name: proxy.TunnelContainer, Server: h.Name}
 		switch {
 		case cfg == nil && st.OwnedBy(owner):
+			// When switching from Tunnel to direct ingress without --force,
+			// confirm the retained Proxy publishes the configured ports/bind
+			// before planning Tunnel removal.
+			if !forceProxy && composeNeedsProxy(r) && a.serverHasProxy(h.Name, roleExt) {
+				if err := proxy.CheckDirectIngressIfRunning(ctx, h.Host, a.proxyConfig()); err != nil {
+					return nil, err
+				}
+			}
 			ch.Action = plan.ActionDelete
 			ch.Reasons = []string{"no longer in config"}
 		case cfg == nil:
@@ -406,6 +437,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 			return err
 		}
 		o.Version = approved.Version
+		o.ForceProxy = approved.ForceProxy
 	}
 	if err = o.validate(); err != nil {
 		return &validationError{err}
@@ -451,6 +483,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		if e != nil {
 			return e
 		}
+		pd.ForceProxy = o.ForceProxy
 		if e = (deploy.Roles{}).Preflight(ctx, pd); e != nil {
 			return e
 		}
@@ -458,7 +491,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 	deployNeeded := true
 	if o.ShowPlan && approved == nil {
 		var changes []plan.Change
-		if changes, deployNeeded, err = a.collectChanges(ctx, s, o.Refresh); err != nil {
+		if changes, deployNeeded, err = a.collectChanges(ctx, s, o.Refresh, o.ForceProxy); err != nil {
 			return err
 		}
 		u.Plan(changes)
@@ -505,6 +538,9 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 			}
 		}
 	}()
+	var approvedProxyServers map[string]bool
+	var approvedProxyDowngradeServers map[string]bool
+	var approvedProxyImages map[string]string
 	if approved != nil {
 		// Reload local inputs and resolve secrets again while holding the lock.
 		if err = a.reloadPlanConfig(); err != nil {
@@ -520,7 +556,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 			return ferr
 		}
 		s.replaceStore(store)
-		changes, needed, ferr := a.collectChanges(ctx, s, false)
+		changes, needed, ferr := a.collectChanges(ctx, s, false, o.ForceProxy)
 		if ferr != nil {
 			return ferr
 		}
@@ -528,9 +564,33 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		if ferr != nil {
 			return ferr
 		}
+		current.ForceProxy = o.ForceProxy
 		noop, verifyErr := a.verifyApproval(approved, current, changes)
 		if verifyErr != nil {
 			return verifyErr
+		}
+		// Restrict saved-plan Proxy recreation to only the exact Servers whose
+		// verified plan approved a Proxy replacement, permit downgrade only on
+		// Servers whose approved plan planned a downgrade AND recorded the
+		// exact approved source image in approved.ProxyImages.
+		approvedProxyServers = map[string]bool{}
+		approvedProxyDowngradeServers = map[string]bool{}
+		approvedProxyImages = map[string]string{}
+		for _, ch := range changes {
+			if ch.Kind == "proxy" && ch.Action == plan.ActionReplace {
+				approvedProxyServers[ch.Server] = true
+				if img := approved.ProxyImages[ch.Server]; img != "" {
+					approvedProxyImages[ch.Server] = img
+				}
+				for _, reason := range ch.Reasons {
+					if strings.Contains(reason, "downgrade ") {
+						if approved.ProxyImages[ch.Server] == "" {
+							return stalePlan("approved plan lacks source proxy image for downgrade on %s", ch.Server)
+						}
+						approvedProxyDowngradeServers[ch.Server] = true
+					}
+				}
+			}
 		}
 		deployNeeded = needed
 		if noop {
@@ -550,6 +610,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		if e != nil {
 			return e
 		}
+		pd.ForceProxy = o.ForceProxy
 		if e = (deploy.Roles{}).Preflight(ctx, pd); e != nil {
 			return e
 		}
@@ -576,7 +637,6 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 	if err != nil {
 		return err
 	}
-	urls := a.urls(s.r, s.hosts)
 	version := ver
 	var images map[string]string
 	// Build and Ship move the Version's image tags before the runtime has
@@ -608,13 +668,36 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		return nil
 	}
 
+	var (
+		swarmPrev       *release.Release
+		swarmPrevLoaded bool
+	)
 	prepareServerShip := func(ctx context.Context) error {
 		if err := pinOnce(ctx); err != nil {
 			return err
 		}
 		if deployNeeded && !o.SkipBuild {
+			// On Swarm, release.json lives only on the manager (s.hosts[0]), so
+			// read it once from the manager to hold and restore tags on workers too.
+			if a.dest.Runtime == "swarm" && len(s.hosts) > 1 {
+				prev, rerr := deploy.ReadRelease(ctx, s.hosts[0].Host, release.Dir(a.cfg.App, a.destName, ver)+"/release.json")
+				if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					return fmt.Errorf("hold images for Release %s on %s: %w", ver, s.hosts[0].Name, rerr)
+				}
+				swarmPrev = prev
+				swarmPrevLoaded = true
+			}
 			for _, h := range s.hosts {
-				drop, uncertain, herr := deploy.HoldVersionImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver, lock.Token)
+				var (
+					drop      func(remote.Host)
+					uncertain bool
+					herr      error
+				)
+				if swarmPrevLoaded {
+					drop, uncertain, herr = deploy.HoldReleaseImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver, lock.Token, swarmPrev)
+				} else {
+					drop, uncertain, herr = deploy.HoldVersionImages(ctx, h.Host, os.Stdout, h.Name, a.cfg.App, a.destName, ver, lock.Token)
+				}
 				if drop != nil {
 					hostDrops[h.Name] = drop
 				}
@@ -683,7 +766,13 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 							allRestored = false
 							continue
 						}
-						if deploy.RestoreVersionImages(ctx, recHost, os.Stdout, h.Name, a.cfg.App, a.destName, ver) {
+						var restored bool
+						if swarmPrevLoaded {
+							restored = deploy.RestoreReleaseImages(ctx, recHost, os.Stdout, h.Name, a.cfg.App, a.destName, ver, swarmPrev)
+						} else {
+							restored = deploy.RestoreVersionImages(ctx, recHost, os.Stdout, h.Name, a.cfg.App, a.destName, ver)
+						}
+						if restored {
 							if drop := hostDrops[h.Name]; drop != nil {
 								drop(recHost)
 							}
@@ -717,6 +806,23 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		}
 	}
 
+	// When running `yoho deploy` (which skips planning), verify direct-ingress
+	// readiness before building/shipping if removing an owned Cloudflare Tunnel
+	// without --force so a mismatched retained Proxy fails before rollout.
+	if !o.ShowPlan && approved == nil && !o.ForceProxy && a.proxyConfig().Tunnel == nil && composeNeedsProxy(s.r) {
+		owner := proxy.TunnelOwner(a.cfg.App, a.destName)
+		for _, h := range s.hosts {
+			if !a.serverHasProxy(h.Name, s.r.Ext) {
+				continue
+			}
+			st, terr := proxy.TunnelStatusOf(ctx, h.Host)
+			if terr == nil && st.OwnedBy(owner) {
+				if derr := proxy.CheckDirectIngressIfRunning(ctx, h.Host, a.proxyConfig()); derr != nil {
+					return derr
+				}
+			}
+		}
+	}
 	if rolloutNeeded {
 		if images, err = a.buildAndShip(ctx, s, o, lock, prepareServerShip); err != nil {
 			return err
@@ -729,6 +835,100 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 		if co.action == migrate.Skip {
 			co = nil
 		} else {
+			// Verify shared Proxy compatibility and route availability across
+			// all Destination Servers before stopping the old stack in
+			// co.prepare or resuming an ingress switch in co.finish (even when
+			// co.deployed(ver) skipped rollout). Skip when only the post-cutover
+			// Hook remains pending (ADR 0012).
+			if (rolloutNeeded || !co.j.PostCutoverPending) && composeNeedsProxy(s.r) {
+				expectedRoutes, rerr := proxy.ProjectRoutes(a.cfg.App, a.destName, s.r.Project, s.r.Ext, a.dest.Runtime)
+				if rerr != nil {
+					return rerr
+				}
+				for _, h := range s.hosts {
+					recreate := o.ForceProxy
+					allowDown := o.ForceProxy
+					expectedImg := ""
+					if approved != nil {
+						recreate = approvedProxyServers[h.Name]
+						allowDown = recreate && approvedProxyDowngradeServers[h.Name]
+						expectedImg = approvedProxyImages[h.Name]
+					}
+					bp, perr := proxy.PlanBoot(ctx, h.Host, a.proxyConfig(), proxy.BootOptions{
+						SkipNetwork:    a.dest.Runtime == "swarm",
+						Recreate:       recreate,
+						AllowDowngrade: allowDown,
+						ExpectedImage:  expectedImg,
+					})
+					if perr != nil {
+						return perr
+					}
+					if !recreate && a.proxyConfig().Tunnel == nil {
+						if derr := proxy.CheckDirectIngressIfRunning(ctx, h.Host, a.proxyConfig()); derr != nil {
+							return derr
+						}
+					}
+					if !rolloutNeeded && (bp.Create || bp.Need) {
+						return fmt.Errorf("%s on %s is not ready (%s); cannot switch migration ingress without a rollout (run `yoho proxy boot` or redeploy)", proxy.ContainerName, h.Name, bp.Reason)
+					}
+					routes, lerr := proxy.List(ctx, h.Host)
+					if errors.Is(lerr, proxy.ErrProxyStopped) {
+						return fmt.Errorf("%s is stopped on %s (routes cannot be verified before migration cutover); run `yoho proxy boot` first", proxy.ContainerName, h.Name)
+					} else if lerr != nil {
+						return fmt.Errorf("verify Proxy routes on %s before migration cutover: %w", h.Name, lerr)
+					}
+					if rolloutNeeded && len(expectedRoutes) > 0 {
+						byName := map[string]proxy.Route{}
+						for _, rt := range routes {
+							byName[rt.Service] = rt
+						}
+						keep := map[string]bool{}
+						for _, want := range expectedRoutes {
+							keep[want.Service] = true
+							if rt, ok := byName[want.Service]; ok {
+								if oerr := deploy.CheckRouteOwnership(ctx, h.Host, rt, a.cfg.App, a.destName); oerr != nil {
+									return oerr
+								}
+							}
+						}
+						if cerr := proxy.CheckRouteConflicts(expectedRoutes, routes); cerr != nil {
+							return cerr
+						}
+						gone := map[string]bool{}
+						for _, rt := range deploy.StaleRoutes(routes, a.cfg.App, a.destName, keep) {
+							gone[rt.Service] = true
+						}
+						if terr := proxy.CheckInheritedTLS(expectedRoutes, routes, gone); terr != nil {
+							return fmt.Errorf("Server %s: %w", h.Name, terr)
+						}
+					}
+					if !rolloutNeeded && len(expectedRoutes) > 0 {
+						live := map[string]proxy.Route{}
+						for _, rt := range routes {
+							live[rt.Service] = rt
+						}
+						for _, want := range expectedRoutes {
+							rt, ok := live[want.Service]
+							if !ok || rt.State != "running" {
+								state := "missing"
+								if ok {
+									state = "state " + rt.State
+								}
+								return fmt.Errorf("%s on %s route %s is not running (%s); cannot switch migration ingress without redeploying", proxy.ContainerName, h.Name, want.Service, state)
+							}
+							if oerr := deploy.CheckRouteOwnership(ctx, h.Host, rt, a.cfg.App, a.destName); oerr != nil {
+								return oerr
+							}
+							if terr := deploy.CheckRouteTargetsAlive(ctx, h.Host, rt, a.dest.Runtime); terr != nil {
+								return terr
+							}
+							if !routeMatchesDesired(rt, want) {
+								return fmt.Errorf("%s on %s route %s bindings do not match the desired hosts/paths/TLS; redeploy before switching migration ingress", proxy.ContainerName, h.Name, want.Service)
+							}
+						}
+					}
+				}
+			}
 			if err = beginOperation(ctx); err != nil {
 				return err
 			}
@@ -748,6 +948,14 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 			return co.failed(ctx, derr)
 		}
 		d.Refreshed = o.Refresh
+		if approved != nil {
+			d.ForceProxy = len(approvedProxyServers) > 0
+			d.ForceProxyServers = approvedProxyServers
+			d.ForceProxyDowngradeServers = approvedProxyDowngradeServers
+			d.ApprovedProxyImages = approvedProxyImages
+		} else {
+			d.ForceProxy = o.ForceProxy
+		}
 		if co != nil {
 			d.Cutover = co.j.ID
 		}
@@ -785,6 +993,7 @@ func (a *app) apply(ctx context.Context, o applyOptions) (err error) {
 	if err = beginOperation(ctx); err != nil {
 		return err
 	}
+	urls := a.urlsWithContext(ctx, s.r, s.hosts)
 	if co == nil || !co.j.TunnelReconciled {
 		tunnelURLs, terr := a.reconcileTunnel(ctx, s)
 		if terr != nil {
@@ -929,4 +1138,36 @@ func (a *app) verifyApproval(approved, current *savedPlan, changes []plan.Change
 		a.ui.Finished(nil, "No changes; saved plan verified")
 	}
 	return noop, nil
+}
+
+// routeMatchesDesired reports whether a live kamal-proxy route matches want's
+// literal hosts, path prefixes, and TLS setting (handling only kamal-proxy's
+// catch-all display of "*" vs DesiredRoute's "").
+func routeMatchesDesired(live, want proxy.Route) bool {
+	if live.TLS != want.TLS {
+		return false
+	}
+	normHosts := func(hs []string) []string {
+		if len(hs) == 0 || (len(hs) == 1 && hs[0] == "") {
+			return []string{"*"}
+		}
+		out := slices.Clone(hs)
+		slices.Sort(out)
+		return out
+	}
+	if !slices.Equal(normHosts(live.Hosts), normHosts(want.Hosts)) {
+		return false
+	}
+	normPaths := func(ps []string) []string {
+		if len(ps) == 0 {
+			return []string{"/"}
+		}
+		out := make([]string, len(ps))
+		for i, p := range ps {
+			out[i] = "/" + strings.Trim(p, "/")
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(normPaths(live.PathPrefixes), normPaths(want.PathPrefixes))
 }

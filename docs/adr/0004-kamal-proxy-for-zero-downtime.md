@@ -4,7 +4,7 @@ Every zero-downtime Service sits behind one shared kamal-proxy per Server, inclu
 
 ## Upgrading kamal-proxy
 
-Added later, no change to the decision: the Proxy image is pinned and part of the Proxy configuration fingerprint. `yoho plan`/`deploy` report and apply `upgrade vX -> vY`, and `yoho proxy upgrade` recreates `yoho-proxy` explicitly (pull first, routes kept in the state volume, routes verified afterwards). kamal-proxy cannot hand over between versions, so the upgrade interrupts traffic for about a second; see `docs/site/zero-downtime.md`.
+Added later, updated by [ADR 0024](0024-no-implicit-proxy-recreate.md): the Proxy image is pinned and part of the Proxy configuration fingerprint. `yoho deploy`, `yoho apply`, and `yoho rollback` keep an existing `yoho-proxy` as-is on version or configuration drift (warning instead of recreating) unless `--force` is passed. `yoho proxy upgrade` recreates `yoho-proxy` explicitly (pull first, refuses downgrade unless `--allow-downgrade`, routes kept in the state volume, routes verified afterwards), and `yoho proxy boot` reconfigures it (refusing downgrade unless `--force`). kamal-proxy cannot hand over between versions, so recreating interrupts traffic for about a second; see `docs/site/zero-downtime.md`.
 
 ## Considered Options
 

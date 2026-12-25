@@ -34,7 +34,7 @@ returns to the page you opened them from.
 
 ## Traffic
 
-With `proxy.metrics: true` in the Yoho file (then `yoho proxy boot` or a deploy, see [Proxy metrics](zero-downtime.md#proxy-metrics)), `yoho tui` shows a TRAFFIC line per proxied Service and `yoho ui` a Traffic card:
+With `proxy.metrics: true` in the Yoho file (then `yoho proxy boot`, or `yoho deploy --force`; see [Proxy metrics](zero-downtime.md#proxy-metrics)), `yoho tui` shows a TRAFFIC line per proxied Service and `yoho ui` a Traffic card:
 
 - requests per minute and the share of 5xx responses since the previous refresh;
 - p50 and p95 latency over that interval, estimated from kamal-proxy's latency histogram (bucket bounds 5 ms, 10 ms, 25 ms, … 10 s, so values are interpolated within a bucket);

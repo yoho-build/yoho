@@ -145,6 +145,51 @@ func CheckRouteOwnership(ctx context.Context, h remote.Host, rt proxy.Route, app
 	return nil
 }
 
+// CheckRouteTargetsAlive verifies that at least one backend target listed on
+// rt is currently running (and not unhealthy) on Server h before switching
+// external ingress without redeploying (e.g. Migration Cutover resume).
+func CheckRouteTargetsAlive(ctx context.Context, h remote.Host, rt proxy.Route, runtime string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var names []string
+	for _, target := range strings.Split(rt.Target, ",") {
+		target = strings.TrimSpace(target)
+		name, _, err := net.SplitHostPort(target)
+		if err != nil {
+			name, _, _ = strings.Cut(target, ":")
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("%s on %s route %s has no backend targets; redeploy before switching migration ingress", proxy.ContainerName, h.Name(), rt.Service)
+	}
+	var script string
+	if runtime == "swarm" {
+		script = "set -eu\nfor want in " + remote.QuoteArgs(names...) + "; do\n" +
+			"  states=$(docker service ps --filter desired-state=running --format '{{.CurrentState}}' \"$want\" 2>/dev/null || true)\n" +
+			"  case \"$states\" in *Running*) printf 'ALIVE\\n'; exit 0 ;; esac\n" +
+			"done"
+	} else {
+		script = "set -eu\nknown=$(docker ps --format '{{.ID}}|{{.Names}}')\nfor want in " + remote.QuoteArgs(names...) + "; do\n" +
+			"  for entry in $known; do\n    id=${entry%%|*}\n    name=${entry#*|}\n" +
+			"    if [ \"$want\" = \"$id\" ] || [ \"$want\" = \"$name\" ]; then\n" +
+			"      st=$(docker inspect -f '{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' \"$id\")\n" +
+			"      case \"$st\" in true\\||true\\|healthy) printf 'ALIVE\\n'; exit 0 ;; esac\n" +
+			"    fi\n  done\ndone"
+	}
+	out, err := h.Output(ctx, remote.Cmd{Script: script, ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("verify live targets of Proxy route %s on Server %s: %w", rt.Service, h.Name(), err)
+	}
+	if strings.TrimSpace(out) != "ALIVE" {
+		return fmt.Errorf("%s on %s route %s has no running healthy backend target (%s); redeploy before switching migration ingress", proxy.ContainerName, h.Name(), rt.Service, rt.Target)
+	}
+	return nil
+}
+
 // routeOwner returns the owner of a route's target containers and whether
 // it is another App Destination. Targets that no longer exist say nothing.
 func routeOwner(ctx context.Context, h remote.Host, rt proxy.Route, app, dest string) (owner, bool) {

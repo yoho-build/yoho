@@ -75,6 +75,7 @@ func Validate(c *Config) []error {
 		}
 	}
 	validateTunnel("proxy.tunnel", c.Proxy.Tunnel)
+	errs = append(errs, validateProxyConfig("proxy", c.Proxy, "")...)
 	for _, n := range sortedKeys(c.Destinations) {
 		d := c.Destinations[n]
 		errs = append(errs, validateRoles(c, n, d)...)
@@ -154,6 +155,7 @@ func Validate(c *Config) []error {
 		}
 		if d.Proxy != nil {
 			validateTunnel("destinations."+n+".proxy.tunnel", d.Proxy.Tunnel)
+			errs = append(errs, validateProxyConfig("destinations."+n+".proxy", *d.Proxy, c.Proxy.Image)...)
 		}
 		if d.SSH != nil {
 			if d.SSH.Via != "cloudflare" {
@@ -347,6 +349,96 @@ func (e *NoDestinationsError) Error() string {
 	return fmt.Sprintf("no Destinations defined: add destinations.production.servers: [%s] to %s", names, file)
 }
 
+// ParseProxyTimeout parses a ProxyConfig client timeout duration (Go duration
+// >= 0, e.g. "120s" or "0" to disable). Returns the canonical Go duration
+// string (e.g. "2m0s", "0s") or an error.
+func ParseProxyTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("must be a non-negative Go duration (e.g. 60s, 2m, or 0 to disable)")
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("must be a non-negative Go duration (e.g. 60s, 2m, or 0 to disable)")
+	}
+	return d, nil
+}
+
+var proxyTagSemverRE = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$`)
+
+// proxyImageTagVersion extracts a semver (major, minor, patch, pre) from an
+// image reference's tag, or ok=false if untagged, digest-only, or non-semver.
+func proxyImageTagVersion(image string) (major, minor, patch int, pre string, ok bool) {
+	if i := strings.Index(image, "@"); i >= 0 {
+		image = image[:i]
+	}
+	slash := strings.LastIndex(image, "/")
+	colon := strings.LastIndex(image, ":")
+	if colon <= slash {
+		return 0, 0, 0, "", false
+	}
+	m := proxyTagSemverRE.FindStringSubmatch(image[colon+1:])
+	if m == nil {
+		return 0, 0, 0, "", false
+	}
+	var vals [3]int
+	for i := 0; i < 3; i++ {
+		if m[i+1] != "" {
+			for _, ch := range m[i+1] {
+				vals[i] = vals[i]*10 + int(ch-'0')
+			}
+		}
+	}
+	return vals[0], vals[1], vals[2], m[4], true
+}
+
+func proxyImageSupportsClientTimeouts(image string) bool {
+	if image == "" {
+		return true
+	}
+	maj, min, pat, pre, ok := proxyImageTagVersion(image)
+	if !ok {
+		return true
+	}
+	if maj != 0 {
+		return maj > 0
+	}
+	if min != 10 {
+		return min > 10
+	}
+	if pat != 2 {
+		return pat > 2
+	}
+	return pre == ""
+}
+
+func validateProxyConfig(prefix string, p ProxyConfig, fallbackImage string) []error {
+	var errs []error
+	hasTimeout := false
+	checkTimeout := func(name string, v *string) {
+		if v == nil {
+			return
+		}
+		hasTimeout = true
+		if _, err := ParseProxyTimeout(*v); err != nil {
+			errs = append(errs, fmt.Errorf("%s.%s: %w", prefix, name, err))
+		}
+	}
+	checkTimeout("read_header_timeout", p.ReadHeaderTimeout)
+	checkTimeout("idle_timeout", p.IdleTimeout)
+	checkTimeout("request_body_timeout", p.RequestBodyTimeout)
+	if hasTimeout {
+		img := p.Image
+		if img == "" {
+			img = fallbackImage
+		}
+		if !proxyImageSupportsClientTimeouts(img) {
+			errs = append(errs, fmt.Errorf("%s: read_header_timeout/idle_timeout/request_body_timeout require kamal-proxy v0.10.2 or later (configured image %q)", prefix, img))
+		}
+	}
+	return errs
+}
+
 // ValidateHealthCheck checks optional Proxy HTTP probe settings. Pointer fields
 // distinguish omission from explicit zero/empty values, which are invalid.
 func (p ServiceProxy) ValidateHealthCheck() error {
@@ -393,7 +485,7 @@ func (p ServiceProxy) ValidateTraffic() error {
 }
 
 // Validate checks Proxy HTTP probes, path prefixes, and custom-domain / TLS
-// routing against pinned kamal-proxy v0.10.4: --tls-on-demand-url requires
+// routing against pinned kamal-proxy v0.10.5: --tls-on-demand-url requires
 // --tls, forbids --host, and accepts a path or an absolute http(s) URL; --tls
 // requires serving the root path /.
 func (p ServiceProxy) Validate() error {
@@ -416,7 +508,7 @@ func (p ServiceProxy) StripPathPrefixEnabled() bool {
 }
 
 // NormalizedPathPrefixes returns the normalized path prefixes routed to this
-// Service, mirroring kamal-proxy v0.10.4 NormalizePathPrefixes.
+// Service, mirroring kamal-proxy v0.10.5 NormalizePathPrefixes.
 func (p ServiceProxy) NormalizedPathPrefixes() []string {
 	if len(p.PathPrefixes) == 0 {
 		return []string{"/"}
@@ -519,7 +611,7 @@ func (p ServiceProxy) ValidateRouting() error {
 	return nil
 }
 
-// validateTLSOnDemandAllow mirrors kamal-proxy v0.10.4 parseTLSOnDemandURL
+// validateTLSOnDemandAllow mirrors kamal-proxy v0.10.5 parseTLSOnDemandURL
 // (internal/server/tls_on_demand.go): a path or an absolute http(s) URL.
 func validateTLSOnDemandAllow(allow string) error {
 	if strings.HasPrefix(allow, "//") {

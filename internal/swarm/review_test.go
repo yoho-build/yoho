@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -12,15 +13,30 @@ import (
 
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/release"
 )
 
 const simStack = "yoho-shop-production"
 
+var proxyLabelRE = regexp.MustCompile(`yoho\.proxy\.config=([0-9a-f]+)`)
+
+func matchingProxyState(cfg config.ProxyConfig) string {
+	h := newFake(newSim())
+	_ = proxy.BootWith(context.Background(), h, cfg, nil, proxy.BootOptions{SkipNetwork: true})
+	m := proxyLabelRE.FindStringSubmatch(h.all())
+	if len(m) != 2 {
+		return ""
+	}
+	return m[1] + "|true|" + proxy.Image(cfg)
+}
+
 // liveAll makes every service of testCompose run in the simulated Swarm.
 func liveAll(sim *swarmSim) {
+	st := matchingProxyState(config.ProxyConfig{})
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
+	sim.proxyState = st
 	for n, r := range map[string]string{"web": "1/1", "worker": "2/2", "db": "1/1", "cloudflared": "1/1"} {
 		sim.services[simStack+"_"+n] = svcStatus{Replicas: r}
 	}

@@ -256,6 +256,62 @@ func TestRouteOwnershipDiscoveryLocalShell(t *testing.T) {
 	}
 }
 
+func TestCheckRouteTargetsAliveLocalShell(t *testing.T) {
+	dir := t.TempDir()
+	shim := `#!/bin/sh
+set -eu
+case "$1" in
+ps)
+  case "$TARGET_ALIVE_TEST" in
+    stopped) exit 0 ;;
+    *) printf 'id123|web-1\n' ;;
+  esac ;;
+inspect)
+  case "$TARGET_ALIVE_TEST" in
+    healthy) printf 'true|healthy\n' ;;
+    unhealthy) printf 'true|unhealthy\n' ;;
+    nohealth) printf 'true|\n' ;;
+    exited) printf 'false|\n' ;;
+    *) exit 1 ;;
+  esac ;;
+service)
+  case "$TARGET_ALIVE_TEST" in
+    swarm_running) printf 'Running 5 seconds ago\n' ;;
+    swarm_failed) printf 'Failed 5 seconds ago\n' ;;
+    *) exit 0 ;;
+  esac ;;
+*) exit 99 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		mode    string
+		runtime string
+		target  string
+		wantErr bool
+	}{
+		{"healthy", "compose", "web-1:3000", false},
+		{"nohealth", "compose", "web-1:3000", false},
+		{"stopped", "compose", "web-1:3000", true},
+		{"unhealthy", "compose", "web-1:3000", true},
+		{"exited", "compose", "web-1:3000", true},
+		{"healthy", "compose", "", true},
+		{"swarm_running", "swarm", "yoho-shop-prod_web:3000", false},
+		{"swarm_failed", "swarm", "yoho-shop-prod_web:3000", true},
+	} {
+		t.Run(tc.mode+"_"+tc.target, func(t *testing.T) {
+			t.Setenv("TARGET_ALIVE_TEST", tc.mode)
+			err := CheckRouteTargetsAlive(context.Background(), &remote.Local{}, proxy.Route{Service: "shop-production-web", Target: tc.target}, tc.runtime)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("mode=%s err=%v wantErr=%v", tc.mode, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestComposeDesiredDuplicateCompilation(t *testing.T) {
 	withRoot(t)
 	d := testDeploy(t, &dockerHost{local: &remote.Local{}}, nil)

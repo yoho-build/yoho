@@ -383,7 +383,7 @@ func (a *app) dbPromote(ctx context.Context, conn string, o promoteOptions) (err
 	if st.Promoted {
 		promote.Action, promote.Reasons = plan.ActionNoop, []string{"already primary"}
 	}
-	rest, _, err := a.collectChanges(ctx, s, false)
+	rest, _, err := a.collectChanges(ctx, s, false, false)
 	if err != nil {
 		return err
 	}

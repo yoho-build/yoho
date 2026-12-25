@@ -23,14 +23,15 @@ import (
 
 // swarmSim answers the docker commands of the runtime like a one-node Swarm.
 type swarmSim struct {
-	mu        sync.Mutex
-	services  map[string]svcStatus // stack service name -> status
-	updates   int
-	jobState  string
-	failMain  bool // main stack update rolls back
-	failOnce  bool // only the next main stack update rolls back
-	notSwarm  bool
-	secretsLs string
+	mu         sync.Mutex
+	services   map[string]svcStatus // stack service name -> status
+	updates    int
+	jobState   string
+	failMain   bool // main stack update rolls back
+	failOnce   bool // only the next main stack update rolls back
+	notSwarm   bool
+	secretsLs  string
+	proxyState string
 }
 
 func newSim() *swarmSim {
@@ -44,6 +45,8 @@ func (s *swarmSim) respond(script string) (string, error) {
 	switch {
 	case strings.Contains(script, "{{.LoggingDriver}}"):
 		return "json-file", nil
+	case strings.Contains(script, "yoho.proxy.config") && strings.Contains(script, "docker container inspect"):
+		return s.proxyState, nil
 	case strings.Contains(script, "{{.Swarm.ControlAvailable}}"):
 		if s.notSwarm {
 			return "inactive|false|node-1", nil
@@ -568,12 +571,25 @@ func TestWorkerNeverCreatesLocalNetwork(t *testing.T) {
 func TestStaleBridgeRemoval(t *testing.T) {
 	var out bytes.Buffer
 	r := &runner{out: &out}
+
+	// Without --force: an attached yoho-proxy is refused instead of removed.
+	attached := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) {
+		return "bridge|local", &remote.ExitError{Code: 4}
+	}}
+	if err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: attached}, false, false, ""); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("without force want --force refusal, got %v", err)
+	}
+	if strings.Contains(attached.all(), "docker rm -f yoho-proxy") {
+		t.Fatalf("non-force script must not remove yoho-proxy:\n%s", attached.all())
+	}
+
+	// With --force: removes attached yoho-proxy and stale bridge under the Proxy lock.
 	edge := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) { return "bridge|local\n", nil }}
-	if err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: edge}); err != nil {
+	if err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: edge}, true, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	all := edge.all()
-	for _, want := range []string{"docker rm -f yoho-proxy", "docker network rm yoho"} {
+	for _, want := range []string{"proxy.flock", "docker rm -f yoho-proxy", "docker network rm yoho"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("script missing %q:\n%s", want, all)
 		}
@@ -586,7 +602,7 @@ func TestStaleBridgeRemoval(t *testing.T) {
 	busy := &fakeHost{name: "edge", local: &remote.Local{}, respond: func(string) (string, error) {
 		return "bridge|local: web-1", &remote.ExitError{Code: 3}
 	}}
-	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: busy})
+	err := r.removeStaleBridge(context.Background(), plan.NamedHost{Name: "edge", Host: busy}, true, true, "")
 	if err == nil || !strings.Contains(err.Error(), "needs downtime") || !strings.Contains(err.Error(), "web-1") {
 		t.Errorf("err = %v", err)
 	}
@@ -755,5 +771,47 @@ func TestProxyPathPrefixesSavedRollback(t *testing.T) {
 	}
 	if strings.Contains(h.all(), "'/v2'") {
 		t.Fatalf("rollback used v2 path prefix: %s", h.all())
+	}
+}
+
+func TestSwarmDeployCallsOnCommittedForAllServers(t *testing.T) {
+	withRoot(t)
+	fastPolling(t)
+	sim := newSim()
+	mgr := newFake(sim)
+	wrk := newFake(sim)
+	d := testDeploy(t, mgr, nil)
+	d.Servers = []plan.NamedHost{{Name: "mgr", Host: mgr}, {Name: "wrk", Host: wrk}}
+	committed := map[string]bool{}
+	d.OnCommitted = func(server string) { committed[server] = true }
+	if _, err := (Runtime{}).Deploy(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	if !committed["mgr"] || !committed["wrk"] {
+		t.Fatalf("OnCommitted not called for all Servers: %+v", committed)
+	}
+}
+
+func TestCheckStaleBridgeRejectsEmptyLocalBridge(t *testing.T) {
+	dir := t.TempDir()
+	shim := `#!/bin/sh
+set -eu
+case "$1 $2 $3 $4" in
+  "network inspect -f {{.Driver}}|{{.Scope}}") printf 'bridge|local\n' ;;
+  "network inspect -f {{range .Containers}}{{.Name}} {{end}}") printf '\n' ;;
+  "container inspect"*) exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s := plan.NamedHost{Name: "wrk", Host: &remote.Local{}}
+	if err := CheckStaleBridge(context.Background(), s, false); err == nil || !strings.Contains(err.Error(), "empty node-local docker network") {
+		t.Fatalf("CheckStaleBridge must reject empty local bridge, got %v", err)
+	}
+	if recreate, _, err := inspectStaleBridge(context.Background(), s, false); err != nil || recreate {
+		t.Fatalf("inspectStaleBridge (deploy/plan) should still allow empty local bridge, got recreate=%v err=%v", recreate, err)
 	}
 }

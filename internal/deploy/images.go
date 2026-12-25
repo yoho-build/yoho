@@ -48,6 +48,18 @@ func RestoreVersionImages(ctx context.Context, h remote.Host, out io.Writer, ser
 	if prev == nil || prev.Status != "deployed" || len(prev.ImageIDs) == 0 {
 		return true
 	}
+	return RestoreReleaseImages(ctx, h, out, server, app, dest, version, prev)
+}
+
+// RestoreReleaseImages re-points Yoho-built image tags on h using an already
+// read Release record (for Swarm workers, where release.json lives only on the
+// manager).
+func RestoreReleaseImages(ctx context.Context, h remote.Host, out io.Writer, server, app, dest, version string, prev *release.Release) bool {
+	if prev == nil || prev.Status != "deployed" || len(prev.ImageIDs) == 0 {
+		return true
+	}
+	ctx = context.WithoutCancel(ctx)
+	r := &runner{h: h, out: out, server: server, app: app, dest: dest}
 	if err := r.pinImages(ctx, prev.Images, prev.ImageIDs, prev.Built, version); err != nil {
 		r.logf("warning: could not restore the image tags of Release %s after the failed deploy: %v", version, err)
 		return false

@@ -84,6 +84,10 @@ func (p stackPlan) needsProxy() bool {
 	return slices.ContainsFunc(p.Services, func(sp servicePlan) bool { return sp.Proxy != nil || sp.ProxyNetwork })
 }
 
+func (p stackPlan) hasProxied() bool {
+	return slices.ContainsFunc(p.Services, func(sp servicePlan) bool { return sp.Proxy != nil })
+}
+
 // Secret names become env var names (<NAME>_FILE) and secret targets.
 var secretNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 

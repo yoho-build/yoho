@@ -309,18 +309,37 @@ func (c Compose) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error
 		return nil, err
 	}
 
-	// Proxy container.
+	// Proxy container. Only Apps with declared Proxy routes (current or
+	// desired) require live route inspection; an App that only joins the `yoho`
+	// network can still plan and start a stopped Proxy in place (ADR 0024).
+	var liveRoutes []proxy.Route
+	var haveLiveRoutes bool
+	if anyProxyDeclared(plans, cur) {
+		rs, rerr := proxy.List(ctx, h)
+		if rerr != nil {
+			return nil, fmt.Errorf("verify Proxy routes on Server %s: %w", h.Name(), rerr)
+		}
+		liveRoutes, haveLiveRoutes = rs, true
+	}
 	if needsProxy(plans) {
-		need, why, err := proxy.NeedsBoot(ctx, h, d.Proxy)
+		recreate, allowDown := d.ShouldForceProxy(srv.Name)
+		bp, err := proxy.PlanBoot(ctx, h, d.Proxy, proxy.BootOptions{
+			Recreate:       recreate,
+			AllowDowngrade: allowDown,
+			ExpectedImage:  d.ApprovedProxyImage(srv.Name),
+		})
 		if err != nil {
 			return nil, err
 		}
-		if need {
-			act := plan.ActionUpdate
-			if strings.Contains(why, "missing") {
-				act = plan.ActionCreate
-			}
-			add("proxy", proxy.ContainerName, act, false, why)
+		switch {
+		case bp.Create:
+			add("proxy", proxy.ContainerName, plan.ActionCreate, false, bp.Reason)
+		case bp.Recreate:
+			add("proxy", proxy.ContainerName, plan.ActionReplace, true, bp.Reason)
+		case bp.Need:
+			add("proxy", proxy.ContainerName, plan.ActionUpdate, false, bp.Reason)
+		case bp.Drift != "":
+			add("proxy", proxy.ContainerName, plan.ActionNoop, false, bp.Drift)
 		}
 	}
 
@@ -508,7 +527,10 @@ func (c Compose) Diff(ctx context.Context, d *plan.Deploy) ([]plan.Change, error
 	}
 
 	// Routes.
-	routes, _ := proxy.List(ctx, h) // missing Proxy: no routes
+	routes := liveRoutes
+	if !haveLiveRoutes {
+		routes, _ = proxy.List(ctx, h) // missing Proxy: no routes
+	}
 	have := map[string]proxy.Route{}
 	for _, r := range routes {
 		have[r.Service] = r
@@ -685,4 +707,38 @@ func currentTLSStaging(cur *currentState, name string) bool {
 		return p.TLSStaging
 	}
 	return false
+}
+
+func anyProxyDeclared(plans []servicePlan, cur *currentState) bool {
+	for _, sp := range plans {
+		if sp.Proxy != nil {
+			return true
+		}
+	}
+	if cur != nil {
+		for _, sp := range cur.plans {
+			if sp.Proxy != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ProxyDriftWarnings returns warning lines for shared Proxy containers that
+// were kept as-is during planning (ActionNoop with reasons) because their
+// image or configuration differs and --force was not set.
+func ProxyDriftWarnings(changes []plan.Change) []string {
+	var out []string
+	for _, c := range changes {
+		if c.Kind != "proxy" || c.Action != plan.ActionNoop || len(c.Reasons) == 0 {
+			continue
+		}
+		prefix := "proxy " + c.Name
+		if c.Server != "" {
+			prefix = c.Server + ": " + prefix
+		}
+		out = append(out, prefix+": "+strings.Join(c.Reasons, "; "))
+	}
+	return out
 }

@@ -79,20 +79,27 @@ New or recreated Proxy containers inherit the Server's Docker default logging dr
 
 ## Proxy metrics
 
-`proxy.metrics: true` starts `yoho-proxy` with kamal-proxy's `--metrics-port 9188`, published on the Server's `127.0.0.1:9188` only (never on a public address, whatever `proxy.bind` says). `yoho tui` and `yoho ui` read it over SSH to show traffic per proxied Service; see [Dashboards](dashboards.md#traffic). Turning it on or off recreates `yoho-proxy` (brief proxy downtime; routes are kept), and `yoho plan` shows the change. Proxy settings are Server-wide: give every App on a Server the same value, or each deploy recreates the Proxy with its own. Other containers on the `yoho` network can also reach the endpoint at `yoho-proxy:9188`; it lists every route's request counts, not request contents.
+`proxy.metrics: true` starts `yoho-proxy` with kamal-proxy's `--metrics-port 9188`, published on the Server's `127.0.0.1:9188` only (never on a public address, whatever `proxy.bind` says). `yoho tui` and `yoho ui` read it over SSH to show traffic per proxied Service; see [Dashboards](dashboards.md#traffic). Changing `proxy.metrics` (or other Server-wide `proxy.*` settings) does not recreate an already running `yoho-proxy` during `yoho deploy` or `yoho apply` (it warns instead); run `yoho proxy boot` (or pass `--force`) to apply the change (brief proxy downtime; routes are kept). Other containers on the `yoho` network can also reach the endpoint at `yoho-proxy:9188`; it lists every route's request counts, not request contents.
 
 ```yaml
 proxy:
   metrics: true
 ```
 
+## Proxy client timeouts
+
+Configure how long `yoho-proxy` waits on slow or idle client connections with `proxy.read_header_timeout`, `proxy.idle_timeout`, and `proxy.request_body_timeout` (passed to `kamal-proxy run` as `--read-header-timeout`, `--idle-timeout`, and `--request-body-timeout`). Defaults are `10s`, `60s`, and `60s` in kamal-proxy v0.10.2+; set any value to `"0"` to disable it. Behind an external load balancer such as AWS ALB (whose default idle timeout is 60s), raise `proxy.idle_timeout` above the load balancer's timeout (for example `120s`) to avoid keep-alive 502s. Apply changes with `yoho proxy boot` or by passing `--force` to `yoho deploy`/`yoho apply`.
+
 ## Upgrading the Proxy
 
-Yoho pins one kamal-proxy version (`basecamp/kamal-proxy:v0.10.4`, the newest release when this was written). A newer Yoho may pin a newer one; `proxy.image` pins any tag yourself. The image is part of the Proxy's configuration fingerprint, so when the running `yoho-proxy` differs from the configured one:
+Yoho pins one kamal-proxy version (`basecamp/kamal-proxy:v0.10.5`, the newest release when this was written). A newer Yoho may pin a newer one; `proxy.image` pins any tag yourself. The image is part of the Proxy's configuration fingerprint, so when the running `yoho-proxy` differs from the configured one:
 
-- `yoho plan` shows `proxy yoho-proxy: upgrade v0.10.3 -> v0.10.4 (recreated, brief proxy downtime; routes are kept)` (or `downgrade`), and `yoho deploy` performs it as part of the deploy.
+- `yoho deploy`, `yoho apply`, and `yoho rollback` keep the running `yoho-proxy` as-is (neither upgrading nor downgrading it) and print a warning, so multiple Apps on different Yoho versions do not restart each other's traffic. Pass `--force` to recreate the Proxy during a deploy, apply, plan, or rollback.
+- `yoho plan` warns about the drift without marking a change; `yoho plan --force` shows `proxy yoho-proxy: replace (brief downtime)` with `upgrade v0.10.4 -> v0.10.5` (or `downgrade`).
 - `yoho proxy status` shows the running version and `upgrade available: vY` against the pinned one (no network call).
 - `yoho proxy upgrade [-y]` does only the upgrade, on every Server of the Destination, one at a time. Use it in a maintenance window, outside a deploy.
+- `yoho proxy boot [--force]` starts or reconfigures the Proxy (refusing to downgrade a newer running image unless `--force`).
+- Versions older than `v0.10.5` trigger a security `error` in `yoho doctor` and a `SECURITY:` warning in `yoho proxy status`, `yoho plan`, and `yoho deploy` (without blocking urgent deploys; run `yoho proxy upgrade` to remediate).
 
 `proxy upgrade` pulls the new image first: when the pull fails, nothing was stopped. It then recreates `yoho-proxy` with the same ports, flags, network and `yoho-proxy-config` volume. The volume holds the routes of **every** App on the Server, so other Apps keep their routes; they are not redeployed. Finally it lists the routes again and requires each to be identical (hosts, paths, TLS, targets, running) and to answer through the Proxy as it did before the upgrade. The probe is an HTTP request from the Server to the published HTTP port with the route's `Host` header, at the Service's `health_path` (`/up` for Apps other than the current one; a route that did not answer before is reported, not failed). Routes of a Tunnel-only Proxy (`http_port: 0`) are verified by the route list alone. On a failed check the new Proxy keeps running, the `post-proxy-reboot` Hook is not run, and the error names the route and the previous image. `pre-proxy-reboot` and `post-proxy-reboot` Hooks run around each Server (`YOHO_SUBCOMMAND=upgrade`); use them to drain the Server from a load balancer.
 
@@ -103,9 +110,9 @@ A move to an older version is refused unless `--allow-downgrade`: an older kamal
 ## Commands
 
 ```sh
-yoho proxy boot     # start or reconfigure the Proxy
-yoho proxy status   # container, routes, version
-yoho proxy upgrade  # recreate with the pinned kamal-proxy, verify routes
+yoho proxy boot [--force] # start or reconfigure the Proxy (--force allows downgrade)
+yoho proxy status         # container, routes, version
+yoho proxy upgrade        # recreate with the pinned kamal-proxy, verify routes
 yoho proxy logs
 ```
 

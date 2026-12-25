@@ -23,6 +23,7 @@ import (
 	"github.com/yoho-build/yoho/internal/composefile"
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/dash"
+	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/gate"
 	"github.com/yoho-build/yoho/internal/plan"
 	"github.com/yoho-build/yoho/internal/release"
@@ -542,6 +543,9 @@ func (a *app) scopedPlan(ctx context.Context, ver string) (changes []plan.Change
 		a.transportDecision(g.Name(), decision)
 	}
 	step.Done()
+	for _, w := range deploy.ProxyDriftWarnings(changes) {
+		a.ui.Warn("%s (shared Proxy changes require an operator)", w)
+	}
 	u.Plan(changes)
 	return changes, nil
 }

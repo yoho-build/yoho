@@ -1193,6 +1193,19 @@ func checkDoctorProxy(ctx context.Context, a *app, h plan.NamedHost, needsProxy 
 			Hint:     fmt.Sprintf("run `yoho proxy upgrade -d %s`", a.destName),
 		}}
 	}
+	if adv := proxy.SecurityAdvisory(st.Image); adv != "" {
+		hint := fmt.Sprintf("run `yoho proxy upgrade -d %s` (brief proxy downtime; routes are kept)", a.destName)
+		if proxy.SecurityAdvisory(st.Want) != "" {
+			hint = fmt.Sprintf("update or remove proxy.image (minimum %s) and run `yoho proxy upgrade -d %s`", proxy.MinSafeVersion, a.destName)
+		}
+		return []doctorFinding{{
+			Check:    "proxy",
+			Severity: severityError,
+			Subject:  h.Name,
+			Message:  fmt.Sprintf("Proxy running %s (%s)", proxy.VersionLabel(st.Image), adv),
+			Hint:     hint,
+		}}
+	}
 	if st.Image == st.Want {
 		return []doctorFinding{{
 			Check:    "proxy",
@@ -1207,7 +1220,7 @@ func checkDoctorProxy(ctx context.Context, a *app, h plan.NamedHost, needsProxy 
 			Severity: severityInfo,
 			Subject:  h.Name,
 			Message:  fmt.Sprintf("Proxy running %s (newer than pinned %s)", proxy.VersionLabel(st.Image), want),
-			Hint:     "upgrade Yoho or set proxy.image in yoho.yml",
+			Hint:     "run `yoho upgrade` or set proxy.image in yoho.yml",
 		}}
 	}
 	return []doctorFinding{{

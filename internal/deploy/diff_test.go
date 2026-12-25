@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,10 +14,10 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/yoho-build/yoho/internal/remote"
-
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
+	"github.com/yoho-build/yoho/internal/remote"
 )
 
 // fakeState answers the read-only docker queries Diff makes.
@@ -503,5 +504,56 @@ func TestDiffPathPrefixesAndStripPathPrefix(t *testing.T) {
 	}
 	if sc := byKey(cs)["service web"]; sc.Action != plan.ActionUpdate || !strings.Contains(strings.Join(sc.Reasons, "; "), "proxy settings changed") {
 		t.Fatalf("unexpected service diff: %+v", sc)
+	}
+}
+
+func TestDiffProxyDriftRequiresForce(t *testing.T) {
+	h, st, _ := deployed(t)
+	// Simulate a running shared Proxy from an older Yoho release.
+	st.proxyState = "olderhash|true|basecamp/kamal-proxy:v0.10.2"
+
+	d := testDeploy(t, h, io.Discard)
+	cs, err := (Compose{}).Diff(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := byKey(cs)["proxy yoho-proxy"]
+	if pc.Action != plan.ActionNoop || pc.Downtime {
+		t.Fatalf("proxy drift without ForceProxy should be noop, got %+v", pc)
+	}
+	if len(pc.Reasons) == 0 || !strings.Contains(pc.Reasons[0], "upgrade v0.10.2 -> ") {
+		t.Fatalf("missing drift reason: %+v", pc)
+	}
+	if ws := ProxyDriftWarnings(cs); len(ws) != 1 || !strings.Contains(ws[0], "yoho-proxy") {
+		t.Fatalf("ProxyDriftWarnings = %v", ws)
+	}
+
+	// With ForceProxy, Diff plans a replace with brief downtime.
+	d.ForceProxy = true
+	cs, err = (Compose{}).Diff(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc = byKey(cs)["proxy yoho-proxy"]
+	if pc.Action != plan.ActionReplace || !pc.Downtime || !strings.Contains(strings.Join(pc.Reasons, "; "), "upgrade v0.10.2 -> ") {
+		t.Fatalf("proxy drift with ForceProxy should plan replace, got %+v", pc)
+	}
+	if ws := ProxyDriftWarnings(cs); len(ws) != 0 {
+		t.Fatalf("no drift warning when ForceProxy is true, got %v", ws)
+	}
+}
+
+func TestDiffAndOwnershipFailClosedOnStoppedProxy(t *testing.T) {
+	h, st, _ := deployed(t)
+	st.proxyState = "olderhash|false|basecamp/kamal-proxy:v0.10.4"
+	st.routes = "STOPPED"
+
+	d := testDeploy(t, h, io.Discard)
+	if _, err := (Compose{}).Diff(context.Background(), d); !errors.Is(err, proxy.ErrProxyStopped) || !strings.Contains(err.Error(), "yoho proxy boot") {
+		t.Fatalf("Diff on stopped proxy must fail closed with proxy boot hint, got %v", err)
+	}
+	plans := []servicePlan{{Name: "web", Replicas: 1, Proxy: &config.ServiceProxy{Hosts: []string{"shop.example.com"}, Port: 3000}}}
+	if err := checkOwnership(context.Background(), h, d.App, d.Destination, plans); !errors.Is(err, proxy.ErrProxyStopped) {
+		t.Fatalf("checkOwnership must fail closed on stopped proxy, got %v", err)
 	}
 }

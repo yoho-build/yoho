@@ -33,22 +33,31 @@ func planRoutes(app, dest string, p stackPlan) ([]proxy.Route, error) {
 // when the manager and the other workers have no conflict. It never removes
 // routes, including old routes belonging to this App.
 func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route) error {
+	return preflightRoutesCheck(ctx, d, desired, false)
+}
+
+// preflightRoutesCheck is preflightRoutes; when checkAll is true, Servers are
+// still probed for stopped/unhealthy Proxies even when desired is empty (e.g.
+// all proxied Services scaled to zero or removing the App's last route).
+func preflightRoutesCheck(ctx context.Context, d *plan.Deploy, desired []proxy.Route, checkAll bool) error {
 	if err := proxy.CheckRouteConflicts(desired, nil); err != nil {
 		return err
 	}
-	if len(desired) == 0 {
+	if len(desired) == 0 && !checkAll {
 		return nil
 	}
 	mgr := d.Servers[0].Host
-	// Names join App and Destination with '-'. Preserve labeled ownership
-	// rather than treating an identical stack/route name as proof of ownership.
-	owners, err := mgr.Output(ctx, remote.Cmd{Script: "set -eu\nids=$(docker service ls --filter " + remote.Quote("label="+stackLabel+"="+release.ProjectName(d.App, d.Destination)) + " --format '{{.ID}}')\n" +
-		"[ -z \"$ids\" ] || docker service inspect -f '{{index .Spec.Labels \"" + deploy.LabelApp + "\"}}|{{index .Spec.Labels \"" + deploy.LabelDestination + "\"}}' $ids"})
-	if err != nil {
-		return fmt.Errorf("verify Swarm App ownership on Server %s: %w", d.Servers[0].Name, err)
-	}
-	if err := checkRouteOwners(owners, d, release.ProjectName(d.App, d.Destination)); err != nil {
-		return err
+	if len(desired) > 0 {
+		// Names join App and Destination with '-'. Preserve labeled ownership
+		// rather than treating an identical stack/route name as proof of ownership.
+		owners, err := mgr.Output(ctx, remote.Cmd{Script: "set -eu\nids=$(docker service ls --filter " + remote.Quote("label="+stackLabel+"="+release.ProjectName(d.App, d.Destination)) + " --format '{{.ID}}')\n" +
+			"[ -z \"$ids\" ] || docker service inspect -f '{{index .Spec.Labels \"" + deploy.LabelApp + "\"}}|{{index .Spec.Labels \"" + deploy.LabelDestination + "\"}}' $ids"})
+		if err != nil {
+			return fmt.Errorf("verify Swarm App ownership on Server %s: %w", d.Servers[0].Name, err)
+		}
+		if err := checkRouteOwners(owners, d, release.ProjectName(d.App, d.Destination)); err != nil {
+			return err
+		}
 	}
 	for _, s := range d.Servers {
 		if err := ctx.Err(); err != nil {
@@ -57,6 +66,9 @@ func preflightRoutes(ctx context.Context, d *plan.Deploy, desired []proxy.Route)
 		routes, err := proxy.List(ctx, s.Host)
 		if err != nil {
 			return fmt.Errorf("verify Proxy routes on Server %s before changing the App: %w", s.Name, err)
+		}
+		if len(desired) == 0 {
+			continue
 		}
 		for _, want := range desired {
 			for _, rt := range routes {

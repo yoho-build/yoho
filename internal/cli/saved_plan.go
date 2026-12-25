@@ -18,6 +18,7 @@ import (
 	"github.com/yoho-build/yoho/internal/config"
 	"github.com/yoho-build/yoho/internal/deploy"
 	"github.com/yoho-build/yoho/internal/plan"
+	"github.com/yoho-build/yoho/internal/proxy"
 	"github.com/yoho-build/yoho/internal/version"
 )
 
@@ -32,6 +33,8 @@ type savedPlan struct {
 	Config         string                   `json:"config_digest"`
 	Secrets        string                   `json:"secret_inventory_digest"`
 	Version        string                   `json:"target_version"`
+	ForceProxy     bool                     `json:"force_proxy,omitempty"`
+	ProxyImages    map[string]string        `json:"proxy_images,omitempty"`
 	SourceRevision string                   `json:"source_revision,omitempty"`
 	Inputs         string                   `json:"build_input_digest"`
 	Remote         map[string]string        `json:"remote_state"`
@@ -160,9 +163,32 @@ func (a *app) snapshotPlan(ctx context.Context, s *session, changes []plan.Chang
 		}
 	}
 	p.Secrets, err = digest(inventory)
-	return p, err
+	if err != nil {
+		return p, err
+	}
+	for _, ch := range changes {
+		if ch.Kind != "proxy" || ch.Action != plan.ActionReplace {
+			continue
+		}
+		for _, h := range s.hosts {
+			if h.Name != ch.Server {
+				continue
+			}
+			st, serr := proxy.Status(ctx, h.Host, a.proxyConfig())
+			if serr != nil {
+				return nil, serr
+			}
+			if st.Exists && st.Image != "" {
+				if p.ProxyImages == nil {
+					p.ProxyImages = map[string]string{}
+				}
+				p.ProxyImages[h.Name] = st.Image
+			}
+		}
+	}
+	return p, nil
 }
-func (a *app) savePlan(ctx context.Context, ver, file string, ttl time.Duration) (err error) {
+func (a *app) savePlan(ctx context.Context, ver, file string, ttl time.Duration, forceProxy bool) (err error) {
 	defer func() { a.ui.Finished(err, "") }()
 	if a.scoped {
 		return stalePlan("saved plans are unavailable for Members; ask an Operator")
@@ -182,7 +208,7 @@ func (a *app) savePlan(ctx context.Context, ver, file string, ttl time.Duration)
 		return err
 	}
 	defer s.close()
-	changes, _, err := a.collectChanges(ctx, s, false)
+	changes, _, err := a.collectChanges(ctx, s, false, forceProxy)
 	if err != nil {
 		return err
 	}
@@ -194,6 +220,7 @@ func (a *app) savePlan(ctx context.Context, ver, file string, ttl time.Duration)
 	if err != nil {
 		return err
 	}
+	p.ForceProxy = forceProxy
 	b, err := encodeSavedPlan(p, s.store.RedactString)
 	if err != nil {
 		return err

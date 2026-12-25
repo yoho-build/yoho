@@ -499,27 +499,40 @@ func TestDoctorProxy(t *testing.T) {
 		name       string
 		inspectOut string
 		needsProxy bool
+		pinImage   string
 		wantSev    string
 		wantSubstr string
+		wantHint   string
 	}{
-		{"running pinned", "abc|true|" + wantImg, true, severityInfo, "up to date"},
-		{"running older", "abc|true|basecamp/kamal-proxy:v0.9.0", true, severityWarning, "pinned version"},
-		{"running newer", "abc|true|basecamp/kamal-proxy:v9.9.9", true, severityInfo, "newer than pinned"},
-		{"stopped with proxied service", "abc|false|" + wantImg, true, severityError, "stopped"},
-		{"missing with proxied service", "", true, severityError, "not installed"},
-		{"missing without proxied service", "", false, severityInfo, "no proxied Services"},
+		{"running pinned", "abc|true|" + wantImg, true, "", severityInfo, "up to date", ""},
+		{"running vulnerable <0.10.1", "abc|true|basecamp/kamal-proxy:v0.9.0", true, "", severityError, "GHSA-g5gj-723m-2f9x", "yoho proxy upgrade"},
+		{"running vulnerable 0.10.1", "abc|true|basecamp/kamal-proxy:v0.10.1", true, "", severityError, "GHSA-g8jf-9mcc-x4f2", "yoho proxy upgrade"},
+		{"running vulnerable 0.10.4", "abc|true|basecamp/kamal-proxy:v0.10.4", true, "", severityError, "GO-2026-7037..7052", "yoho proxy upgrade"},
+		{"running pinned vulnerable", "abc|true|basecamp/kamal-proxy:v0.10.0", true, "basecamp/kamal-proxy:v0.10.0", severityError, "GHSA-g8jf-9mcc-x4f2", "proxy.image"},
+		{"running safe older than pinned", "abc|true|basecamp/kamal-proxy:v0.10.5", true, "basecamp/kamal-proxy:v0.10.6", severityWarning, "pinned version", "yoho proxy upgrade"},
+		{"running newer", "abc|true|basecamp/kamal-proxy:v9.9.9", true, "", severityInfo, "newer than pinned", ""},
+		{"stopped with proxied service", "abc|false|" + wantImg, true, "", severityError, "stopped", ""},
+		{"missing with proxied service", "", true, "", severityError, "not installed", ""},
+		{"missing without proxied service", "", false, "", severityInfo, "no proxied Services", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			appCopy := *a
+			cfgCopy := *a.cfg
+			cfgCopy.Proxy.Image = tc.pinImage
+			appCopy.cfg = &cfgCopy
 			h := &doctorFakeHost{
 				name: "primary",
 				out: func(cmd remote.Cmd) (string, error) {
 					return tc.inspectOut, nil
 				},
 			}
-			fs := checkDoctorProxy(context.Background(), a, plan.NamedHost{Name: "primary", Host: h}, tc.needsProxy)
+			fs := checkDoctorProxy(context.Background(), &appCopy, plan.NamedHost{Name: "primary", Host: h}, tc.needsProxy)
 			if len(fs) != 1 || fs[0].Severity != tc.wantSev || !strings.Contains(fs[0].Message, tc.wantSubstr) {
 				t.Fatalf("got %+v, want sev=%s substr=%q", fs, tc.wantSev, tc.wantSubstr)
+			}
+			if tc.wantHint != "" && !strings.Contains(fs[0].Hint, tc.wantHint) {
+				t.Fatalf("got hint %q, want substr %q", fs[0].Hint, tc.wantHint)
 			}
 		})
 	}

@@ -113,6 +113,27 @@ func CompareImages(a, b string) int {
 	return c
 }
 
+// SecurityAdvisory returns a concise summary of known published security
+// advisories affecting a semver-tagged kamal-proxy image older than
+// MinSafeVersion, or "" when the image meets MinSafeVersion or has no
+// comparable semver tag.
+func SecurityAdvisory(image string) string {
+	tag := imageTag(image)
+	c, ok := CompareVersions(tag, MinSafeVersion)
+	if !ok || c >= 0 {
+		return ""
+	}
+	var items []string
+	if cmp, ok := CompareVersions(tag, "v0.10.1"); ok && cmp < 0 {
+		items = append(items, "GHSA-g5gj-723m-2f9x (path routing bypass)")
+	}
+	if cmp, ok := CompareVersions(tag, "v0.10.2"); ok && cmp < 0 {
+		items = append(items, "GHSA-g8jf-9mcc-x4f2 (slow/idle connection DoS)")
+	}
+	items = append(items, "Go/dependency CVEs fixed in "+MinSafeVersion+" (GO-2026-7037..7052)")
+	return "known security advisories: " + strings.Join(items, ", ") + " — upgrade to " + MinSafeVersion + "+"
+}
+
 // StatusInfo is what `proxy status` reports about the running Proxy.
 type StatusInfo struct {
 	Exists, Running bool
@@ -128,17 +149,23 @@ func (s StatusInfo) UpgradeAvailable() bool {
 // Summary is the one-line version report: no network call, only the
 // running container's image against the configured/pinned one.
 func (s StatusInfo) Summary() string {
+	var base string
 	switch {
 	case !s.Exists:
 		return "proxy: not running (wanted " + VersionLabel(s.Want) + ")"
 	case s.Image == "":
 		return "proxy version: unknown"
 	case s.Image == s.Want:
-		return "proxy version: " + VersionLabel(s.Image) + " (up to date)"
+		base = "proxy version: " + VersionLabel(s.Image) + " (up to date)"
 	case CompareImages(s.Image, s.Want) > 0:
-		return "proxy version: " + VersionLabel(s.Image) + "; configured " + VersionLabel(s.Want) + " is older (`yoho proxy upgrade --allow-downgrade`)"
+		base = "proxy version: " + VersionLabel(s.Image) + "; configured " + VersionLabel(s.Want) + " is older (run `yoho upgrade`, or `yoho proxy upgrade --allow-downgrade`)"
+	default:
+		base = "proxy version: " + VersionLabel(s.Image) + "; upgrade available: " + VersionLabel(s.Want) + " (`yoho proxy upgrade`)"
 	}
-	return "proxy version: " + VersionLabel(s.Image) + "; upgrade available: " + VersionLabel(s.Want) + " (`yoho proxy upgrade`)"
+	if adv := SecurityAdvisory(s.Image); adv != "" {
+		return base + "; SECURITY: " + adv
+	}
+	return base
 }
 
 // Status inspects the Proxy container against cfg. Read-only.
@@ -204,7 +231,7 @@ func Upgrade(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out 
 	want := Image(cfg)
 	res := &UpgradeResult{From: current, To: want}
 	if CompareImages(current, want) > 0 && !opts.AllowDowngrade {
-		return nil, fmt.Errorf("%s runs %s, newer than the configured %s; pass --allow-downgrade to go back (older versions may not read the newer state file)", name, VersionLabel(current), VersionLabel(want))
+		return nil, fmt.Errorf("%s runs %s, newer than the configured %s; run `yoho upgrade` to update Yoho CLI, or pass --allow-downgrade to go back (older versions may not read the newer state file)", name, VersionLabel(current), VersionLabel(want))
 	}
 	need, why, err := NeedsBoot(ctx, host, cfg)
 	if err != nil {
@@ -256,7 +283,7 @@ func Upgrade(ctx context.Context, host remote.Host, cfg config.ProxyConfig, out 
 	}
 	fmt.Fprintf(out, "[%s] upgrading %s %s -> %s (brief proxy downtime; %d route(s) are kept in %s)\n", name, ContainerName, VersionLabel(current), VersionLabel(want), len(before), Volume)
 	start := time.Now()
-	if err := BootWith(ctx, host, cfg, out, BootOptions{SkipNetwork: opts.SkipNetwork}); err != nil {
+	if err := BootWith(ctx, host, cfg, out, BootOptions{SkipNetwork: opts.SkipNetwork, Recreate: true, AllowDowngrade: opts.AllowDowngrade}); err != nil {
 		return nil, err
 	}
 	res.Swap = time.Since(start)

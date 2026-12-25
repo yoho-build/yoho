@@ -324,8 +324,8 @@ type SecretValue struct {
 
 // ProxyConfig configures the shared kamal-proxy on a Server.
 type ProxyConfig struct {
-	// Image, default basecamp/kamal-proxy:v0.10.4 (pinned).
-	Image string `json:"image,omitempty" jsonschema:"description=kamal-proxy image. Default: the version pinned by this Yoho release (basecamp/kamal-proxy:v0.10.4). Pin a tag to adopt a newer or older kamal-proxy; yoho plan shows 'proxy: upgrade vX -> vY' and yoho deploy or yoho proxy upgrade recreates yoho-proxy (brief proxy downtime; routes are kept). Proxy settings are Server-wide: set the same value in every App on a Server"`
+	// Image, default basecamp/kamal-proxy:v0.10.5 (pinned).
+	Image string `json:"image,omitempty" jsonschema:"description=kamal-proxy image. Default: the version pinned by this Yoho release (basecamp/kamal-proxy:v0.10.5). Pin a tag to adopt a newer or older kamal-proxy. Running yoho-proxy containers are not recreated during deploy/apply/rollback unless --force is passed; run yoho proxy upgrade (or yoho proxy boot) to apply changes (brief proxy downtime; routes are kept)"`
 	// Published host ports. Default 80/443. 0 disables publishing that port
 	// (e.g. behind Cloudflare Tunnel only).
 	HTTPPort  *int `json:"http_port,omitempty"`
@@ -334,7 +334,16 @@ type ProxyConfig struct {
 	Bind string `json:"bind,omitempty"`
 	// Publish kamal-proxy Prometheus metrics on 127.0.0.1 of the Server
 	// only, for the traffic panels of `yoho tui` and `yoho ui`. Opt-in.
-	Metrics bool `json:"metrics,omitempty" jsonschema:"description=Publish kamal-proxy Prometheus metrics on 127.0.0.1:9188 of the Server only (never public) so yoho tui and yoho ui show per-Service traffic: requests/min, 5xx rate, p50/p95 latency. Proxy settings are Server-wide: set the same value in every App on a Server. Changing it recreates yoho-proxy (brief proxy downtime)"`
+	Metrics bool `json:"metrics,omitempty" jsonschema:"description=Publish kamal-proxy Prometheus metrics on 127.0.0.1:9188 of the Server only (never public) so yoho tui and yoho ui show per-Service traffic: requests/min, 5xx rate, p50/p95 latency. Proxy settings are Server-wide: run yoho proxy boot (or deploy with --force) to recreate yoho-proxy with the change (brief proxy downtime)"`
+	// Client connection timeouts passed to `kamal-proxy run` (v0.10.2+; Go
+	// duration such as 120s, or 0 to disable). Omitted keeps kamal-proxy's
+	// defaults: read_header_timeout 10s, idle_timeout 60s,
+	// request_body_timeout 60s. Behind an external load balancer that keeps
+	// idle connections open for 60s or more (e.g. AWS ALB), raise idle_timeout
+	// above the load balancer's timeout to avoid keep-alive 502s.
+	ReadHeaderTimeout  *string `json:"read_header_timeout,omitempty" jsonschema:"minLength=1,description=Maximum time for a client to send request headers or complete TLS handshake (kamal-proxy --read-header-timeout; Go duration such as 15s, or 0 to disable). Omitted: kamal-proxy default (10s)"`
+	IdleTimeout        *string `json:"idle_timeout,omitempty" jsonschema:"minLength=1,description=Maximum time to keep an idle keep-alive connection open between requests (kamal-proxy --idle-timeout; Go duration such as 120s, or 0 to disable). Set above an upstream load balancer's idle timeout (e.g. 120s behind AWS ALB). Omitted: kamal-proxy default (60s)"`
+	RequestBodyTimeout *string `json:"request_body_timeout,omitempty" jsonschema:"minLength=1,description=Maximum time to wait for a client to send more of its request body between reads (kamal-proxy --request-body-timeout; Go duration such as 120s, or 0 to disable). Omitted: kamal-proxy default (60s)"`
 	// Cloudflare Tunnel in front of the Proxy, managed by Yoho as the
 	// yoho-tunnel container. Without token_secret a Quick Tunnel
 	// (random *.trycloudflare.com URL, no account) is started.

@@ -13,7 +13,7 @@ Names match Kamal's (`.kamal/hooks`), with `YOHO_*` for `KAMAL_*`.
 | `pre-app-boot` | after `pre-deploy` and the Proxy boot, before any new container starts (dependencies, release commands, the new Service containers) |
 | `post-app-boot` | after the new containers are healthy, routed, the old ones removed and the Release recorded |
 | `post-deploy` | after `post-app-boot`, last; `YOHO_RUNTIME` is set |
-| `pre-proxy-reboot`, `post-proxy-reboot` | around each Server's Proxy boot in `yoho proxy boot`, every time; during `deploy` and `rollback` only when an existing Proxy is recreated because its configuration changed (a first boot or a plain start runs no hook) |
+| `pre-proxy-reboot`, `post-proxy-reboot` | around each Server's Proxy boot in `yoho proxy boot`, every time; during `deploy` and `rollback` only when `--force` recreates an existing Proxy whose configuration changed (a first boot, a plain start, or keeping a drifted Proxy runs no hook) |
 | `pre-backup`, `post-backup` | around a Backup |
 | `pre-restore`, `post-restore` | around a restore (`post-restore` runs with consumers still stopped) |
 | `pre-cutover` | after the migration cutover preflight, before the old containers stop (`migrate`) |

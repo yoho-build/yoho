@@ -30,7 +30,6 @@ func heldRef(ref, token string) string { return BoundedTag(ref, "hold", token) }
 //   - err: non-nil when holding a recoverable Version's image failed (aborting
 //     before shipping replaces the tag).
 func HoldVersionImages(ctx context.Context, h remote.Host, out io.Writer, server, app, dest, version, token string) (drop func(remote.Host), uncertain bool, err error) {
-	r := &runner{h: h, out: out, server: server, app: app, dest: dest}
 	prev, rerr := readRelease(ctx, h, path.Join(release.Dir(app, dest, version), "release.json"))
 	if rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
@@ -39,6 +38,13 @@ func HoldVersionImages(ctx context.Context, h remote.Host, out io.Writer, server
 		// Read-only failure before any docker tag ran: safe to unpin (uncertain=false).
 		return func(remote.Host) {}, false, fmt.Errorf("hold images for Release %s on %s: %w", version, server, rerr)
 	}
+	return HoldReleaseImages(ctx, h, out, server, app, dest, version, token, prev)
+}
+
+// HoldReleaseImages is HoldVersionImages using an already read Release record
+// (for Swarm workers, where release.json lives only on the manager).
+func HoldReleaseImages(ctx context.Context, h remote.Host, out io.Writer, server, app, dest, version, token string, prev *release.Release) (drop func(remote.Host), uncertain bool, err error) {
+	r := &runner{h: h, out: out, server: server, app: app, dest: dest}
 	if prev == nil || prev.Status != "deployed" || len(prev.ImageIDs) == 0 {
 		return func(remote.Host) {}, false, nil
 	}
