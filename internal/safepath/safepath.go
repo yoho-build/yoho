@@ -192,7 +192,13 @@ yoho_gate_take() {
  done
  yoho_gates="$yoho_gates
 $1"
- printf '%s' "${yoho_gate_info:-}" > "$1/info.json" || return 2
+ if [ "${yoho_gate_info_optional:-0}" = 1 ]; then
+  if [ -n "${yoho_gate_info:-}" ]; then
+   printf '%s' "$yoho_gate_info" > "$1/info.json" 2>/dev/null || rm -f "$1/info.json" 2>/dev/null || true
+  fi
+ else
+  printf '%s' "${yoho_gate_info:-}" > "$1/info.json" || return 2
+ fi
 }
 `
 }

@@ -432,13 +432,19 @@ yoho_writers_state() {
 yoho_lock_retire() {
  yoho_old="$1.old-$$"
  rm -rf "$yoho_old" 2>/dev/null || true
- mv "$1" "$yoho_old"
- rm -rf "$yoho_old"
+ if yoho_mv_err=$(LC_ALL=C mv "$1" "$yoho_old" 2>&1); then
+  rm -rf "$yoho_old"
+ else
+  case "$yoho_mv_err" in
+   *'No space left on device'*) rm -rf "$1" ;;
+   *) printf '%s\n' "$yoho_mv_err" >&2; return 1 ;;
+  esac
+ fi
 }
 `
 
 // gateOnlyPrelude takes the Destination gate without refusing on a migration
-// journal (used by ReadLock, Unlock, Verify, ReleaseLock, PinCommit, GuardedHost).
+// journal (used by Verify, PinCommit, BeginRecovery).
 func gateOnlyPrelude(app, destination, cmdLabel string) string {
 	meta, gate := safepath.MetaDir(app, destination), safepath.GateDir(app, destination)
 	info, _ := json.Marshal(LockInfo{Performer: "yoho", Command: cmdLabel, Time: time.Now().UTC()})
@@ -449,6 +455,48 @@ func gateOnlyPrelude(app, destination, cmdLabel string) string {
 		"yoho_gate_take " + remote.Quote(gate) + " || { [ \"$?\" -eq 1 ] || exit 1; " + held + "; }\n"
 }
 
+// gateCleanupScript runs body serialized with the Destination gate so read and
+// lock-freeing operations (ReadLock, ReleaseLock, Unlock, UnpinCommit) still
+// succeed when the Server filesystem is 100% full (ENOSPC):
+//   - On tmpfs (data pages full, inodes free): mkdir gate succeeds and
+//     gate/info.json is written best-effort (yoho_gate_info_optional=1).
+//   - On block filesystems (0 free blocks): if mkdir gate itself hits ENOSPC,
+//     serialize on the existing MetaDir fd via flock -x (allocates zero
+//     blocks/inodes, matching yoho_mkdir_excl) and still refuse if gate exists.
+func gateCleanupScript(app, destination, cmdLabel, body string) string {
+	meta, gate := safepath.MetaDir(app, destination), safepath.GateDir(app, destination)
+	info, _ := json.Marshal(LockInfo{Performer: "yoho", Command: cmdLabel, Time: time.Now().UTC()})
+	held := "printf '%s\\t%s\\n' " + safepath.HeldLine + " " + remote.Quote(gate) + "; cat " + remote.Quote(gate+"/info.json") + " 2>/dev/null || true; exit 0"
+	qm, qg := remote.Quote(meta), remote.Quote(gate)
+	return "set -eu\numask 077\n" + safepath.Gate() + lockShellHelpers +
+		"yoho_gate_info=" + remote.Quote(string(info)) + "\n" +
+		"yoho_gate_info_optional=1\n" +
+		"[ -d " + qm + " ] || mkdir -p " + qm + "\n" +
+		"yoho_gate_body() {\n" + body + "\n}\n" +
+		"yoho_gt_rc=0\n" +
+		"yoho_gate_take " + qg + " || yoho_gt_rc=$?\n" +
+		"if [ \"$yoho_gt_rc\" -eq 0 ]; then\n" +
+		" yoho_gate_body\n" +
+		"elif [ \"$yoho_gt_rc\" -eq 1 ]; then\n" +
+		" " + held + "\n" +
+		"else\n" +
+		" case \"${yoho_gate_error:-}\" in\n" +
+		"  *'No space left on device'*)\n" +
+		"   if [ -d " + qm + " ] && command -v flock >/dev/null 2>&1; then\n" +
+		"    (\n" +
+		"     flock -x 9 || exit 1\n" +
+		"     if [ -e " + qg + " ] || [ -L " + qg + " ]; then " + held + "; fi\n" +
+		"     yoho_gate_body\n" +
+		"    ) 9<" + qm + "\n" +
+		"   else\n" +
+		"    exit 1\n" +
+		"   fi\n" +
+		"   ;;\n" +
+		"  *) exit 1 ;;\n" +
+		" esac\n" +
+		"fi\n"
+}
+
 // ReadLock returns a gate-consistent snapshot of the App Destination lock
 // (including single-generation lease ownership, Server clock, expiry, writer
 // state, and commit pin).
@@ -456,8 +504,7 @@ func ReadLock(ctx context.Context, host remote.Host, app, destination string) (L
 	var st LockStatus
 	dir := LockDir(app, destination)
 	q := remote.Quote(dir)
-	script := gateOnlyPrelude(app, destination, "lock status") + lockShellHelpers +
-		"yoho_now=$(date +%s)\n" +
+	body := "yoho_now=$(date +%s)\n" +
 		"if [ -d " + q + " ] && [ ! -L " + q + " ]; then\n" +
 		" yoho_read_lease " + q + "\n" +
 		" yoho_writers_state " + q + "\n" +
@@ -466,7 +513,8 @@ func ReadLock(ctx context.Context, host remote.Host, app, destination string) (L
 		" cat " + q + "/info.json 2>/dev/null || true\n" +
 		"else\n" +
 		" printf 'free\\t%s\\n' \"$yoho_now\"\n" +
-		"fi\n"
+		"fi"
+	script := gateCleanupScript(app, destination, "lock status", body)
 	out, err := host.Output(ctx, remote.Cmd{Script: script, ReadOnly: true})
 	if err != nil {
 		return st, fmt.Errorf("read lock on %s: %w", host.Name(), err)
@@ -521,8 +569,7 @@ func ReleaseLock(ctx context.Context, host remote.Host, app, destination string,
 	if force {
 		forceFlag = "1"
 	}
-	script := gateOnlyPrelude(app, destination, "lock release") + lockShellHelpers +
-		"yoho_now=$(date +%s)\n" +
+	body := "yoho_now=$(date +%s)\n" +
 		"if [ ! -e " + q + " ] && [ ! -L " + q + " ]; then echo free; exit 0; fi\n" +
 		"if [ ! -d " + q + " ] || [ -L " + q + " ]; then echo 'Destination lock is not a regular directory' >&2; exit 1; fi\n" +
 		"yoho_read_lease " + q + "\n" +
@@ -544,7 +591,8 @@ func ReleaseLock(ctx context.Context, host remote.Host, app, destination string,
 		"fi\n" +
 		"yoho_lock_retire " + q + "\n" +
 		"echo released\n" +
-		"printf '%s\\n' \"$yoho_info\"\n"
+		"printf '%s\\n' \"$yoho_info\""
+	script := gateCleanupScript(app, destination, "lock release", body)
 
 	out, err := host.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
@@ -881,14 +929,7 @@ func rotateTokenForRecovery(ctx context.Context, host remote.Host, app, destinat
 
 func unlockOne(ctx context.Context, host remote.Host, app, destination, dir, token string, useGate bool) error {
 	q := remote.Quote(dir)
-	var prelude string
-	if useGate {
-		prelude = gateOnlyPrelude(app, destination, "lock unlock") + lockShellHelpers
-	} else {
-		prelude = "set -eu\n" + lockShellHelpers
-	}
-	script := prelude +
-		"yoho_now=$(date +%s)\n" +
+	body := "yoho_now=$(date +%s)\n" +
 		"if [ ! -e " + q + " ] && [ ! -L " + q + " ]; then echo missing; exit 0; fi\n" +
 		"if [ ! -d " + q + " ] || [ -L " + q + " ]; then echo 'Destination lock is not a regular directory' >&2; exit 1; fi\n" +
 		"yoho_read_lease " + q + "\n" +
@@ -909,7 +950,13 @@ func unlockOne(ctx context.Context, host remote.Host, app, destination, dir, tok
 		" exit 0\n" +
 		"fi\n" +
 		"yoho_lock_retire " + q + "\n" +
-		"echo released\n"
+		"echo released"
+	var script string
+	if useGate {
+		script = gateCleanupScript(app, destination, "lock unlock", body)
+	} else {
+		script = "set -eu\n" + lockShellHelpers + body + "\n"
+	}
 
 	out, err := host.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
@@ -1057,12 +1104,12 @@ func pinCommitOne(ctx context.Context, host remote.Host, app, destination, dir, 
 
 func unpinCommitOne(ctx context.Context, host remote.Host, app, destination, dir, token string) error {
 	q := remote.Quote(dir)
-	script := gateOnlyPrelude(app, destination, "lock unpin") + lockShellHelpers +
-		"if [ ! -d " + q + " ] || [ -L " + q + " ]; then echo missing; exit 0; fi\n" +
+	body := "if [ ! -d " + q + " ] || [ -L " + q + " ]; then echo missing; exit 0; fi\n" +
 		"yoho_read_lease " + q + "\n" +
 		"if [ \"$yoho_ltok\" != " + remote.Quote(token) + " ]; then echo stolen; exit 0; fi\n" +
 		"rm -f " + q + "/committing\n" +
-		"echo unpinned\n"
+		"echo unpinned"
+	script := gateCleanupScript(app, destination, "lock unpin", body)
 
 	out, err := host.Output(ctx, remote.Cmd{Script: script})
 	if err != nil {
