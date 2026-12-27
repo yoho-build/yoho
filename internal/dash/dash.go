@@ -56,8 +56,9 @@ type Source struct {
 	// Routes are the App's Proxy routes. With Metrics (proxy.metrics) the
 	// collector reads their traffic from the Proxy's metrics endpoint;
 	// without it each Server reports Traffic disabled. Empty: no Traffic.
-	Routes  []ProxyRoute
-	Metrics bool
+	Routes    []ProxyRoute
+	Metrics   bool
+	ProxyKind string // kamal-proxy (empty) or caddy
 }
 
 func (s *Source) routeNames() []string {
@@ -202,7 +203,7 @@ func collectServer(ctx context.Context, src *Source, t Target, releases bool) (s
 	}
 	metrics := ""
 	if src.Metrics {
-		metrics = MetricsScript(src.routeNames())
+		metrics = MetricsScriptFor(src.ProxyKind, src.routeNames())
 	}
 	out, err := t.Host.Output(ctx, remote.Cmd{Script: script(src.Project(), src.Root, metrics)})
 	if err != nil {

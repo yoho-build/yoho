@@ -16,6 +16,8 @@ type RouteConflictError struct {
 	Desired, Existing, Host, Path string
 	// List displays both a catch-all (empty host) and a literal "*" as "*".
 	DisplayAmbiguous bool
+	// Kind selects the hint. Empty means kamal-proxy.
+	Kind Kind
 }
 
 func (e *RouteConflictError) Error() string {

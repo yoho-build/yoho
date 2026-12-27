@@ -75,7 +75,7 @@ func planVerb(ctx context.Context, c *call) (any, error) {
 	d := &plan.Deploy{
 		App: c.req.App, Destination: c.req.Destination, Version: a.Version, Performer: c.performer(""),
 		Servers: []plan.NamedHost{c.namedHost(s)}, Project: r.Project, Ext: r.Ext, Built: slices.Sorted(slices.Values(a.Built)),
-		ServiceSecrets: svcSecrets, Registry: s.Registry, Proxy: s.Proxy, RetainReleases: s.RetainReleases, Out: io.Discard,
+		ServiceSecrets: svcSecrets, Registry: s.Registry, Proxy: liveProxy(ctx, c, s), RetainReleases: s.RetainReleases, Out: io.Discard,
 		Scoped: c.scoped(nil),
 	}
 	changes, err := composeDiff(ctx, d)

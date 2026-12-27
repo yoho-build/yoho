@@ -42,6 +42,13 @@ func Validate(c *Config) []error {
 	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
 
 	errs = append(errs, validateNetwork(c)...)
+	errs = append(errs, validateProxyKind(c.Proxy, "proxy")...)
+	for _, n := range sortedKeys(c.Destinations) {
+		d := c.Destinations[n]
+		if d.Proxy != nil {
+			errs = append(errs, validateProxyKind(MergeProxy(c.Proxy, d.Proxy), "destinations."+n+".proxy")...)
+		}
+	}
 	if !appPattern.MatchString(c.App) {
 		add("app %q must match %s", c.App, appPattern)
 	}
@@ -155,7 +162,7 @@ func Validate(c *Config) []error {
 		}
 		if d.Proxy != nil {
 			validateTunnel("destinations."+n+".proxy.tunnel", d.Proxy.Tunnel)
-			errs = append(errs, validateProxyConfig("destinations."+n+".proxy", *d.Proxy, c.Proxy.Image)...)
+			errs = append(errs, validateProxyConfig("destinations."+n+".proxy", MergeProxy(c.Proxy, d.Proxy), c.Proxy.Image)...)
 		}
 		if d.SSH != nil {
 			if d.SSH.Via != "cloudflare" {
@@ -266,6 +273,90 @@ func Validate(c *Config) []error {
 	}
 	errs = append(errs, ValidatePreviews(c)...)
 	return errs
+}
+
+func validateProxyKind(p ProxyConfig, where string) []error {
+	var errs []error
+	kind := p.Kind
+	if kind == "" {
+		kind = "kamal-proxy"
+	}
+	if kind != "kamal-proxy" && kind != "caddy" {
+		errs = append(errs, fmt.Errorf("%s.kind %q must be kamal-proxy or caddy", where, p.Kind))
+		return errs
+	}
+	if p.Image != "" && !ProxyImageMatches(p.Image, kind) {
+		errs = append(errs, fmt.Errorf("%s.image %q does not match kind %s (the image name must be %s)", where, p.Image, kind, proxyImageWant(kind)))
+	}
+	return errs
+}
+
+func ProxyImageMatches(image, kind string) bool {
+	if image == "" {
+		return true
+	}
+	want := "kamal-proxy"
+	if kind == "caddy" {
+		want = "caddy"
+	}
+	return proxyImageName(image) == want
+}
+
+func MergeProxy(base ProxyConfig, overlay *ProxyConfig) ProxyConfig {
+	if overlay == nil {
+		return base
+	}
+	if overlay.Kind != "" {
+		base.Kind = overlay.Kind
+	}
+	if overlay.Image != "" {
+		base.Image = overlay.Image
+	}
+	if overlay.HTTPPort != nil {
+		base.HTTPPort = overlay.HTTPPort
+	}
+	if overlay.HTTPSPort != nil {
+		base.HTTPSPort = overlay.HTTPSPort
+	}
+	if overlay.Bind != "" {
+		base.Bind = overlay.Bind
+	}
+	if overlay.Metrics {
+		base.Metrics = true
+	}
+	if overlay.ReadHeaderTimeout != nil {
+		base.ReadHeaderTimeout = overlay.ReadHeaderTimeout
+	}
+	if overlay.IdleTimeout != nil {
+		base.IdleTimeout = overlay.IdleTimeout
+	}
+	if overlay.RequestBodyTimeout != nil {
+		base.RequestBodyTimeout = overlay.RequestBodyTimeout
+	}
+	if overlay.Tunnel != nil {
+		base.Tunnel = overlay.Tunnel
+	}
+	return base
+}
+
+func proxyImageWant(kind string) string {
+	if kind == "caddy" {
+		return "caddy"
+	}
+	return "kamal-proxy"
+}
+
+func proxyImageName(image string) string {
+	if i := strings.Index(image, "@"); i >= 0 {
+		image = image[:i]
+	}
+	if i := strings.LastIndex(image, "/"); i >= 0 {
+		image = image[i+1:]
+	}
+	if i := strings.LastIndex(image, ":"); i >= 0 {
+		image = image[:i]
+	}
+	return image
 }
 
 // ValidateNonempty checks the opt-in source-key declaration without reading
@@ -428,12 +519,16 @@ func validateProxyConfig(prefix string, p ProxyConfig, fallbackImage string) []e
 	checkTimeout("idle_timeout", p.IdleTimeout)
 	checkTimeout("request_body_timeout", p.RequestBodyTimeout)
 	if hasTimeout {
-		img := p.Image
-		if img == "" {
-			img = fallbackImage
-		}
-		if !proxyImageSupportsClientTimeouts(img) {
-			errs = append(errs, fmt.Errorf("%s: read_header_timeout/idle_timeout/request_body_timeout require kamal-proxy v0.10.2 or later (configured image %q)", prefix, img))
+		if p.Kind == "caddy" {
+			errs = append(errs, fmt.Errorf("%s: read_header_timeout/idle_timeout/request_body_timeout are only supported by kamal-proxy (proxy.kind is caddy)", prefix))
+		} else {
+			img := p.Image
+			if img == "" {
+				img = fallbackImage
+			}
+			if !proxyImageSupportsClientTimeouts(img) {
+				errs = append(errs, fmt.Errorf("%s: read_header_timeout/idle_timeout/request_body_timeout require kamal-proxy v0.10.2 or later (configured image %q)", prefix, img))
+			}
 		}
 	}
 	return errs

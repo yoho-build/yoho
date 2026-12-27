@@ -78,6 +78,12 @@ func InterpolatedVars(raw []byte) []string {
 // are the known secret keys (nil skips the unknown-secret check but keeps the
 // interpolation scan, which then has nothing to match).
 func Check(r *Result, runtime string, secretKeys []string) []Finding {
+	return CheckProxy(r, runtime, secretKeys, config.ProxyConfig{})
+}
+
+// CheckProxy is Check, and when px.Kind is caddy it refuses options Caddy
+// cannot honor. It calls proxy.CheckCaddy, the same function Render uses.
+func CheckProxy(r *Result, runtime string, secretKeys []string, px config.ProxyConfig) []Finding {
 	if runtime == "" {
 		runtime = "compose"
 	}
@@ -239,14 +245,39 @@ func Check(r *Result, runtime string, secretKeys []string) []Finding {
 	}
 	out = append(out, undeclaredDependencies(r.Project, swarm)...)
 	if _, err := proxy.ProjectRoutes("App", "Destination", r.Project, r.Ext, runtime); err != nil {
-		hint := proxy.RouteConflictHint
+		hint := proxy.CapabilitiesOf(proxy.KindOf(px)).RouteConflictHint
 		var tlsErr *proxy.InheritedTLSError
 		if errors.As(err, &tlsErr) {
 			hint = proxy.InheritedTLSHint
 		}
 		add(LevelError, "", "%s; %s", err, hint)
 	}
+	if proxy.KindOf(px) == proxy.KindCaddy {
+		if err := proxy.CheckCaddy(proxy.SettingsFrom(px), caddySpecs(r)); err != nil {
+			add(LevelError, "", "%s", err)
+		}
+	}
 	return out
+}
+
+func caddySpecs(r *Result) []proxy.RouteSpec {
+	var specs []proxy.RouteSpec
+	if r == nil || r.Project == nil {
+		return nil
+	}
+	for _, name := range r.Project.ServiceNames() {
+		ext := r.Ext[name]
+		if ext.Proxy == nil {
+			continue
+		}
+		rt, err := proxy.SpecFor("svc", *ext.Proxy)
+		if err != nil {
+			continue
+		}
+		rt.Name = name
+		specs = append(specs, rt)
+	}
+	return specs
 }
 
 // ServiceCheckProblems returns why a Service's x-yoho.check cannot run

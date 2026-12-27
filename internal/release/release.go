@@ -36,9 +36,11 @@
 package release
 
 import (
-	"github.com/yoho-build/yoho/internal/config"
 	"path"
 	"time"
+
+	"github.com/yoho-build/yoho/internal/config"
+	"github.com/yoho-build/yoho/internal/proxy/spec"
 )
 
 // Root is the base directory on the Server being operated on. Configurable
@@ -145,6 +147,9 @@ type Release struct {
 	// Cutover is the id of the one-shot migration cutover (ADR 0012) this
 	// Release performed; its Journal is <app dir>/cutover.json.
 	Cutover string `json:"cutover,omitempty"`
+	// ProxyRoutes is the full route policy of each proxied Service.
+	// Targets stay empty; a kind switch fills them from the live Proxy.
+	ProxyRoutes map[string]spec.Route `json:"proxy_routes,omitempty"`
 }
 
 // SecretAudit is the audit record of one secret in a Release.

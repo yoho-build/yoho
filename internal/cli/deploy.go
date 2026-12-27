@@ -781,37 +781,22 @@ func serviceSecrets(store *secrets.Store, r *composefile.Result) (map[string]map
 	return out, refs, nil
 }
 
+// ExperimentalCaddyWarning is the warning every command that loads an App
+// whose Proxy kind is caddy prints.
+const ExperimentalCaddyWarning = "proxy.kind caddy is experimental: it fails closed (refuses and changes nothing) when it cannot prove which Caddy generation serves; see \"Known risks\" in docs/adr/0025-caddy-second-proxy.md"
+
+// warnExperimentalProxy prints ExperimentalCaddyWarning when the App's Proxy
+// is Caddy.
+func (a *app) warnExperimentalProxy() {
+	if proxy.KindOf(a.proxyConfig()) == proxy.KindCaddy {
+		a.ui.Warn("%s", ExperimentalCaddyWarning)
+	}
+}
+
 func (a *app) proxyConfig() config.ProxyConfig {
-	p := a.cfg.Proxy
+	p := config.MergeProxy(a.cfg.Proxy, nil)
 	if a.dest.Proxy != nil {
-		o := *a.dest.Proxy
-		if o.Image != "" {
-			p.Image = o.Image
-		}
-		if o.HTTPPort != nil {
-			p.HTTPPort = o.HTTPPort
-		}
-		if o.HTTPSPort != nil {
-			p.HTTPSPort = o.HTTPSPort
-		}
-		if o.Bind != "" {
-			p.Bind = o.Bind
-		}
-		if o.Metrics {
-			p.Metrics = true
-		}
-		if o.ReadHeaderTimeout != nil {
-			p.ReadHeaderTimeout = o.ReadHeaderTimeout
-		}
-		if o.IdleTimeout != nil {
-			p.IdleTimeout = o.IdleTimeout
-		}
-		if o.RequestBodyTimeout != nil {
-			p.RequestBodyTimeout = o.RequestBodyTimeout
-		}
-		if o.Tunnel != nil {
-			p.Tunnel = o.Tunnel
-		}
+		p = config.MergeProxy(a.cfg.Proxy, a.dest.Proxy)
 	}
 	if a.previewName != "" {
 		p.Tunnel = nil
@@ -1257,7 +1242,7 @@ func (a *app) proxyHook(version string, hosts []plan.NamedHost) func(context.Con
 }
 
 func proxyCmd(g *globals) *cobra.Command {
-	c := &cobra.Command{Use: "proxy", Short: "Manage the shared kamal-proxy on the Server"}
+	c := &cobra.Command{Use: "proxy", Short: "Manage the shared Proxy (kamal-proxy or Caddy) on the Server"}
 	var bootForce bool
 	boot := &cobra.Command{
 		Use:   "boot",
@@ -1302,6 +1287,12 @@ after pre-connect.`,
 					if err != nil {
 						step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
 						step.Fail(err, "check that Docker is running on the Server")
+						return &silentError{err}
+					}
+					if st.Exists && st.Kind != "" && st.WantKind != "" && st.Kind != st.WantKind {
+						step := a.ui.Step(h.Name, "Boot %s", proxy.ContainerName)
+						err := &proxy.ProxyKindDriftError{Server: h.Name, Live: st.Kind, Want: st.WantKind}
+						step.Fail(err, err.Hint())
 						return &silentError{err}
 					}
 					if st.Exists && st.Image != "" && proxy.CompareImages(st.Image, st.Want) > 0 {
@@ -1366,9 +1357,9 @@ after pre-connect.`,
 			return nil
 		},
 	}
-	boot.Flags().BoolVar(&bootForce, "force", false, "Allow downgrading the shared Proxy to an older kamal-proxy image than the running one")
+	boot.Flags().BoolVar(&bootForce, "force", false, "Allow downgrading the shared Proxy to an older image than the running one")
 	c.AddCommand(boot)
-	c.AddCommand(proxyUpgradeCmd(g), proxyStatusCmd(g))
+	c.AddCommand(proxyUpgradeCmd(g), proxyStatusCmd(g), proxyRouteCmd(g), proxySwitchCmd(g))
 	c.AddCommand(remoteShow(g, "logs", "Show recent Proxy logs", "docker logs --tail 200 "+proxy.ContainerName+" 2>&1"))
 	return c
 }

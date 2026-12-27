@@ -47,9 +47,10 @@ func (a *app) dashSource(cmd *cobra.Command, interval time.Duration) (*dash.Live
 	// Traffic needs the proxied Services; a compose error only hides it.
 	if r, err := a.compose(cmd.Context()); err == nil {
 		src.Metrics = a.proxyConfig().Metrics
+		src.ProxyKind = a.proxyConfig().Kind
 		for _, name := range sortedKeys(r.Ext) {
 			if p := r.Ext[name].Proxy; p != nil {
-				src.Routes = append(src.Routes, dash.ProxyRoute{Service: name, Route: deploy.RouteName(a.cfg.App, a.destName, name), Hosts: p.Hosts})
+				src.Routes = append(src.Routes, dash.ProxyRoute{Service: name, Route: deploy.RouteName(a.cfg.App, a.destName, name), Hosts: p.Hosts, PathPrefixes: p.PathPrefixes})
 			}
 		}
 	}

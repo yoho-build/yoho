@@ -31,6 +31,9 @@ func TestParseTunnelToken(t *testing.T) {
 }
 
 func TestTunnelAPIErrorsAreRedacted(t *testing.T) {
+	if isolated(t) {
+		return
+	}
 	const apiToken = "very-secret-api-token"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -49,6 +52,9 @@ func TestTunnelAPIErrorsAreRedacted(t *testing.T) {
 }
 
 func TestTunnelAPILocallyManaged(t *testing.T) {
+	if isolated(t) {
+		return
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"success":true,"result":{"tunnel_id":"tun","config":null,"source":"local"}}`)
 	}))

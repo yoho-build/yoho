@@ -86,4 +86,33 @@ func TestValidateProxyClientTimeouts(t *testing.T) {
 			t.Fatalf("v0.10.2 unexpectedly rejected: %v", errs3)
 		}
 	})
+
+	t.Run("rejects timeouts with proxy.kind caddy and merges timeouts", func(t *testing.T) {
+		c := base()
+		c.Proxy.Kind = "caddy"
+		c.Proxy.IdleTimeout = strp("120s")
+		if errs := Validate(c); len(errs) != 1 || !strings.Contains(errs[0].Error(), "only supported by kamal-proxy") {
+			t.Fatalf("caddy top-level timeout got %v", errs)
+		}
+		// Destination-level kind: caddy with top-level timeout also fails.
+		c2 := base()
+		c2.Proxy.ReadHeaderTimeout = strp("15s")
+		c2.Destinations["production"] = Destination{
+			Servers: []string{"s1"},
+			Proxy:   &ProxyConfig{Kind: "caddy"},
+		}
+		if errs := Validate(c2); len(errs) != 1 || !strings.Contains(errs[0].Error(), "only supported by kamal-proxy") {
+			t.Fatalf("destination caddy with top-level timeout got %v", errs)
+		}
+		// MergeProxy preserves client timeouts.
+		merged := MergeProxy(
+			ProxyConfig{ReadHeaderTimeout: strp("10s"), IdleTimeout: strp("60s")},
+			&ProxyConfig{IdleTimeout: strp("120s"), RequestBodyTimeout: strp("30s")},
+		)
+		if merged.ReadHeaderTimeout == nil || *merged.ReadHeaderTimeout != "10s" ||
+			merged.IdleTimeout == nil || *merged.IdleTimeout != "120s" ||
+			merged.RequestBodyTimeout == nil || *merged.RequestBodyTimeout != "30s" {
+			t.Fatalf("MergeProxy lost timeouts: %+v", merged)
+		}
+	})
 }
