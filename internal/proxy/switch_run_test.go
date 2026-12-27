@@ -372,6 +372,26 @@ func TestSwitchNeedsFlockAndSetsid(t *testing.T) {
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	os.Remove(filepath.Join(bin, "flock"))
 	os.Remove(filepath.Join(bin, "setsid"))
+	// On Linux, /usr/bin provides real flock and setsid; filter them out of a
+	// shadow PATH so requireSwitchTools observes their absence on every OS.
+	nobin := t.TempDir()
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || dir == bin {
+			continue
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.Name() == "flock" || e.Name() == "setsid" {
+				continue
+			}
+			dst := filepath.Join(nobin, e.Name())
+			if _, err := os.Lstat(dst); err == nil {
+				continue
+			}
+			_ = os.Symlink(filepath.Join(dir, e.Name()), dst)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+nobin)
 	err := Switch(context.Background(), host, SwitchOptions{Timing: testTiming(),
 		Want: KindCaddy,
 		Lookup: func(name string) (RouteSpec, error) {
@@ -603,7 +623,9 @@ func TestTimeoutDoesNotRunThePostHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hooks []string
-	err := Switch(context.Background(), host, SwitchOptions{Timing: testTiming(),
+	tm := testTiming()
+	tm.ReadySleep = 1
+	err := Switch(context.Background(), host, SwitchOptions{Timing: tm,
 		Want: KindCaddy, Deadline: 200 * time.Millisecond,
 		Lookup: func(string) (RouteSpec, error) {
 			return RouteSpec{Name: "web", Targets: []string{"web:80"}, Options: spec.Options{Hosts: []string{"a.test"}}}, nil

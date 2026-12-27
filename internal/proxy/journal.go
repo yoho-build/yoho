@@ -185,7 +185,7 @@ func (op journalOp) prelude(inject bool) string {
 	// nothing when the container is absent.
 	b.WriteString("q_cid() { docker container ls -a --no-trunc --filter \"name=^/$1\\$\" --format '{{.ID}}'; }\n")
 	b.WriteString("q_name() { docker container ls -a --no-trunc --filter \"id=$1\" --format '{{.Names}}'; }\n")
-	b.WriteString("q_label() { docker container inspect -f \"{{index .Config.Labels \\\"$2\\\"}}\" \"$1\"; }\n")
+	b.WriteString("q_label() { docker container inspect -f \"{{with index .Config.Labels \\\"$2\\\"}}{{.}}{{end}}\" \"$1\"; }\n")
 	b.WriteString("q_running() { docker container inspect -f '{{.State.Running}}' \"$1\"; }\n")
 	b.WriteString("q_current() {\n")
 	b.WriteString("  if [ -L \"$root/current\" ]; then t=$(readlink \"$root/current\"); basename \"$t\"; return 0; fi\n")

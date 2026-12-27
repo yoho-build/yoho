@@ -449,7 +449,7 @@ func lockedStartScript(cfg config.ProxyConfig, checkPorts, allowMissing bool, wa
 	}
 	var labelGuard string
 	if wantLabel != "" {
-		labelGuard = "cur_lbl=$(docker container inspect -f '{{index .Config.Labels \"" + configLabel + "\"}}' " + ContainerName + ")\n" +
+		labelGuard = "cur_lbl=$(docker container inspect -f '{{with index .Config.Labels \"" + configLabel + "\"}}{{.}}{{end}}' " + ContainerName + ")\n" +
 			"if [ \"$cur_lbl\" != " + remote.Quote(wantLabel) + " ]; then\n" +
 			"  echo \"proxy configuration changed while waiting for lock; rerun\" >&2\n" +
 			"  exit 1\n" +
@@ -566,7 +566,7 @@ type liveProxy struct {
 }
 
 func inspectProxyScript() string {
-	fmtStr := `{{index .Config.Labels "` + configLabel + `"}}|{{.State.Running}}|{{.Config.Image}}|{{range $k, $v := .HostConfig.PortBindings}}{{if or (eq $k "80/tcp") (eq $k "443/tcp")}}{{range $v}}{{$k}}={{.HostIp}},{{end}}{{end}}{{end}}|{{.State.Status}}|{{index .Config.Labels "` + kindLabel + `"}}|{{.Id}}`
+	fmtStr := `{{with index .Config.Labels "` + configLabel + `"}}{{.}}{{end}}|{{.State.Running}}|{{.Config.Image}}|{{range $k, $v := .HostConfig.PortBindings}}{{if or (eq $k "80/tcp") (eq $k "443/tcp")}}{{range $v}}{{$k}}={{.HostIp}},{{end}}{{end}}{{end}}|{{.State.Status}}|{{with index .Config.Labels "` + kindLabel + `"}}{{.}}{{end}}|{{.Id}}`
 	old := ContainerName + "-old"
 	return "set -eu\n" +
 		"if ! out=$(docker container inspect -f '" + fmtStr + "' " + ContainerName + " 2>&1); then\n" +
@@ -608,8 +608,12 @@ func readLiveProxy(ctx context.Context, host remote.Host) (liveProxy, error) {
 		return ""
 	}
 	status := strings.TrimSpace(field(4))
+	lbl := field(0)
+	if lbl == "<no value>" {
+		lbl = ""
+	}
 	kind := KindKamal
-	if k := strings.TrimSpace(field(5)); k != "" {
+	if k := strings.TrimSpace(field(5)); k != "" && k != "<no value>" {
 		kind = Kind(k)
 	}
 	// A fallback container (yoho-proxy-old) is never reported as running so
@@ -619,7 +623,7 @@ func readLiveProxy(ctx context.Context, host remote.Host) (liveProxy, error) {
 	return liveProxy{
 		Exists:       true,
 		FromFallback: fromFallback,
-		Label:        field(0),
+		Label:        lbl,
 		Running:      running,
 		Image:        field(2),
 		PubPorts:     field(3),

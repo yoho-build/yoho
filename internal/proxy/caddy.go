@@ -796,7 +796,7 @@ func listScript() string {
 	b.WriteString("  running) running=true ;;\n")
 	b.WriteString("  *) echo \"proxy container " + ContainerName + " is $state\" >&2; exit 1 ;;\n")
 	b.WriteString("esac\n")
-	b.WriteString("kind=$(docker container inspect -f '{{index .Config.Labels \"" + kindLabel + "\"}}' " + ContainerName + ")\n")
+	b.WriteString("kind=$(docker container inspect -f '{{with index .Config.Labels \"" + kindLabel + "\"}}{{.}}{{end}}' " + ContainerName + ")\n")
 	b.WriteString("if [ -z \"$kind\" ]; then kind=kamal-proxy; fi\n")
 	b.WriteString("printf 'kind=%s\\n' \"$kind\"\n")
 	b.WriteString("if [ \"$kind\" != caddy ]; then docker exec " + ContainerName + " kamal-proxy list --json; exit 0; fi\n")

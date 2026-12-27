@@ -727,7 +727,6 @@ case "$s" in
   *"|local") ;;
   *) exit 0 ;;
 esac
-netid=${net%%|*}
 names=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' ` + proxy.Network + `)
 others=""
 proxy_attached=""
@@ -785,7 +784,7 @@ func (r *runner) removeStaleBridge(ctx context.Context, s plan.NamedHost, want p
 		}
 		proxyAction = `if [ -n "$proxy_attached" ]; then
   id=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)
-  k=$(docker container inspect -f '{{index .Config.Labels "yoho.proxy.kind"}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
+  k=$(docker container inspect -f '{{with index .Config.Labels "yoho.proxy.kind"}}{{.}}{{end}}' ` + proxy.ContainerName + ` 2>/dev/null || true)
   if [ -z "$k" ]; then k=kamal-proxy; fi
   if [ "$k" != ` + remote.Quote(string(want)) + ` ]; then echo "proxy kind drift: live=$k want=` + string(want) + `" >&2; exit 6; fi
 ` + revalidate + `  cur=$(docker container inspect -f '{{.Id}}' ` + proxy.ContainerName + `)

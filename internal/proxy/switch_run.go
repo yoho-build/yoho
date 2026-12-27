@@ -225,7 +225,7 @@ func readonlyListBody() string {
 	b.WriteString(containerQuery("c", ContainerName))
 	b.WriteString("if [ -z \"$c\" ]; then printf 'null\\n'; exit 0; fi\n")
 	b.WriteString("running=$(docker container inspect -f '{{.State.Running}}' " + ContainerName + ")\n")
-	b.WriteString("kind=$(docker container inspect -f '{{index .Config.Labels \"" + kindLabel + "\"}}' " + ContainerName + ")\n")
+	b.WriteString("kind=$(docker container inspect -f '{{with index .Config.Labels \"" + kindLabel + "\"}}{{.}}{{end}}' " + ContainerName + ")\n")
 	b.WriteString("if [ -z \"$kind\" ]; then kind=kamal-proxy; fi\n")
 	b.WriteString("printf 'kind=%s\\n' \"$kind\"\n")
 	b.WriteString("if [ \"$running\" != true ]; then printf 'stopped\\n'; exit 0; fi\n")

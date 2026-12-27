@@ -229,7 +229,7 @@ func snapshotBody() string {
 	b.WriteString("  printf 'status=absent\\nkind=kamal-proxy\\n'\n")
 	b.WriteString("else\n")
 	b.WriteString("  running=$(docker container inspect -f '{{.State.Running}}' " + ContainerName + ")\n")
-	b.WriteString("  kind=$(docker container inspect -f '{{index .Config.Labels \"" + kindLabel + "\"}}' " + ContainerName + ")\n")
+	b.WriteString("  kind=$(docker container inspect -f '{{with index .Config.Labels \"" + kindLabel + "\"}}{{.}}{{end}}' " + ContainerName + ")\n")
 	b.WriteString("  if [ -z \"$kind\" ]; then kind=kamal-proxy; fi\n")
 	b.WriteString("  printf 'status=%s\\nkind=%s\\n' \"$running\" \"$kind\"\n")
 	b.WriteString("  if [ \"$kind\" != caddy ]; then printf 'gen=-1\\n'; exit 0; fi\n")
